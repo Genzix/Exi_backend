@@ -61,7 +61,10 @@ class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        identifier = str(request.data.get("email_or_phone") or "").strip()
+        from .models import normalize_phone
+
+        raw_phone = str(request.data.get("phone") or request.data.get("phone_number") or "").strip()
+        identifier = normalize_phone(raw_phone) if raw_phone and "@" not in raw_phone else ""
 
         allowed, retry_after = throttle_request(request, "login", limit=20, window_seconds=300)
         if not allowed:
@@ -77,13 +80,17 @@ class LoginView(APIView):
         if not serializer.is_valid():
             if identifier:
                 record_login_failure(identifier)
+            first_error = next(iter(serializer.errors.values()))
+            detail = first_error[0] if isinstance(first_error, list) and first_error else "Invalid phone number or OTP."
             return Response(
-                {"detail": "Invalid email/phone or password."},
+                {"detail": str(detail), **serializer.errors},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         user = serializer.validated_data["user"]
-        clear_login_failures(identifier)
+        serializer.validated_data["otp_obj"].delete()
+        if identifier:
+            clear_login_failures(identifier)
         user.set_online()
         register_or_update_device(user, request, request.data)
         return Response(auth_payload(user, request))
@@ -236,38 +243,56 @@ class OnlineStatusView(APIView):
 
 # ---------- OTP Verification ----------
 
+def _handle_send_otp(request, data):
+    identifier = str(
+        data.get("email_or_phone")
+        or data.get("phone")
+        or data.get("phone_number")
+        or data.get("email")
+        or ""
+    ).strip().lower()
+
+    allowed, retry_after = throttle_request(request, "send-otp", limit=10, window_seconds=3600)
+    if not allowed:
+        return too_many_requests("Too many OTP requests. Try again later.", retry_after)
+
+    if identifier:
+        allowed, retry_after = throttle_request(
+            request,
+            "send-otp-identifier",
+            limit=3,
+            window_seconds=600,
+            identifier=identifier,
+        )
+        if not allowed:
+            return too_many_requests(
+                "An OTP was already sent. Wait before requesting another.", retry_after
+            )
+
+    serializer = SendOTPSerializer(data=data)
+    serializer.is_valid(raise_exception=True)
+    return Response(serializer.save())
+
+
 class SendOTPView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        identifier = str(
-            request.data.get("email_or_phone")
-            or request.data.get("phone")
-            or request.data.get("phone_number")
-            or request.data.get("email")
-            or ""
-        ).strip().lower()
+        return _handle_send_otp(request, request.data)
 
-        allowed, retry_after = throttle_request(request, "send-otp", limit=10, window_seconds=3600)
-        if not allowed:
-            return too_many_requests("Too many OTP requests. Try again later.", retry_after)
 
-        if identifier:
-            allowed, retry_after = throttle_request(
-                request,
-                "send-otp-identifier",
-                limit=3,
-                window_seconds=600,
-                identifier=identifier,
-            )
-            if not allowed:
-                return too_many_requests(
-                    "An OTP was already sent. Wait before requesting another.", retry_after
-                )
+class LoginSendOTPView(APIView):
+    """Send a 6-digit login OTP to an already-registered phone number."""
+    permission_classes = [permissions.AllowAny]
 
-        serializer = SendOTPSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        return Response(serializer.save())
+    def post(self, request):
+        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        data["purpose"] = "login"
+        if not data.get("phone") and data.get("phone_number"):
+            data["phone"] = data["phone_number"]
+        data.pop("email", None)
+        data["email_or_phone"] = data.get("phone") or ""
+        return _handle_send_otp(request, data)
 
 
 class VerifyOTPView(APIView):
@@ -4449,8 +4474,8 @@ class RecommendRecipientsView(APIView):
         groups = []
         for gp in group_participants:
             conv = gp.conversation
-            from chats.group_views import _load_group_meta
-            meta = _load_group_meta(conv.id)
+            from chats.group_views import _get_group_meta
+            meta = _get_group_meta(conv.id) or {}
             g_name = meta.get("name") or f"Group {str(conv.id)[:8]}"
             if query and query not in g_name.lower():
                 continue

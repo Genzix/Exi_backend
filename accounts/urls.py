@@ -5,6 +5,7 @@ from rest_framework_simplejwt.views import TokenRefreshView
 from .views import (
     # Auth & Profile
     ForgotPasswordView,
+    LoginSendOTPView,
     LoginView,
     LogoutView,
     MyProfileView,
@@ -167,6 +168,7 @@ from .privacy_flow import (
 
 urlpatterns = [
     # Login & Auth
+    path("auth/login/send-otp/", LoginSendOTPView.as_view()),
     path("auth/login/", LoginView.as_view()),
     path("auth/logout/", LogoutView.as_view()),
     path("auth/delete-account/", DeleteAccountView.as_view()),
@@ -196,6 +198,10 @@ urlpatterns = [
     path("users/notes/", LiveNotesFeedView.as_view()),
     path("users/notes/me/", UserLiveNoteView.as_view()),
     path("contacts/notes/", LiveNotesFeedView.as_view()),
+    path("profile/card/", EXICardView.as_view()),
+    path("profile/exi-card/", EXICardView.as_view()),
+    path("profile/card/<str:exi_id>/", PublicEXICardView.as_view()),
+    path("profile/edit/", EditProfileView.as_view()),
     path("profile/<str:exi_id>/", ProfileByExiIdView.as_view()),
 
     # Account Section (Profile, Username, Phone Number, Linked Devices)
@@ -408,12 +414,6 @@ urlpatterns = [
     path("status/user/<int:user_id>/", UserStatusListView.as_view()),
     path("status/mute/<int:user_id>/", StatusMuteView.as_view(), kwargs={"action": "mute"}),
     path("status/unmute/<int:user_id>/", StatusMuteView.as_view(), kwargs={"action": "unmute"}),
-
-    # 1. Profile & Digital EXI Card
-    path("profile/card/", EXICardView.as_view()),
-    path("profile/exi-card/", EXICardView.as_view()),
-    path("profile/card/<str:exi_id>/", PublicEXICardView.as_view()),
-    path("profile/edit/", EditProfileView.as_view()),
 
     # 2. Share profile Health Card & Emergency Information
     path("health/card/", HealthCardView.as_view()),

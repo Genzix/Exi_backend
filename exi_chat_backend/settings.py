@@ -31,7 +31,7 @@ DEBUG = os.environ.get('DJANGO_DEBUG', 'False').lower() in ('true', '1', 'yes')
 # Set RETURN_DEBUG_OTP=False in production once real SMS/Email delivery is active.
 RETURN_DEBUG_OTP = os.environ.get('RETURN_DEBUG_OTP', 'True').lower() in ('true', '1', 'yes')
 
-ALLOWED_HOSTS = ['exi.genzix.space', '103.178.160.171', 'localhost', '127.0.0.1', 'testserver']
+ALLOWED_HOSTS = ['exi.genzix.space', '103.178.160.171', 'localhost', '127.0.0.1']
 
 
 # Application definition
@@ -226,7 +226,7 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SAMESITE = 'Lax'
 
-SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'False').lower() in ('true', '1')
+SECURE_SSL_REDIRECT = True
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

@@ -191,16 +191,55 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
 # ---------- Screen 1: Login ----------
 
 class LoginSerializer(serializers.Serializer):
-    email_or_phone = serializers.CharField()
-    password = serializers.CharField(write_only=True)
+    phone = serializers.CharField(max_length=20)
+    otp = serializers.CharField(max_length=6)
+
+    def to_internal_value(self, data):
+        data = data.copy() if hasattr(data, "copy") else dict(data)
+        if not data.get("phone") and data.get("phone_number"):
+            data["phone"] = data["phone_number"]
+        if not data.get("otp") and data.get("otp_code"):
+            data["otp"] = data["otp_code"]
+        return super().to_internal_value(data)
 
     def validate(self, data):
-        user = User.find_by_login(data["email_or_phone"])
-        if not user or not user.check_password(data["password"]):
-            raise serializers.ValidationError("Invalid email/phone or password.")
+        raw_phone = str(data["phone"]).strip()
+        if "@" in raw_phone:
+            raise serializers.ValidationError({"phone": "Enter a valid phone number."})
+        phone = normalize_phone(raw_phone)
+        if len(phone) < 8:
+            raise serializers.ValidationError({"phone": "Enter a valid phone number."})
+
+        user = User.objects.filter(phone=phone).first()
+        if not user:
+            raise serializers.ValidationError({"phone": "No account found with this phone number."})
         if not user.is_active:
-            raise serializers.ValidationError("This account is disabled.")
+            raise serializers.ValidationError({"phone": "This account is disabled."})
+
+        otp_code = str(data["otp"]).strip()
+        try:
+            otp_obj = OTPVerification.objects.get(email_or_phone=phone)
+        except OTPVerification.DoesNotExist:
+            raise serializers.ValidationError(
+                {"otp": "No OTP found for this phone number. Request an OTP first."}
+            )
+
+        if otp_obj.expires_at < timezone.now():
+            raise serializers.ValidationError({"otp": "OTP has expired. Request a new OTP."})
+
+        if otp_obj.is_locked:
+            raise serializers.ValidationError(
+                {"otp": "Too many incorrect attempts. Request a new OTP."}
+            )
+
+        if not check_hash(otp_code, otp_obj.otp_code):
+            otp_obj.attempts += 1
+            otp_obj.save(update_fields=["attempts"])
+            raise serializers.ValidationError({"otp": "Invalid OTP."})
+
+        data["phone"] = phone
         data["user"] = user
+        data["otp_obj"] = otp_obj
         return data
 
 
@@ -446,6 +485,7 @@ class RegisterSerializer(serializers.Serializer):
 # ---------- Screen 3: Profile Setup ----------
 
 class ProfileSetupSerializer(serializers.ModelSerializer):
+    display_name = serializers.CharField(max_length=50, required=True)
     is_online = serializers.BooleanField(required=False, default=True)
 
     class Meta:
@@ -703,23 +743,40 @@ class OnlineStatusSerializer(serializers.Serializer):
 
 class SendOTPSerializer(serializers.Serializer):
     email_or_phone = serializers.CharField(max_length=255)
+    purpose = serializers.ChoiceField(choices=["register", "login"], required=False, default="register")
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
         if not data.get("email_or_phone"):
             data["email_or_phone"] = data.get("phone") or data.get("phone_number") or data.get("email") or ""
+        if not data.get("purpose"):
+            alias_purpose = data.get("type") or data.get("flow")
+            if alias_purpose in ("register", "login"):
+                data["purpose"] = alias_purpose
         return super().to_internal_value(data)
 
     def validate(self, data):
+        purpose = data.get("purpose", "register")
         email, phone = split_email_or_phone(data["email_or_phone"])
-        data["email_or_phone"] = email or phone
-        
-        # Check if already registered
+        identifier = email or phone
+        data["email_or_phone"] = identifier
+
+        if purpose == "login":
+            if email or not phone:
+                raise serializers.ValidationError({"phone": "Enter a valid phone number for login OTP."})
+            user = User.objects.filter(phone=phone).first()
+            if not user:
+                raise serializers.ValidationError({"phone": "No account found with this phone number."})
+            if not user.is_active:
+                raise serializers.ValidationError({"phone": "This account is disabled."})
+            return data
+
+        # Registration flow: reject if already registered
         if email and User.objects.filter(email__iexact=email).exists():
             raise serializers.ValidationError({"email_or_phone": "Email already registered."})
         if phone and User.objects.filter(phone=phone).exists():
             raise serializers.ValidationError({"email_or_phone": "Phone already registered."})
-            
+
         return data
 
     def save(self):

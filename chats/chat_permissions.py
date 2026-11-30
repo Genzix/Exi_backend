@@ -323,9 +323,10 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
     other_uid = str(other.id) if other else None
     other_part = part_records.get(other_uid, {}) if other_uid else {}
 
+    default_perms = record.get("default", DEFAULT_PERMISSIONS)
     user_allows_calls = my_part.get("calls_enabled", False)
     user_allows_media = my_part.get("media_enabled", False)
-    messages_enabled = True
+    messages_enabled = bool(my_part.get("messages_enabled", default_perms.get("messages_enabled", True)))
 
     other_allows_calls = other_part.get("calls_enabled", False)
     other_allows_media = other_part.get("media_enabled", False)
@@ -369,9 +370,9 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
         {
             "id": "message",
             "label": "Message",
-            "enabled": True,
-            "status": "active",
-            "is_active": True,
+            "enabled": messages_enabled,
+            "status": "active" if messages_enabled else "off",
+            "is_active": messages_enabled,
         },
         {
             "id": "call",
