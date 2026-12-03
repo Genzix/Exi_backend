@@ -85,11 +85,41 @@ TEMPLATES = [
 WSGI_APPLICATION = 'exi_chat_backend.wsgi.application'
 ASGI_APPLICATION = 'exi_chat_backend.asgi.application'
 
-CHANNEL_LAYERS = {
-    "default": {
-        "BACKEND": "channels.layers.InMemoryChannelLayer"
+REDIS_URL = os.environ.get('REDIS_URL', '').strip()
+USE_REDIS = os.getenv('USE_REDIS', 'False').lower() in ('true', '1', 'yes') or bool(REDIS_URL)
+
+if USE_REDIS:
+    if REDIS_URL:
+        channel_host = REDIS_URL
+        if REDIS_URL.rsplit('/', 1)[-1].isdigit():
+            cache_location = REDIS_URL.rsplit('/', 1)[0] + '/1'
+        else:
+            cache_location = REDIS_URL.rstrip('/') + '/1'
+    else:
+        redis_host = os.getenv('REDIS_HOST', '127.0.0.1')
+        redis_port = int(os.getenv('REDIS_PORT', 6379))
+        redis_password = os.getenv('REDIS_PASSWORD', None)
+        if redis_password and redis_password.strip():
+            channel_host = f"redis://:{redis_password.strip()}@{redis_host}:{redis_port}/0"
+            cache_location = f"redis://:{redis_password.strip()}@{redis_host}:{redis_port}/1"
+        else:
+            channel_host = (redis_host, redis_port)
+            cache_location = f"redis://{redis_host}:{redis_port}/1"
+
+    CHANNEL_LAYERS = {
+        'default': {
+            'BACKEND': 'channels_redis.core.RedisChannelLayer',
+            'CONFIG': {
+                'hosts': [channel_host],
+            },
+        },
     }
-}
+else:
+    CHANNEL_LAYERS = {
+        'default': {
+            'BACKEND': 'channels.layers.InMemoryChannelLayer',
+        },
+    }
 
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
@@ -168,11 +198,28 @@ STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
 MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 
-CACHES = {
-    'default': {
-        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+if USE_REDIS:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': cache_location,
+            'OPTIONS': {
+                'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+                'CONNECTION_POOL_KWARGS': {
+                    'max_connections': 50,
+                    'retry_on_timeout': True,
+                },
+                'COMPRESSOR': 'django_redis.compressors.zlib.ZlibCompressor',
+                'IGNORE_EXCEPTIONS': True,
+            },
+        }
     }
-}
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        }
+    }
 
 # WebRTC STUN/TURN servers for voice & video calls
 CALL_ICE_SERVERS = [
