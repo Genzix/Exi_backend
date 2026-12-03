@@ -9,7 +9,36 @@ from django.db import models
 from .utils import broadcast_call_signal
 
 
-class ChatConsumer(AsyncWebsocketConsumer):
+class _SingleSessionMixin:
+    """Subscribe socket to user_session_<user_id> and kick stale connections on new login."""
+
+    async def _join_session_group(self):
+        user = self.scope.get("user")
+        if user and not user.is_anonymous:
+            self.session_group_name = f"user_session_{user.id}"
+            await self.channel_layer.group_add(self.session_group_name, self.channel_name)
+
+    async def _leave_session_group(self):
+        if hasattr(self, "session_group_name"):
+            await self.channel_layer.group_discard(self.session_group_name, self.channel_name)
+
+    async def session_revoked(self, event):
+        current_ver = self.scope.get("token_version", 0)
+        new_ver = event.get("new_token_version", 0)
+        if new_ver and current_ver < new_ver:
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        "type": "session_revoked",
+                        "detail": event.get("detail", "Logged in on another device."),
+                    },
+                    cls=DjangoJSONEncoder,
+                )
+            )
+            await self.close(code=4001)
+
+
+class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
     async def connect(self):
         self.conversation_id = self.scope["url_route"]["kwargs"]["chat_id"]
         self.room_group_name = f"chat_{self.conversation_id}"
@@ -25,6 +54,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             return
 
         await self.channel_layer.group_add(self.room_group_name, self.channel_name)
+        await self._join_session_group()
         await self.accept()
 
         await sync_to_async(user.set_online)()
@@ -56,6 +86,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             await self.channel_layer.group_discard(
                 self.room_group_name, self.channel_name
             )
+        await self._leave_session_group()
 
     async def receive(self, text_data):
         data = json.loads(text_data)
@@ -769,7 +800,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         return MessageSerializer(msg).data
 
 
-class UserCallConsumer(AsyncWebsocketConsumer):
+class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
     """Receive incoming/outgoing call notifications for the authenticated user."""
 
     async def connect(self):
@@ -780,11 +811,13 @@ class UserCallConsumer(AsyncWebsocketConsumer):
 
         self.user_group = f'user_calls_{user.id}'
         await self.channel_layer.group_add(self.user_group, self.channel_name)
+        await self._join_session_group()
         await self.accept()
 
     async def disconnect(self, close_code):
         if hasattr(self, 'user_group'):
             await self.channel_layer.group_discard(self.user_group, self.channel_name)
+        await self._leave_session_group()
 
     async def call_event(self, event):
         await self.send(
@@ -810,7 +843,7 @@ class UserCallConsumer(AsyncWebsocketConsumer):
         )
 
 
-class CallSignalingConsumer(AsyncWebsocketConsumer):
+class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
     """WebRTC signaling: offer, answer, ICE candidates."""
 
     async def connect(self):
@@ -828,11 +861,13 @@ class CallSignalingConsumer(AsyncWebsocketConsumer):
             return
 
         await self.channel_layer.group_add(self.room_group, self.channel_name)
+        await self._join_session_group()
         await self.accept()
 
     async def disconnect(self, close_code):
         if hasattr(self, 'room_group'):
             await self.channel_layer.group_discard(self.room_group, self.channel_name)
+        await self._leave_session_group()
 
     async def receive(self, text_data):
         data = json.loads(text_data)

@@ -1,10 +1,14 @@
 import hashlib
+import os
 import re
 import secrets
 import string
 import uuid
 from datetime import timedelta
 from django.core.cache import cache
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.storage import default_storage
+from django.core.validators import validate_email as django_validate_email
 from django.db import models
 from django.db.models import Count, Q
 from django.utils import timezone
@@ -16,6 +20,7 @@ from rest_framework.views import APIView
 
 from .utils import (
     clear_login_failures,
+    enforce_single_device_session,
     get_login_lockout,
     record_login_failure,
     register_or_update_device,
@@ -33,8 +38,10 @@ from .serializers import (
     ResetPasswordSerializer,
     SendOTPSerializer,
     VerifyOTPSerializer,
+    VersionedTokenRefreshSerializer,
     get_tokens,
 )
+from rest_framework_simplejwt.views import TokenRefreshView as BaseTokenRefreshView
 
 User = get_user_model()
 
@@ -92,8 +99,13 @@ class LoginView(APIView):
         if identifier:
             clear_login_failures(identifier)
         user.set_online()
-        register_or_update_device(user, request, request.data)
+        enforce_single_device_session(user, request, request.data)
         return Response(auth_payload(user, request))
+
+
+class VersionedTokenRefreshView(BaseTokenRefreshView):
+    """Refresh JWT access token while enforcing token_version checks."""
+    serializer_class = VersionedTokenRefreshSerializer
 
 
 class LogoutView(APIView):
@@ -2059,11 +2071,15 @@ class ChatThemeView(APIView):
 
 
 class ChatBackupView(APIView):
-    """Get backup status or create a new manual chat backup."""
+    """Get backup status/settings, update backup preferences, or create a manual chat backup (with optional Google Drive upload)."""
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
+        from .user_preferences import get_google_drive_status
+
         prefs = get_section_preferences(request.user.id, "chats")
+        sec_prefs = get_section_preferences(request.user.id, "security")
+        gdrive = get_google_drive_status(request.user.id)
         return Response({
             "last_backup_at": prefs.get("last_backup_at"),
             "last_backup_size": prefs.get("last_backup_size", 0),
@@ -2071,38 +2087,107 @@ class ChatBackupView(APIView):
             "auto_backup_frequency": prefs.get("auto_backup_frequency", "off"),
             "backup_over_wifi_only": prefs.get("backup_over_wifi_only", True),
             "include_videos": prefs.get("include_videos", True),
+            "encrypted_backup": bool(sec_prefs.get("encrypted_backup", False)),
+            **gdrive,
         })
 
+    def patch(self, request):
+        data = request.data
+        updates = {}
+        if "auto_backup_frequency" in data:
+            valid = ("off", "manual_only", "daily", "weekly", "monthly")
+            freq = str(data["auto_backup_frequency"]).strip().lower()
+            if freq not in valid:
+                return Response(
+                    {"detail": f"auto_backup_frequency must be one of: {', '.join(valid)}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            updates["auto_backup_frequency"] = freq
+        if "backup_over_wifi_only" in data:
+            updates["backup_over_wifi_only"] = bool(data["backup_over_wifi_only"])
+        if "include_videos" in data:
+            updates["include_videos"] = bool(data["include_videos"])
+        if updates:
+            update_section_preferences(request.user.id, "chats", updates)
+        if "encrypted_backup" in data:
+            update_section_preferences(request.user.id, "security", {"encrypted_backup": bool(data["encrypted_backup"])})
+        return self.get(request)
+
+    put = patch
+
     def post(self, request):
+        from .user_preferences import get_google_drive_status, upload_backup_to_google_drive
+
         include_videos = request.data.get("include_videos", True)
+        gdrive = get_google_drive_status(request.user.id)
+        explicit_drive = request.data.get("upload_to_drive")
+
+        if explicit_drive is True and not gdrive["google_drive_connected"]:
+            return Response(
+                {
+                    "detail": "Google Drive is not connected. Connect Google Drive first or omit upload_to_drive for local backup.",
+                    "google_drive_connected": False,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         result = create_chat_backup(request.user, include_videos=bool(include_videos))
+        drive_result = {
+            "uploaded_to_drive": False,
+            "google_drive_connected": gdrive["google_drive_connected"],
+            "drive_file_id": gdrive.get("drive_file_id", ""),
+            "drive_synced_at": gdrive.get("drive_synced_at"),
+        }
+
+        should_upload = gdrive["google_drive_connected"] and explicit_drive is not False
+        if should_upload:
+            try:
+                drive_result.update(upload_backup_to_google_drive(request.user, result["backup_payload"]))
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
         return Response({
             "detail": "Chat backup created successfully.",
             **result["backup_info"],
+            **drive_result,
             "backup_payload": result["backup_payload"],
         }, status=status.HTTP_201_CREATED)
 
 
 class ChatRestoreView(APIView):
-    """Restore chat messages and preferences from backup data."""
+    """Restore chat conversations, messages, and preferences from backup JSON or connected Google Drive."""
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        backup_data = request.data.get("backup_payload") or request.data
+        from .user_preferences import (
+            download_backup_from_google_drive,
+            get_google_drive_status,
+            restore_chat_backup,
+        )
+
+        source = str(request.data.get("source") or "").strip().lower()
+        backup_data = request.data.get("backup_payload")
+        if backup_data is None and "conversations" in request.data:
+            backup_data = request.data
+
+        if source == "google_drive" or (backup_data is None and get_google_drive_status(request.user.id)["google_drive_connected"]):
+            try:
+                backup_data = download_backup_from_google_drive(request.user)
+                source = "google_drive"
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
         if not isinstance(backup_data, dict) or "conversations" not in backup_data:
             return Response(
-                {"detail": "Invalid backup payload format. 'conversations' key required."},
+                {"detail": "Invalid backup payload format. Provide 'backup_payload' with 'conversations' or use source='google_drive'."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Restore settings if present
-        if "settings" in backup_data and isinstance(backup_data["settings"], dict):
-            update_user_preferences(request.user.id, backup_data["settings"])
-
+        restore_stats = restore_chat_backup(request.user, backup_data)
         return Response({
             "detail": "Chat backup restored successfully.",
-            "total_conversations_restored": len(backup_data.get("conversations", [])),
-            "total_messages_restored": backup_data.get("total_messages", 0),
+            "source": source or "payload",
+            **restore_stats,
         })
 
 
@@ -3723,7 +3808,14 @@ class BusinessProfileView(APIView):
             "exi_id": user.exi_id,
             "categories": prefs.get("categories", []),
             "working_hours": prefs.get("working_hours", {}),
+            "open_24_7": prefs.get("open_24_7", False),
+            "business_type": prefs.get("business_type", ""),
+            "business_phone": prefs.get("business_phone", ""),
+            "business_email": prefs.get("business_email", ""),
+            "pin_code": prefs.get("pin_code", ""),
             "social_links": prefs.get("social_links", {}),
+            "onboarding_status": (prefs.get("onboarding") or {}).get("status", "not_started"),
+            "verification_status": (prefs.get("onboarding") or {}).get("verification_status", "not_submitted"),
             "verified": prefs.get("verified", False),
             "rating": prefs.get("rating", None),
             "review_count": prefs.get("review_count", 0),
@@ -3993,6 +4085,13 @@ def _calculate_opening_status(working_hours):
             "is_open_now": True,
             "status_text": "Open Now",
             "today_hours": "Hours not specified",
+        }
+
+    if today_rule.get("open_24_7"):
+        return {
+            "is_open_now": True,
+            "status_text": "Open 24/7",
+            "today_hours": "Open 24 hours",
         }
 
     if today_rule.get("is_closed"):
@@ -4333,7 +4432,12 @@ class PublicBusinessProfileView(APIView):
             "bio": biz_user.bio,
             "business_address": biz_user.business_address,
             "business_website": biz_user.business_website,
-            "phone": biz_user.phone,
+            "phone": biz_prefs.get("business_phone") or biz_user.phone,
+            "business_phone": biz_prefs.get("business_phone") or biz_user.phone,
+            "business_email": biz_prefs.get("business_email") or "",
+            "pin_code": biz_prefs.get("pin_code") or "",
+            "business_type": biz_prefs.get("business_type") or "",
+            "open_24_7": biz_prefs.get("open_24_7", False),
             "avatar_url": avatar_url,
             "is_verified": biz_prefs.get("verified", True),
             "opening_status": opening_status,
@@ -6202,5 +6306,1288 @@ class VaultHistoryView(APIView):
             "count": len(history),
             "history": history,
         }, status=status.HTTP_200_OK)
+
+
+# ============================================================
+# BUSINESS ONBOARDING (5-STEP FLOW)
+# ============================================================
+
+DAYS_OF_WEEK = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+
+BUSINESS_TYPES = (
+    ("sole_proprietorship", "Sole Proprietorship"),
+    ("partnership", "Partnership"),
+    ("llp", "Limited Liability Partnership (LLP)"),
+    ("private_limited", "Private Limited Company"),
+    ("public_limited", "Public Limited Company"),
+    ("opc", "One Person Company (OPC)"),
+    ("freelancer", "Freelancer / Individual Professional"),
+    ("other", "Other"),
+)
+
+PROOF_TYPES = (
+    ("gst_certificate", "GST Registration Certificate"),
+    ("shop_establishment_license", "Shop & Establishment License"),
+    ("udyam_msme", "Udyam (MSME Registration)"),
+    ("incorporation_or_partnership_deed", "Certificate of Incorporation / Partnership Deed"),
+    ("fssai_license", "FSSAI Licence (Food Business)"),
+)
+
+_BUSINESS_TYPE_KEYS = {k for k, _ in BUSINESS_TYPES}
+_PROOF_TYPE_KEYS = {k for k, _ in PROOF_TYPES}
+_PROOF_TYPE_LABELS = dict(PROOF_TYPES)
+_BUSINESS_TYPE_LABELS = dict(BUSINESS_TYPES)
+
+PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
+GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+PIN_CODE_REGEX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-\s]{2,9}$")
+TIME_24H_REGEX = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+TIME_12H_REGEX = re.compile(r"^(0?[1-9]|1[0-2]):([0-5]\d)\s*(AM|PM)$", re.IGNORECASE)
+
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_PROOF_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _parse_bool(val, default=False):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "on", "t"):
+        return True
+    if s in ("false", "0", "no", "off", "f"):
+        return False
+    return default
+
+
+def _normalize_time_str(val):
+    """Parse '09:00', '9:00 AM', '21:30', etc. into 'HH:MM' 24-hour string."""
+    s = str(val or "").strip()
+    m24 = TIME_24H_REGEX.match(s)
+    if m24:
+        return f"{m24.group(1)}:{m24.group(2)}"
+    m12 = TIME_12H_REGEX.match(s)
+    if m12:
+        hour = int(m12.group(1))
+        minute = m12.group(2)
+        ampm = m12.group(3).upper()
+        if ampm == "AM":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+        return f"{hour:02d}:{minute}"
+    short_m = re.match(r"^(\d):([0-5]\d)$", s)
+    if short_m:
+        return f"0{short_m.group(1)}:{short_m.group(2)}"
+    return None
+
+
+def _normalize_choice(value, valid_keys, alias_map=None):
+    raw = str(value or "").strip().lower().replace(" ", "_").replace("-", "_").replace("&", "and")
+    if raw in valid_keys:
+        return raw
+    if alias_map and raw in alias_map:
+        return alias_map[raw]
+    return None
+
+
+def _build_media_url(request, storage_path):
+    if not storage_path:
+        return None
+    try:
+        rel_url = default_storage.url(storage_path)
+        return request.build_absolute_uri(rel_url) if request else rel_url
+    except Exception:
+        return storage_path
+
+
+def _save_uploaded_file(uploaded_file, subdir, allowed_exts):
+    ext = os.path.splitext(uploaded_file.name or "")[1].lower()
+    if ext not in allowed_exts:
+        allowed_list = ", ".join(sorted(allowed_exts))
+        return None, f"Unsupported file format '{ext or 'unknown'}'. Allowed: {allowed_list}."
+    if uploaded_file.size and uploaded_file.size > MAX_UPLOAD_BYTES:
+        return None, "File size exceeds 10 MB limit."
+    filename = f"{uuid.uuid4().hex}{ext}"
+    rel_path = os.path.join(subdir, filename).replace("\\", "/")
+    saved_path = default_storage.save(rel_path, uploaded_file)
+    return saved_path, None
+
+
+def _get_onboarding_state(user):
+    prefs = get_section_preferences(user.id, "business") or {}
+    onboarding = dict(prefs.get("onboarding") or {})
+
+    details = dict(onboarding.get("details") or {})
+    if not details.get("business_name") and user.business_name:
+        details["business_name"] = user.business_name
+    if not details.get("categories") and prefs.get("categories"):
+        details["categories"] = prefs["categories"]
+        details.setdefault("category", prefs["categories"][0])
+    if not details.get("short_description") and user.bio:
+        details["short_description"] = user.bio
+
+    contact_location = dict(onboarding.get("contact_location") or {})
+    if not contact_location.get("shop_address") and user.business_address:
+        contact_location["shop_address"] = user.business_address
+
+    business_hours = dict(onboarding.get("business_hours") or {})
+    if not business_hours and prefs.get("working_hours"):
+        wh = prefs["working_hours"]
+        is_24_7 = all(
+            isinstance(wh.get(d), dict) and wh[d].get("open_24_7") for d in DAYS_OF_WEEK
+        )
+        open_days = [
+            d for d in DAYS_OF_WEEK
+            if isinstance(wh.get(d), dict) and not wh[d].get("is_closed", False)
+        ]
+        sample_day = next((wh[d] for d in open_days if isinstance(wh.get(d), dict)), {})
+        business_hours = {
+            "open_24_7": is_24_7,
+            "open_days": open_days,
+            "open_at": sample_day.get("open", ""),
+            "closes_at": sample_day.get("close", ""),
+            "working_hours": wh,
+        }
+
+    verification = dict(onboarding.get("verification") or {})
+
+    completed_steps = dict(onboarding.get("completed_steps") or {})
+    completed_steps.setdefault("details", False)
+    completed_steps.setdefault("contact_location", False)
+    completed_steps.setdefault("business_hours", False)
+    completed_steps.setdefault("verification", False)
+    completed_steps.setdefault("submitted", False)
+
+    status_val = onboarding.get("status", "not_started")
+    if status_val == "not_started" and any(completed_steps.values()):
+        status_val = "draft"
+
+    return {
+        "status": status_val,
+        "verification_status": onboarding.get("verification_status", "not_submitted"),
+        "submitted_at": onboarding.get("submitted_at"),
+        "completed_steps": completed_steps,
+        "details": details,
+        "contact_location": contact_location,
+        "business_hours": business_hours,
+        "verification": verification,
+    }
+
+
+def _save_onboarding_state(user, state, extra_business_prefs=None):
+    prefs = get_section_preferences(user.id, "business") or {}
+    prefs["onboarding"] = state
+    if extra_business_prefs:
+        prefs.update(extra_business_prefs)
+    update_section_preferences(user.id, "business", prefs)
+
+
+def _missing_requirements(state):
+    missing = []
+    steps = state["completed_steps"]
+    if not steps.get("details"):
+        missing.append("Step 1 (Business Details): business_name and category are required.")
+    if not steps.get("contact_location"):
+        missing.append(
+            "Step 2 (Contact & Location): business_phone, business_email, shop_address, and pin_code are required."
+        )
+    if not steps.get("business_hours"):
+        missing.append(
+            "Step 3 (Business Hours): configure open_24_7 or open_days with open_at and closes_at."
+        )
+    if not steps.get("verification"):
+        missing.append(
+            "Step 4 (Verification): business_type, owner_name, pan, proof_type, and proof_document are required."
+        )
+    return missing
+
+
+def _mask_pan(pan):
+    if not pan or len(pan) != 10:
+        return pan or ""
+    return f"{pan[:2]}****{pan[6:]}"
+
+
+def _format_onboarding_response(user, state, request=None):
+    details = dict(state["details"])
+    if details.get("logo_path"):
+        details["logo_url"] = _build_media_url(request, details["logo_path"])
+    elif user.profile_photo:
+        try:
+            details["logo_url"] = (
+                request.build_absolute_uri(user.profile_photo.url)
+                if request
+                else user.profile_photo.url
+            )
+        except Exception:
+            details["logo_url"] = details.get("logo_url")
+
+    verification = dict(state["verification"])
+    if verification.get("proof_document_path"):
+        verification["proof_document_url"] = _build_media_url(
+            request, verification["proof_document_path"]
+        )
+    if verification.get("pan"):
+        verification["pan_masked"] = _mask_pan(verification["pan"])
+
+    missing = _missing_requirements(state)
+    steps = state["completed_steps"]
+    next_step = 5
+    for idx, key in enumerate(("details", "contact_location", "business_hours", "verification"), start=1):
+        if not steps.get(key):
+            next_step = idx
+            break
+
+    return {
+        "onboarding_status": state["status"],
+        "verification_status": state["verification_status"],
+        "is_business": user.is_business,
+        "current_step": next_step,
+        "completed_steps": steps,
+        "missing_requirements": missing,
+        "ready_to_submit": len(missing) == 0,
+        "submitted_at": state.get("submitted_at"),
+        "business_details": details,
+        "contact_location": state["contact_location"],
+        "business_hours": state["business_hours"],
+        "verification": verification,
+        "choices": {
+            "business_types": [{"value": k, "label": v} for k, v in BUSINESS_TYPES],
+            "proof_types": [{"value": k, "label": v} for k, v in PROOF_TYPES],
+            "days": list(DAYS_OF_WEEK),
+        },
+    }
+
+
+class BusinessOnboardingOverviewView(APIView):
+    """
+    GET /api/business/onboarding/
+    Returns current 5-step onboarding draft, completion status, and allowed choices.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        state = _get_onboarding_state(request.user)
+        return Response(_format_onboarding_response(request.user, state, request=request))
+
+
+class BusinessDetailsStepView(APIView):
+    """
+    Step 1: Business Details
+    GET / POST / PATCH /api/business/onboarding/details/
+    Fields: business_name, category (or categories), short_description, logo
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        state = _get_onboarding_state(request.user)
+        formatted = _format_onboarding_response(request.user, state, request=request)
+        return Response({
+            "step": 1,
+            "completed": state["completed_steps"]["details"],
+            "business_details": formatted["business_details"],
+        })
+
+    def post(self, request):
+        user = request.user
+        data = request.data
+        state = _get_onboarding_state(user)
+        existing = state["details"]
+
+        business_name = str(
+            data.get("business_name") if "business_name" in data else existing.get("business_name", "")
+        ).strip()
+        if len(business_name) < 2:
+            return Response(
+                {"business_name": ["Business name must be at least 2 characters."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        business_name = business_name[:100]
+
+        raw_categories = data.get("categories") if "categories" in data else None
+        raw_category = data.get("category") if "category" in data else None
+        categories = []
+        if raw_categories is not None:
+            if isinstance(raw_categories, str):
+                categories = [c.strip()[:50] for c in raw_categories.split(",") if c.strip()]
+            elif isinstance(raw_categories, (list, tuple)):
+                categories = [str(c).strip()[:50] for c in raw_categories if str(c).strip()]
+        if raw_category:
+            cat_str = str(raw_category).strip()[:50]
+            if cat_str and cat_str not in categories:
+                categories.insert(0, cat_str)
+        if not categories and "category" not in data and "categories" not in data:
+            categories = list(existing.get("categories") or [])
+        if not categories:
+            return Response(
+                {"category": ["At least one business category is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        categories = categories[:10]
+
+        desc_key = next(
+            (k for k in ("short_description", "description", "about", "bio") if k in data),
+            None,
+        )
+        short_description = (
+            str(data.get(desc_key) or "").strip()[:300]
+            if desc_key
+            else existing.get("short_description", "")
+        )
+
+        logo_file = (
+            request.FILES.get("logo")
+            or request.FILES.get("business_logo")
+            or request.FILES.get("profile_photo")
+        )
+        logo_path = existing.get("logo_path", "")
+        logo_url = existing.get("logo_url")
+        if logo_file:
+            saved_path, err = _save_uploaded_file(
+                logo_file, f"business_logos/{user.id}", ALLOWED_IMAGE_EXTS
+            )
+            if err:
+                return Response({"logo": [err]}, status=status.HTTP_400_BAD_REQUEST)
+            logo_path = saved_path
+            logo_url = _build_media_url(request, saved_path)
+            user.profile_photo = saved_path
+        elif "logo_url" in data and data.get("logo_url"):
+            logo_url = str(data["logo_url"]).strip()[:500]
+
+        user.business_name = business_name
+        if short_description:
+            user.bio = short_description[:160]
+        update_fields = ["business_name", "bio"]
+        if logo_file:
+            update_fields.append("profile_photo")
+        user.save(update_fields=update_fields)
+
+        state["details"] = {
+            "business_name": business_name,
+            "category": categories[0],
+            "categories": categories,
+            "short_description": short_description,
+            "logo_path": logo_path,
+            "logo_url": logo_url,
+        }
+        state["completed_steps"]["details"] = True
+        if state["status"] == "not_started":
+            state["status"] = "draft"
+
+        _save_onboarding_state(
+            user,
+            state,
+            extra_business_prefs={"categories": categories},
+        )
+        formatted = _format_onboarding_response(user, state, request=request)
+        return Response({
+            "detail": "Business details saved successfully.",
+            "step": 1,
+            "completed_steps": state["completed_steps"],
+            "business_details": formatted["business_details"],
+        })
+
+    patch = post
+    put = post
+
+
+class BusinessContactLocationStepView(APIView):
+    """
+    Step 2: Contact & Location
+    GET / POST / PATCH /api/business/onboarding/contact-location/
+    Fields: business_phone, email (or business_email), shop_address, pin_code
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        state = _get_onboarding_state(request.user)
+        return Response({
+            "step": 2,
+            "completed": state["completed_steps"]["contact_location"],
+            "contact_location": state["contact_location"],
+        })
+
+    def post(self, request):
+        from .models import normalize_phone
+
+        user = request.user
+        data = request.data
+        state = _get_onboarding_state(user)
+        existing = state["contact_location"]
+
+        raw_phone = (
+            data.get("business_phone")
+            if "business_phone" in data
+            else data.get("phone")
+            if "phone" in data
+            else existing.get("business_phone", "")
+        )
+        phone = normalize_phone(str(raw_phone or ""))
+        if len(phone) < 8 or len(phone) > 20:
+            return Response(
+                {"business_phone": ["Enter a valid business phone number."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_email = (
+            data.get("business_email")
+            if "business_email" in data
+            else data.get("email")
+            if "email" in data
+            else existing.get("business_email", "")
+        )
+        email = str(raw_email or "").strip().lower()
+        if not email:
+            return Response(
+                {"email": ["Business email is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            django_validate_email(email)
+        except DjangoValidationError:
+            return Response(
+                {"email": ["Enter a valid email address."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_address = (
+            data.get("shop_address")
+            if "shop_address" in data
+            else data.get("address")
+            if "address" in data
+            else data.get("business_address")
+            if "business_address" in data
+            else existing.get("shop_address", "")
+        )
+        shop_address = str(raw_address or "").strip()
+        if len(shop_address) < 4:
+            return Response(
+                {"shop_address": ["Enter a valid shop address."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        shop_address = shop_address[:255]
+
+        raw_pin = next(
+            (data.get(k) for k in ("pin_code", "pincode", "postal_code", "zip_code") if k in data),
+            existing.get("pin_code", ""),
+        )
+        pin_code = str(raw_pin or "").strip()
+        if not PIN_CODE_REGEX.match(pin_code):
+            return Response(
+                {"pin_code": ["Enter a valid PIN / postal code (e.g. 411001)."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        city = str(data.get("city", existing.get("city", "")) or "").strip()[:80]
+        state_name = str(data.get("state", existing.get("state", "")) or "").strip()[:80]
+        website = str(
+            data.get("business_website", data.get("website", existing.get("business_website", ""))) or ""
+        ).strip()[:200]
+
+        full_address = f"{shop_address}, {pin_code}" if pin_code not in shop_address else shop_address
+        user.business_address = full_address[:255]
+        update_fields = ["business_address"]
+        if website:
+            user.business_website = website
+            update_fields.append("business_website")
+        user.save(update_fields=update_fields)
+
+        state["contact_location"] = {
+            "business_phone": phone,
+            "business_email": email,
+            "email": email,
+            "shop_address": shop_address,
+            "pin_code": pin_code,
+            "formatted_address": user.business_address,
+            "city": city,
+            "state": state_name,
+            "business_website": website or user.business_website,
+        }
+        state["completed_steps"]["contact_location"] = True
+        if state["status"] == "not_started":
+            state["status"] = "draft"
+
+        _save_onboarding_state(user, state)
+        return Response({
+            "detail": "Business contact and location saved successfully.",
+            "step": 2,
+            "completed_steps": state["completed_steps"],
+            "contact_location": state["contact_location"],
+        })
+
+    patch = post
+    put = post
+
+
+class BusinessHoursStepView(APIView):
+    """
+    Step 3: Business Hours
+    GET / POST / PATCH /api/business/onboarding/hours/
+    Fields: open_24_7 (bool / 'on'|'off'), open_days (list of weekdays), open_at, closes_at
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        state = _get_onboarding_state(request.user)
+        return Response({
+            "step": 3,
+            "completed": state["completed_steps"]["business_hours"],
+            "business_hours": state["business_hours"],
+        })
+
+    def post(self, request):
+        user = request.user
+        data = request.data
+        state = _get_onboarding_state(user)
+
+        raw_24_7 = (
+            data.get("open_24_7")
+            if "open_24_7" in data
+            else data.get("is_24_7")
+            if "is_24_7" in data
+            else False
+        )
+        open_24_7 = _parse_bool(raw_24_7, default=False)
+
+        if open_24_7:
+            working_hours = {
+                day: {"open": "00:00", "close": "23:59", "is_closed": False, "open_24_7": True}
+                for day in DAYS_OF_WEEK
+            }
+            hours_record = {
+                "open_24_7": True,
+                "open_days": list(DAYS_OF_WEEK),
+                "open_at": "00:00",
+                "closes_at": "23:59",
+                "working_hours": working_hours,
+            }
+        else:
+            raw_days = (
+                data.get("open_days")
+                if "open_days" in data
+                else data.get("days")
+                if "days" in data
+                else data.get("working_days")
+            )
+            if isinstance(raw_days, str):
+                raw_days = [d.strip() for d in raw_days.split(",") if d.strip()]
+            elif not isinstance(raw_days, (list, tuple)):
+                raw_days = []
+
+            day_aliases = {
+                "mon": "monday",
+                "tue": "tuesday",
+                "tues": "tuesday",
+                "wed": "wednesday",
+                "thu": "thursday",
+                "thur": "thursday",
+                "thurs": "thursday",
+                "fri": "friday",
+                "sat": "saturday",
+                "sun": "sunday",
+            }
+            open_days = []
+            for d in raw_days:
+                key = str(d).strip().lower()
+                key = day_aliases.get(key, key)
+                if key not in DAYS_OF_WEEK:
+                    return Response(
+                        {"open_days": [f"Invalid day '{d}'. Valid days: {', '.join(DAYS_OF_WEEK)}."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if key not in open_days:
+                    open_days.append(key)
+
+            if not open_days:
+                return Response(
+                    {"open_days": ["Select at least one open day or turn open_24_7 on."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            raw_open = data.get("open_at") if "open_at" in data else data.get("opens_at")
+            raw_close = data.get("closes_at") if "closes_at" in data else data.get("close_at")
+            open_at = _normalize_time_str(raw_open)
+            closes_at = _normalize_time_str(raw_close)
+
+            if not open_at:
+                return Response(
+                    {"open_at": ["Enter a valid opening time (e.g. '09:00' or '09:00 AM')."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not closes_at:
+                return Response(
+                    {"closes_at": ["Enter a valid closing time (e.g. '21:00' or '09:00 PM')."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if open_at == closes_at:
+                return Response(
+                    {"closes_at": ["Closing time must differ from opening time (or enable open_24_7)."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            working_hours = {}
+            for day in DAYS_OF_WEEK:
+                if day in open_days:
+                    working_hours[day] = {
+                        "open": open_at,
+                        "close": closes_at,
+                        "is_closed": False,
+                    }
+                else:
+                    working_hours[day] = {"is_closed": True}
+
+            hours_record = {
+                "open_24_7": False,
+                "open_days": open_days,
+                "open_at": open_at,
+                "closes_at": closes_at,
+                "working_hours": working_hours,
+            }
+
+        state["business_hours"] = hours_record
+        state["completed_steps"]["business_hours"] = True
+        if state["status"] == "not_started":
+            state["status"] = "draft"
+
+        _save_onboarding_state(
+            user,
+            state,
+            extra_business_prefs={"working_hours": working_hours, "open_24_7": open_24_7},
+        )
+        return Response({
+            "detail": "Business hours saved successfully.",
+            "step": 3,
+            "completed_steps": state["completed_steps"],
+            "business_hours": state["business_hours"],
+        })
+
+    patch = post
+    put = post
+
+
+class BusinessVerificationStepView(APIView):
+    """
+    Step 4: Verification (Business type, Tax & Identity, Proof of Business)
+    GET / POST / PATCH /api/business/onboarding/verification/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        state = _get_onboarding_state(request.user)
+        formatted = _format_onboarding_response(request.user, state, request=request)
+        return Response({
+            "step": 4,
+            "completed": state["completed_steps"]["verification"],
+            "verification_status": state["verification_status"],
+            "verification": formatted["verification"],
+            "choices": {
+                "business_types": formatted["choices"]["business_types"],
+                "proof_types": formatted["choices"]["proof_types"],
+            },
+        })
+
+    def post(self, request):
+        user = request.user
+        data = request.data
+        state = _get_onboarding_state(user)
+        existing = state["verification"]
+
+        btype_aliases = {
+            "proprietorship": "sole_proprietorship",
+            "sole_proprietor": "sole_proprietorship",
+            "individual": "freelancer",
+            "pvt_ltd": "private_limited",
+            "private_ltd": "private_limited",
+            "public_ltd": "public_limited",
+            "one_person_company": "opc",
+        }
+        raw_btype = data.get("business_type") if "business_type" in data else existing.get("business_type")
+        business_type = _normalize_choice(raw_btype, _BUSINESS_TYPE_KEYS, btype_aliases)
+        if not business_type:
+            return Response(
+                {
+                    "business_type": [
+                        f"Select a valid business_type: {', '.join(k for k, _ in BUSINESS_TYPES)}."
+                    ]
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        owner_name = str(
+            next(
+                (
+                    data.get(k)
+                    for k in (
+                        "owner_name",
+                        "owner_or_authorised_signatory",
+                        "authorised_signatory",
+                        "authorized_signatory",
+                    )
+                    if k in data
+                ),
+                existing.get("owner_name", ""),
+            )
+            or ""
+        ).strip()
+        if len(owner_name) < 2:
+            return Response(
+                {"owner_name": ["Owner / authorised signatory name is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pan = str(
+            data.get("pan") if "pan" in data else data.get("pan_number", existing.get("pan", "")) or ""
+        ).strip().upper()
+        if not PAN_REGEX.match(pan):
+            return Response(
+                {"pan": ["Enter a valid 10-character PAN (e.g. ABCDE1234F)."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        gstin = str(
+            data.get("gstin")
+            if "gstin" in data
+            else data.get("gst_number", existing.get("gstin", "")) or ""
+        ).strip().upper()
+        if gstin and not GSTIN_REGEX.match(gstin):
+            return Response(
+                {"gstin": ["Enter a valid 15-character GSTIN (e.g. 27ABCDE1234F1Z5)."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        proof_aliases = {
+            "gst": "gst_certificate",
+            "gst_registration_certificate": "gst_certificate",
+            "shop_and_establishment_license": "shop_establishment_license",
+            "shop_and_establishment": "shop_establishment_license",
+            "shop_act": "shop_establishment_license",
+            "udyam": "udyam_msme",
+            "msme": "udyam_msme",
+            "udyam_registration": "udyam_msme",
+            "certificate_of_incorporation": "incorporation_or_partnership_deed",
+            "partnership_deed": "incorporation_or_partnership_deed",
+            "incorporation": "incorporation_or_partnership_deed",
+            "fssai": "fssai_license",
+            "fssai_licence": "fssai_license",
+        }
+        raw_proof = (
+            data.get("proof_type")
+            if "proof_type" in data
+            else data.get("document_type", existing.get("proof_type"))
+        )
+        proof_type = _normalize_choice(raw_proof, _PROOF_TYPE_KEYS, proof_aliases)
+        if not proof_type:
+            return Response(
+                {
+                    "proof_type": [
+                        f"Select a valid proof_type: {', '.join(k for k, _ in PROOF_TYPES)}."
+                    ]
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        proof_file = (
+            request.FILES.get("proof_document")
+            or request.FILES.get("proof_file")
+            or request.FILES.get("document_file")
+            or request.FILES.get("photo")
+        )
+        proof_path = existing.get("proof_document_path", "")
+        proof_url = existing.get("proof_document_url", "")
+        if proof_file:
+            saved_path, err = _save_uploaded_file(
+                proof_file, f"business_verification/{user.id}", ALLOWED_PROOF_EXTS
+            )
+            if err:
+                return Response({"proof_document": [err]}, status=status.HTTP_400_BAD_REQUEST)
+            proof_path = saved_path
+            proof_url = _build_media_url(request, saved_path)
+        elif not proof_path:
+            return Response(
+                {"proof_document": ["Upload a clear photo/PDF of your proof of business."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        state["verification"] = {
+            "business_type": business_type,
+            "business_type_label": _BUSINESS_TYPE_LABELS[business_type],
+            "owner_name": owner_name[:120],
+            "pan": pan,
+            "gstin": gstin,
+            "proof_type": proof_type,
+            "proof_type_label": _PROOF_TYPE_LABELS[proof_type],
+            "proof_document_path": proof_path,
+            "proof_document_url": proof_url,
+        }
+        state["completed_steps"]["verification"] = True
+        if state["status"] == "not_started":
+            state["status"] = "draft"
+
+        _save_onboarding_state(
+            user,
+            state,
+            extra_business_prefs={"business_type": business_type},
+        )
+        formatted = _format_onboarding_response(user, state, request=request)
+        return Response({
+            "detail": "Verification details saved successfully.",
+            "step": 4,
+            "completed_steps": state["completed_steps"],
+            "verification": formatted["verification"],
+        })
+
+    patch = post
+    put = post
+
+
+class BusinessReviewView(APIView):
+    """
+    Step 5 (Review): GET /api/business/onboarding/review/
+    Returns complete summary of Steps 1-4 and readiness for final submission.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        state = _get_onboarding_state(request.user)
+        return Response({
+            "step": 5,
+            **_format_onboarding_response(request.user, state, request=request),
+        })
+
+
+class BusinessSubmitView(APIView):
+    """
+    Step 5 (Submit): POST /api/business/onboarding/submit/
+    Validates Steps 1-4 are complete, activates business profile, and marks submission for verification review.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        state = _get_onboarding_state(user)
+        missing = _missing_requirements(state)
+        if missing:
+            return Response(
+                {
+                    "detail": "Please complete all business onboarding steps before submitting.",
+                    "missing_requirements": missing,
+                    "completed_steps": state["completed_steps"],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        details = state["details"]
+        contact = state["contact_location"]
+        hours = state["business_hours"]
+        verification = state["verification"]
+
+        user.is_business = True
+        user.business_name = details["business_name"][:100]
+        user.business_address = contact.get("formatted_address", contact.get("shop_address", ""))[:255]
+        if contact.get("business_website"):
+            user.business_website = contact["business_website"][:200]
+        if details.get("short_description"):
+            user.bio = details["short_description"][:160]
+        user.save(
+            update_fields=[
+                "is_business",
+                "business_name",
+                "business_address",
+                "business_website",
+                "bio",
+            ]
+        )
+
+        now_iso = timezone.now().isoformat()
+        state["completed_steps"]["submitted"] = True
+        state["status"] = "submitted"
+        state["verification_status"] = "under_review"
+        state["submitted_at"] = now_iso
+
+        _save_onboarding_state(
+            user,
+            state,
+            extra_business_prefs={
+                "categories": details.get("categories", []),
+                "working_hours": hours.get("working_hours", {}),
+                "open_24_7": hours.get("open_24_7", False),
+                "business_type": verification.get("business_type", ""),
+                "business_phone": contact.get("business_phone", ""),
+                "business_email": contact.get("business_email", ""),
+                "pin_code": contact.get("pin_code", ""),
+                "verified": False,
+            },
+        )
+
+        share_ident = user.exi_id or str(user.id)
+        share_url = request.build_absolute_uri(f"/biz/{share_ident}/")
+        formatted = _format_onboarding_response(user, state, request=request)
+        return Response(
+            {
+                "detail": "Business profile submitted for verification review.",
+                "share_url": share_url,
+                **formatted,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+# ============================================================
+# OPTIONAL GOOGLE LOGIN & CONNECT GOOGLE DRIVE FOR CHAT BACKUP
+# ============================================================
+
+def _connect_drive_from_request(user, data):
+    """Exchange auth_code or accept access_token to connect Google Drive for a user."""
+    from .user_preferences import (
+        exchange_google_auth_code,
+        fetch_google_userinfo,
+        save_google_drive_connection,
+        verify_google_id_token,
+    )
+
+    auth_code = str(data.get("auth_code") or data.get("code") or "").strip()
+    access_token = str(data.get("access_token") or data.get("google_access_token") or "").strip()
+    refresh_token = str(data.get("refresh_token") or "").strip()
+    id_token = str(data.get("id_token") or "").strip()
+    redirect_uri = str(data.get("redirect_uri") or "").strip() or None
+
+    tokens = {}
+    profile_info = None
+
+    if auth_code:
+        tokens = exchange_google_auth_code(auth_code, redirect_uri=redirect_uri)
+        access_token = tokens.get("access_token", "")
+        if tokens.get("id_token"):
+            try:
+                profile_info = verify_google_id_token(tokens["id_token"])
+            except ValueError:
+                profile_info = None
+    elif access_token:
+        tokens = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_in": data.get("expires_in") or 3600,
+            "scope": "https://www.googleapis.com/auth/drive.appdata",
+        }
+    else:
+        raise ValueError("Provide auth_code or access_token to connect Google Drive.")
+
+    if not profile_info and id_token:
+        profile_info = verify_google_id_token(id_token)
+    if not profile_info:
+        profile_info = fetch_google_userinfo(access_token)
+
+    return save_google_drive_connection(user, profile_info, tokens=tokens, drive_connected=True)
+
+
+class GoogleLoginView(APIView):
+    """
+    POST /api/auth/google/
+    Optional Google Sign-In. Users may skip Google during registration and log in/link later.
+    Body: { "id_token": "...", "auth_code": "<optional>", "phone": "<optional>", "device_id": "..." }
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        from .models import normalize_phone
+        from .user_preferences import (
+            exchange_google_auth_code,
+            find_user_id_by_google_sub,
+            get_google_drive_status,
+            save_google_drive_connection,
+            verify_google_id_token,
+        )
+
+        allowed, retry_after = throttle_request(request, "google-login", limit=20, window_seconds=300)
+        if not allowed:
+            return too_many_requests("Too many login attempts. Try again later.", retry_after)
+
+        id_token = str(request.data.get("id_token") or "").strip()
+        if not id_token:
+            return Response({"id_token": ["id_token is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            profile_info = verify_google_id_token(id_token)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        sub = profile_info["sub"]
+        email = profile_info["email"]
+        is_new_user = False
+
+        user = None
+        linked_uid = find_user_id_by_google_sub(sub)
+        if linked_uid:
+            user = User.objects.filter(id=linked_uid).first()
+        if not user:
+            user = User.objects.filter(email__iexact=email).first()
+
+        if not user:
+            raw_phone = str(request.data.get("phone") or request.data.get("phone_number") or "").strip()
+            phone = None
+            if raw_phone:
+                norm = normalize_phone(raw_phone)
+                if len(norm) < 8:
+                    return Response({"phone": ["Enter a valid phone number."]}, status=status.HTTP_400_BAD_REQUEST)
+                if User.objects.filter(phone=norm).exists():
+                    return Response(
+                        {"phone": ["Phone number is already registered to another account."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                phone = norm
+
+            username_base = phone or email
+            username = (
+                username_base
+                if not User.objects.filter(username=username_base).exists()
+                else f"{username_base}_{secrets.token_hex(2)}"
+            )[:150]
+            full_name = (profile_info.get("name") or email.split("@")[0])[:100]
+            user = User(
+                email=email,
+                phone=phone,
+                full_name=full_name,
+                display_name=full_name[:50],
+                username=username,
+            )
+            user.set_unusable_password()
+            user.save()
+            is_new_user = True
+        elif not user.is_active:
+            return Response({"detail": "This account is disabled."}, status=status.HTTP_400_BAD_REQUEST)
+
+        tokens = None
+        drive_connected = False
+        auth_code = str(request.data.get("auth_code") or "").strip()
+        if auth_code:
+            try:
+                tokens = exchange_google_auth_code(
+                    auth_code,
+                    redirect_uri=str(request.data.get("redirect_uri") or "").strip() or None,
+                )
+                drive_connected = "drive" in str(tokens.get("scope") or "drive")
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        save_google_drive_connection(user, profile_info, tokens=tokens, drive_connected=drive_connected)
+        user.set_online()
+        enforce_single_device_session(user, request, request.data)
+        gdrive = get_google_drive_status(user.id)
+
+        return Response(
+            {
+                **auth_payload(user, request),
+                "is_new_user": is_new_user,
+                **gdrive,
+            },
+            status=status.HTTP_201_CREATED if is_new_user else status.HTTP_200_OK,
+        )
+
+
+class GoogleLinkView(APIView):
+    """
+    POST /api/auth/google/link/
+    Link a Google account later to an already-authenticated EXI user.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .user_preferences import (
+            find_user_id_by_google_sub,
+            save_google_drive_connection,
+            verify_google_id_token,
+        )
+
+        id_token = str(request.data.get("id_token") or "").strip()
+        if not id_token:
+            return Response({"id_token": ["id_token is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            profile_info = verify_google_id_token(id_token)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        existing_uid = find_user_id_by_google_sub(profile_info["sub"])
+        if existing_uid and existing_uid != request.user.id:
+            return Response(
+                {"detail": "This Google account is already linked to another EXI user."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not request.user.email and not User.objects.filter(email__iexact=profile_info["email"]).exclude(id=request.user.id).exists():
+            request.user.email = profile_info["email"]
+            request.user.save(update_fields=["email"])
+
+        gdrive = save_google_drive_connection(request.user, profile_info, drive_connected=False)
+        return Response({"detail": "Google account linked successfully.", **gdrive})
+
+
+class GoogleSkipView(APIView):
+    """
+    POST /api/auth/google/skip/
+    Mark that user skipped Google login during onboarding; can connect Google Drive later.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .user_preferences import get_google_drive_status
+
+        update_section_preferences(request.user.id, "google_drive", {"google_skipped": True})
+        return Response({
+            "detail": "Google login skipped. You can connect Google Drive anytime in Chat Backup settings.",
+            **get_google_drive_status(request.user.id),
+        })
+
+
+class GoogleDriveAuthUrlView(APIView):
+    """
+    GET /api/settings/chats/backup/google/auth-url/
+    Returns Google OAuth consent URL with drive.appdata scope for connecting Google Drive later.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        import urllib.parse
+        from django.conf import settings as django_settings
+
+        client_id = getattr(django_settings, "GOOGLE_OAUTH_CLIENT_ID", "")
+        if not client_id:
+            return Response(
+                {"detail": "GOOGLE_OAUTH_CLIENT_ID is not configured on the server."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        redirect_uri = str(
+            request.query_params.get("redirect_uri")
+            or getattr(django_settings, "GOOGLE_OAUTH_REDIRECT_URI", "")
+        ).strip()
+        scopes = getattr(
+            django_settings,
+            "GOOGLE_DRIVE_SCOPES",
+            ["openid", "email", "profile", "https://www.googleapis.com/auth/drive.appdata"],
+        )
+        state_token = secrets.token_urlsafe(24)
+        cache.set(
+            f"gdrive_oauth_state:{state_token}",
+            {"user_id": request.user.id, "redirect_uri": redirect_uri},
+            timeout=600,
+        )
+
+        params = urllib.parse.urlencode({
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(scopes),
+            "access_type": "offline",
+            "include_granted_scopes": "true",
+            "prompt": "consent",
+            "state": state_token,
+        })
+        auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
+        return Response({
+            "auth_url": auth_url,
+            "state": state_token,
+            "redirect_uri": redirect_uri,
+            "scopes": scopes,
+        })
+
+
+class GoogleDriveCallbackView(APIView):
+    """
+    GET /api/settings/chats/backup/google/callback/
+    Web OAuth redirect callback that exchanges ?code=...&state=... and connects Google Drive.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        error = request.query_params.get("error")
+        if error:
+            return Response({"detail": f"Google OAuth cancelled or failed: {error}"}, status=status.HTTP_400_BAD_REQUEST)
+
+        code = str(request.query_params.get("code") or "").strip()
+        state = str(request.query_params.get("state") or "").strip()
+        cached_state = cache.get(f"gdrive_oauth_state:{state}") if state else None
+        if not code or not isinstance(cached_state, dict):
+            return Response({"detail": "Invalid or expired OAuth state or code."}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = User.objects.filter(id=cached_state.get("user_id"), is_active=True).first()
+        if not user:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        cache.delete(f"gdrive_oauth_state:{state}")
+        try:
+            gdrive = _connect_drive_from_request(
+                user,
+                {"auth_code": code, "redirect_uri": cached_state.get("redirect_uri")},
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({"detail": "Google Drive connected successfully for chat backup.", **gdrive})
+
+
+class GoogleDriveConnectView(APIView):
+    """
+    POST /api/settings/chats/backup/google/connect/
+    Connect Google Drive anytime later using auth_code (serverAuthCode) or access_token.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        try:
+            gdrive = _connect_drive_from_request(request.user, request.data)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"detail": "Google Drive connected successfully for chat backup.", **gdrive})
+
+
+class GoogleDriveStatusView(APIView):
+    """GET /api/settings/chats/backup/google/status/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .user_preferences import get_google_drive_status
+
+        prefs = get_section_preferences(request.user.id, "chats") or {}
+        gdrive = get_google_drive_status(request.user.id)
+        return Response({
+            **gdrive,
+            "last_backup_at": prefs.get("last_backup_at"),
+            "last_backup_size": prefs.get("last_backup_size", 0),
+            "last_backup_size_kb": round(prefs.get("last_backup_size", 0) / 1024, 2),
+            "auto_backup_frequency": prefs.get("auto_backup_frequency", "off"),
+            "backup_over_wifi_only": prefs.get("backup_over_wifi_only", True),
+            "include_videos": prefs.get("include_videos", True),
+        })
+
+
+class GoogleDriveDisconnectView(APIView):
+    """
+    POST / DELETE /api/settings/chats/backup/google/disconnect/
+    Disconnect Google Drive backup (optionally pass unlink_login=true to also unlink Google Sign-In).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .user_preferences import disconnect_google_drive
+
+        unlink_login = bool(request.data.get("unlink_login", False))
+        gdrive = disconnect_google_drive(request.user.id, unlink_login=unlink_login)
+        return Response({"detail": "Google Drive disconnected.", **gdrive})
+
+    delete = post
 
 

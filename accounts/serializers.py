@@ -11,6 +11,8 @@ from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import serializers
+from rest_framework_simplejwt.exceptions import InvalidToken
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer as BaseTokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import OTPVerification, normalize_phone
@@ -30,6 +32,19 @@ def get_tokens(user):
         "access": str(refresh.access_token),
         "refresh": str(refresh),
     }
+
+
+class VersionedTokenRefreshSerializer(BaseTokenRefreshSerializer):
+    """Reject refresh tokens issued before the user's latest token_version."""
+
+    def validate(self, attrs):
+        refresh = self.token_class(attrs["refresh"])
+        user_id = refresh.get("user_id")
+        token_version = refresh.get("token_version", 0)
+        user = User.objects.filter(id=user_id, is_active=True).first()
+        if not user or token_version != user.token_version:
+            raise InvalidToken("Token has been revoked.")
+        return super().validate(attrs)
 
 
 def split_email_or_phone(value):
@@ -63,6 +78,8 @@ class ProfileSerializer(serializers.ModelSerializer):
     profession = serializers.SerializerMethodField()
     designation = serializers.SerializerMethodField()
     about = serializers.CharField(source="bio", read_only=True)
+    google_connected = serializers.SerializerMethodField()
+    google_drive_connected = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -88,6 +105,8 @@ class ProfileSerializer(serializers.ModelSerializer):
             "business_address",
             "business_website",
             "profile_setup_complete",
+            "google_connected",
+            "google_drive_connected",
             "date_joined",
         ]
         read_only_fields = fields
@@ -101,6 +120,14 @@ class ProfileSerializer(serializers.ModelSerializer):
     def get_live_note(self, obj):
         from .live_notes import get_live_note
         return get_live_note(obj.id)
+
+    def get_google_connected(self, obj):
+        from .user_preferences import get_google_drive_status
+        return get_google_drive_status(obj.id)["google_connected"]
+
+    def get_google_drive_connected(self, obj):
+        from .user_preferences import get_google_drive_status
+        return get_google_drive_status(obj.id)["google_drive_connected"]
 
 
 class PrivacyMaskedProfileMixin(serializers.Serializer):

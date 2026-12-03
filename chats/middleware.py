@@ -39,17 +39,20 @@ def get_token_from_scope(scope):
 class JWTAuthMiddleware(BaseMiddleware):
     async def __call__(self, scope, receive, send):
         scope["user"] = AnonymousUser()
+        scope["token_version"] = 0
         token = get_token_from_scope(scope)
 
         if token:
             try:
                 # Validates signature, expiry, and token type (access, not refresh).
                 access_token = AccessToken(token)
+                scope["token_version"] = access_token.get("token_version", 0)
                 scope["user"] = await get_user(
                     access_token["user_id"],
-                    access_token.get("token_version", 0),
+                    scope["token_version"],
                 )
             except (TokenError, KeyError):
                 scope["user"] = AnonymousUser()
+                scope["token_version"] = 0
 
         return await super().__call__(scope, receive, send)

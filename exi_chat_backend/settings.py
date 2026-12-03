@@ -183,6 +183,29 @@ CALL_ICE_SERVERS = [
 # FCM legacy server key for push notifications (leave blank to disable pushes)
 FCM_SERVER_KEY = ''
 
+# Google OAuth & Google Drive Chat Backup (optional login + optional Drive backup)
+GOOGLE_OAUTH_CLIENT_ID = os.environ.get('GOOGLE_OAUTH_CLIENT_ID', '')
+GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get('GOOGLE_OAUTH_CLIENT_SECRET', '')
+GOOGLE_OAUTH_REDIRECT_URI = os.environ.get(
+    'GOOGLE_OAUTH_REDIRECT_URI',
+    'http://127.0.0.1:8000/api/settings/chats/backup/google/callback/',
+)
+GOOGLE_OAUTH_ALLOWED_CLIENT_IDS = [
+    cid.strip()
+    for cid in os.environ.get('GOOGLE_OAUTH_ALLOWED_CLIENT_IDS', '').split(',')
+    if cid.strip()
+]
+GOOGLE_DRIVE_SCOPES = [
+    'openid',
+    'email',
+    'profile',
+    'https://www.googleapis.com/auth/drive.appdata',
+]
+
+# Enforce strict 1-device session for mobile: logging in on a new device
+# automatically revokes previous device JWTs, push tokens, and open sockets.
+SINGLE_DEVICE_LOGIN = os.environ.get('SINGLE_DEVICE_LOGIN', 'True').lower() in ('true', '1', 'yes')
+
 
 # Django REST Framework
 REST_FRAMEWORK = {

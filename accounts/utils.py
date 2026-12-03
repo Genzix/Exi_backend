@@ -62,6 +62,40 @@ def register_or_update_device(user, request, data=None):
     return device
 
 
+def enforce_single_device_session(user, request, data=None):
+    """Revoke prior JWTs, devices, and open WebSockets when SINGLE_DEVICE_LOGIN is enabled."""
+    from django.conf import settings as django_settings
+
+    data = data or {}
+    device_id = str(data.get("device_id") or "").strip()
+
+    if getattr(django_settings, "SINGLE_DEVICE_LOGIN", True):
+        user.revoke_all_sessions()
+        other_devices = UserDevice.objects.filter(user=user, is_active=True)
+        if device_id:
+            other_devices = other_devices.exclude(device_id=device_id)
+        other_devices.update(is_active=False, push_token="")
+
+        try:
+            from asgiref.sync import async_to_sync
+            from channels.layers import get_channel_layer
+
+            channel_layer = get_channel_layer()
+            if channel_layer is not None:
+                async_to_sync(channel_layer.group_send)(
+                    f"user_session_{user.id}",
+                    {
+                        "type": "session_revoked",
+                        "new_token_version": user.token_version,
+                        "detail": "Logged in on another device.",
+                    },
+                )
+        except Exception:
+            pass
+
+    return register_or_update_device(user, request, data)
+
+
 def get_or_create_privacy_settings(user):
     settings, _ = UserPrivacySettings.objects.get_or_create(user=user)
     return settings

@@ -1,11 +1,18 @@
+import base64
+import gzip
 import os
 import json
 import hashlib
 import logging
 import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta
 from django.conf import settings
+from django.core import signing
 from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
 from django.db.models import Sum, Q, Count
 
@@ -276,7 +283,23 @@ DEFAULT_PREFERENCES = {
         "use_biometrics": False,
         "auto_lock_timeout": 300,
         "vault_pin_hash": "",
-    }
+    },
+    "google_drive": {
+        "google_connected": False,
+        "google_skipped": False,
+        "google_drive_connected": False,
+        "google_sub": "",
+        "google_email": "",
+        "google_name": "",
+        "google_picture": "",
+        "drive_file_id": "",
+        "drive_file_name": "exi_chat_backup.json.gz",
+        "drive_synced_at": None,
+        "scopes": [],
+        "access_token_enc": "",
+        "refresh_token_enc": "",
+        "token_expires_at": None,
+    },
 }
 
 
@@ -1411,6 +1434,7 @@ def clear_user_media(
 def create_chat_backup(user, include_videos=True):
     """Create a structured backup dictionary of the user's chats, messages, and settings."""
     from chats.models import ConversationParticipant, Message
+    from chats.group_views import _get_group_meta
 
     participants = ConversationParticipant.objects.filter(
         user=user,
@@ -1430,10 +1454,13 @@ def create_chat_backup(user, include_videos=True):
                     "id": other.id,
                     "exi_id": other.exi_id,
                     "username": other.username,
+                    "phone": other.phone,
                     "display_name": other.display_name,
                 }
 
-        messages = Message.objects.filter(conversation=conv).order_by('created_at')
+        group_meta = _get_group_meta(conv.id) if conv.type == 'group' else None
+
+        messages = Message.objects.filter(conversation=conv).select_related('sender').order_by('created_at')
         if not include_videos:
             messages = messages.exclude(message_type='video')
 
@@ -1443,12 +1470,19 @@ def create_chat_backup(user, include_videos=True):
             msgs_list.append({
                 "id": str(m.id),
                 "sender_id": m.sender_id,
+                "sender_phone": getattr(m.sender, "phone", None),
+                "sender_exi_id": getattr(m.sender, "exi_id", None),
                 "is_me": m.sender_id == user.id,
                 "content": m.content,
+                "is_encrypted": m.is_encrypted,
+                "ciphertext": m.ciphertext,
+                "encryption_version": m.encryption_version,
+                "sender_device_id": m.sender_device_id,
                 "message_type": m.message_type,
                 "status": m.status,
                 "created_at": m.created_at.isoformat(),
                 "attachment_name": m.attachment_name,
+                "attachment_mime_type": m.attachment_mime_type,
                 "attachment_size": m.attachment_size,
             })
 
@@ -1456,6 +1490,7 @@ def create_chat_backup(user, include_videos=True):
             "conversation_id": str(conv.id),
             "type": conv.type,
             "other_participant": other_user,
+            "group_meta": group_meta,
             "is_archived": p.is_archived,
             "is_pinned": p.is_pinned,
             "is_muted": p.is_muted,
@@ -1463,16 +1498,23 @@ def create_chat_backup(user, include_videos=True):
             "messages": msgs_list,
         })
 
+    user_settings = json.loads(json.dumps(get_user_preferences(user.id)))
+    # Never include encrypted Google OAuth credentials inside backup archives.
+    if isinstance(user_settings.get("google_drive"), dict):
+        user_settings["google_drive"].pop("access_token_enc", None)
+        user_settings["google_drive"].pop("refresh_token_enc", None)
+
     backup_payload = {
-        "version": "1.0",
+        "version": "1.1",
         "exported_at": timezone.now().isoformat(),
         "user": {
             "id": user.id,
             "exi_id": user.exi_id,
+            "phone": user.phone,
             "display_name": user.display_name,
             "email": user.email,
         },
-        "settings": get_user_preferences(user.id),
+        "settings": user_settings,
         "conversations": conversations_data,
         "total_conversations": len(conversations_data),
         "total_messages": total_messages_count,
@@ -1499,6 +1541,545 @@ def create_chat_backup(user, include_videos=True):
         },
         "backup_payload": backup_payload,
     }
+
+
+def restore_chat_backup(user, backup_data):
+    """Idempotently restore user settings, conversations, participants, and messages from backup_data."""
+    import uuid as _uuid
+    from django.contrib.auth import get_user_model
+    from django.utils.dateparse import parse_datetime
+    from chats.models import Conversation, ConversationParticipant, Message
+    from chats.group_views import _save_group_meta
+
+    User = get_user_model()
+
+    # 1. Restore user preferences (preserving live Google Drive OAuth tokens)
+    settings_data = backup_data.get("settings")
+    if isinstance(settings_data, dict):
+        clean_settings = json.loads(json.dumps(settings_data))
+        clean_settings.pop("google_drive", None)
+        if clean_settings:
+            update_user_preferences(user.id, clean_settings)
+
+    restored_conversations = 0
+    restored_messages = 0
+    skipped_messages = 0
+
+    conversations = backup_data.get("conversations") or []
+    with transaction.atomic():
+        for conv_item in conversations:
+            if not isinstance(conv_item, dict):
+                continue
+            raw_cid = conv_item.get("conversation_id")
+            try:
+                conv_uuid = _uuid.UUID(str(raw_cid))
+            except Exception:
+                conv_uuid = _uuid.uuid4()
+
+            conv_type = conv_item.get("type") if conv_item.get("type") in ("direct", "group") else "direct"
+            conv, _ = Conversation.objects.get_or_create(
+                id=conv_uuid,
+                defaults={
+                    "type": conv_type,
+                    "disappearing_duration": conv_item.get("disappearing_duration"),
+                },
+            )
+            restored_conversations += 1
+
+            participant, _ = ConversationParticipant.objects.get_or_create(
+                conversation=conv,
+                user=user,
+            )
+            participant.deleted_at = None
+            participant.is_archived = bool(conv_item.get("is_archived", False))
+            participant.is_pinned = bool(conv_item.get("is_pinned", False))
+            participant.is_muted = bool(conv_item.get("is_muted", False))
+            participant.save(
+                update_fields=["deleted_at", "is_archived", "is_pinned", "is_muted"]
+            )
+
+            other_info = conv_item.get("other_participant")
+            if conv_type == "direct" and isinstance(other_info, dict):
+                other_user = None
+                if other_info.get("exi_id"):
+                    other_user = User.objects.filter(exi_id=other_info["exi_id"]).first()
+                if not other_user and other_info.get("phone"):
+                    other_user = User.objects.filter(phone=other_info["phone"]).first()
+                if not other_user and other_info.get("id"):
+                    other_user = User.objects.filter(id=other_info["id"]).first()
+                if other_user and other_user.id != user.id:
+                    ConversationParticipant.objects.get_or_create(
+                        conversation=conv,
+                        user=other_user,
+                    )
+
+            if conv_type == "group" and isinstance(conv_item.get("group_meta"), dict):
+                try:
+                    _save_group_meta(conv.id, conv_item["group_meta"])
+                except Exception:
+                    pass
+
+            for msg_item in conv_item.get("messages") or []:
+                if not isinstance(msg_item, dict):
+                    continue
+                raw_mid = msg_item.get("id")
+                try:
+                    msg_uuid = _uuid.UUID(str(raw_mid))
+                except Exception:
+                    msg_uuid = _uuid.uuid4()
+
+                if Message.objects.filter(id=msg_uuid).exists():
+                    skipped_messages += 1
+                    continue
+
+                sender = user if msg_item.get("is_me") else None
+                if not sender and msg_item.get("sender_exi_id"):
+                    sender = User.objects.filter(exi_id=msg_item["sender_exi_id"]).first()
+                if not sender and msg_item.get("sender_phone"):
+                    sender = User.objects.filter(phone=msg_item["sender_phone"]).first()
+                if not sender and msg_item.get("sender_id"):
+                    sender = User.objects.filter(id=msg_item["sender_id"]).first()
+                if not sender:
+                    sender = user
+
+                created_dt = parse_datetime(str(msg_item.get("created_at") or ""))
+                msg_obj = Message.objects.create(
+                    id=msg_uuid,
+                    conversation=conv,
+                    sender=sender,
+                    content=msg_item.get("content") or "",
+                    is_encrypted=bool(msg_item.get("is_encrypted", False)),
+                    ciphertext=msg_item.get("ciphertext") or "",
+                    encryption_version=int(msg_item.get("encryption_version") or 0),
+                    sender_device_id=msg_item.get("sender_device_id") or "",
+                    message_type=msg_item.get("message_type") or "text",
+                    status=msg_item.get("status") or "sent",
+                    attachment_name=msg_item.get("attachment_name") or "",
+                    attachment_mime_type=msg_item.get("attachment_mime_type") or "",
+                    attachment_size=msg_item.get("attachment_size"),
+                )
+                if created_dt:
+                    Message.objects.filter(id=msg_obj.id).update(created_at=created_dt)
+                restored_messages += 1
+
+    return {
+        "total_conversations_restored": restored_conversations,
+        "total_messages_restored": restored_messages,
+        "skipped_existing_messages": skipped_messages,
+    }
+
+
+# ============================================================
+# GOOGLE LOGIN & GOOGLE DRIVE BACKUP HELPERS (ZERO MIGRATIONS)
+# ============================================================
+
+def _token_key_bytes():
+    secret = getattr(settings, "SECRET_KEY", "") or "exi-default-key"
+    return hashlib.sha256(f"exi-gdrive-token:{secret}".encode("utf-8")).digest()
+
+
+def _encrypt_secret_token(plaintext):
+    if not plaintext:
+        return ""
+    raw = str(plaintext).encode("utf-8")
+    key = _token_key_bytes()
+    nonce = secrets.token_bytes(16)
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(raw):
+        block = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+        stream.extend(block)
+        counter += 1
+    cipher = bytes(b ^ s for b, s in zip(raw, stream))
+    return signing.dumps(base64.urlsafe_b64encode(nonce + cipher).decode("ascii"), salt="exi-gdrive")
+
+
+def _decrypt_secret_token(token_enc):
+    if not token_enc:
+        return ""
+    try:
+        b64 = signing.loads(token_enc, salt="exi-gdrive")
+        blob = base64.urlsafe_b64decode(b64.encode("ascii"))
+        nonce, cipher = blob[:16], blob[16:]
+        key = _token_key_bytes()
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(cipher):
+            block = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+            stream.extend(block)
+            counter += 1
+        return bytes(b ^ s for b, s in zip(cipher, stream)).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def _google_index_path():
+    return os.path.join(PREFS_DIR, "_google_sub_index.json")
+
+
+def _load_google_index():
+    path = _google_index_path()
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+    return {}
+
+
+def _save_google_index(index_data):
+    os.makedirs(PREFS_DIR, exist_ok=True)
+    path = _google_index_path()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(index_data, f, indent=2)
+
+
+def find_user_id_by_google_sub(google_sub):
+    if not google_sub:
+        return None
+    idx = _load_google_index()
+    uid = idx.get(str(google_sub))
+    try:
+        return int(uid) if uid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _http_json_request(url, method="GET", headers=None, body_bytes=None, timeout=15):
+    req = urllib.request.Request(url, data=body_bytes, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            err_body = json.loads(raw.decode("utf-8")) if raw else {"error": exc.reason}
+        except Exception:
+            err_body = {"error": raw.decode("utf-8", errors="replace")}
+        return exc.code, err_body
+    except Exception as exc:
+        raise ValueError(f"Google API request failed: {exc}")
+
+
+def verify_google_id_token(id_token):
+    token = str(id_token or "").strip()
+    if not token:
+        raise ValueError("id_token is required.")
+    url = "https://oauth2.googleapis.com/tokeninfo?" + urllib.parse.urlencode({"id_token": token})
+    code, payload = _http_json_request(url, method="GET")
+    if code != 200:
+        msg = payload.get("error_description") or payload.get("error") or "Invalid Google ID token."
+        raise ValueError(msg)
+
+    allowed_ids = set(getattr(settings, "GOOGLE_OAUTH_ALLOWED_CLIENT_IDS", []) or [])
+    primary_id = getattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "")
+    if primary_id:
+        allowed_ids.add(primary_id)
+    aud = str(payload.get("aud") or "")
+    if allowed_ids and aud not in allowed_ids:
+        raise ValueError("Google token audience mismatch.")
+
+    email_verified = str(payload.get("email_verified", "")).lower() in ("true", "1")
+    email = str(payload.get("email") or "").strip().lower()
+    sub = str(payload.get("sub") or "").strip()
+    if not sub or not email or not email_verified:
+        raise ValueError("Google account must have a verified email address.")
+
+    return {
+        "sub": sub,
+        "email": email,
+        "name": str(payload.get("name") or "").strip(),
+        "picture": str(payload.get("picture") or "").strip(),
+    }
+
+
+def exchange_google_auth_code(auth_code, redirect_uri=None):
+    client_id = getattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "")
+    client_secret = getattr(settings, "GOOGLE_OAUTH_CLIENT_SECRET", "")
+    if not client_id or not client_secret:
+        raise ValueError("Google OAuth is not configured on server (GOOGLE_OAUTH_CLIENT_ID / SECRET).")
+    redir = redirect_uri or getattr(settings, "GOOGLE_OAUTH_REDIRECT_URI", "")
+    form_data = urllib.parse.urlencode({
+        "code": str(auth_code).strip(),
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redir,
+        "grant_type": "authorization_code",
+    }).encode("utf-8")
+    code, payload = _http_json_request(
+        "https://oauth2.googleapis.com/token",
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body_bytes=form_data,
+    )
+    if code != 200 or not payload.get("access_token"):
+        msg = payload.get("error_description") or payload.get("error") or "Failed to exchange auth code."
+        raise ValueError(msg)
+    return payload
+
+
+def fetch_google_userinfo(access_token):
+    code, payload = _http_json_request(
+        "https://www.googleapis.com/oauth2/v3/userinfo",
+        method="GET",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    if code != 200 or not payload.get("sub"):
+        raise ValueError("Unable to verify Google access token.")
+    return {
+        "sub": str(payload.get("sub") or "").strip(),
+        "email": str(payload.get("email") or "").strip().lower(),
+        "name": str(payload.get("name") or "").strip(),
+        "picture": str(payload.get("picture") or "").strip(),
+    }
+
+
+def save_google_drive_connection(user, profile_info, tokens=None, drive_connected=False):
+    prefs = get_section_preferences(user.id, "google_drive") or {}
+    sub = profile_info.get("sub") or prefs.get("google_sub") or ""
+    email = profile_info.get("email") or prefs.get("google_email") or ""
+
+    updates = {
+        "google_connected": True,
+        "google_skipped": False,
+        "google_sub": sub,
+        "google_email": email,
+        "google_name": profile_info.get("name") or prefs.get("google_name") or "",
+        "google_picture": profile_info.get("picture") or prefs.get("google_picture") or "",
+        "google_drive_connected": bool(drive_connected or prefs.get("google_drive_connected", False)),
+    }
+    if tokens:
+        if tokens.get("access_token"):
+            updates["access_token_enc"] = _encrypt_secret_token(tokens["access_token"])
+        if tokens.get("refresh_token"):
+            updates["refresh_token_enc"] = _encrypt_secret_token(tokens["refresh_token"])
+        if tokens.get("scope"):
+            updates["scopes"] = str(tokens["scope"]).split()
+        expires_in = int(tokens.get("expires_in") or 3600)
+        updates["token_expires_at"] = (timezone.now() + timedelta(seconds=expires_in)).isoformat()
+
+    saved = update_section_preferences(user.id, "google_drive", updates)
+
+    if sub:
+        idx = _load_google_index()
+        idx[str(sub)] = user.id
+        _save_google_index(idx)
+
+    return get_google_drive_status(user.id)
+
+
+def get_google_drive_status(user_id):
+    prefs = get_section_preferences(user_id, "google_drive") or {}
+    return {
+        "google_connected": bool(prefs.get("google_connected", False)),
+        "google_skipped": bool(prefs.get("google_skipped", False)),
+        "google_drive_connected": bool(prefs.get("google_drive_connected", False)),
+        "google_email": prefs.get("google_email", ""),
+        "google_name": prefs.get("google_name", ""),
+        "google_picture": prefs.get("google_picture", ""),
+        "drive_file_id": prefs.get("drive_file_id", ""),
+        "drive_file_name": prefs.get("drive_file_name", "exi_chat_backup.json.gz"),
+        "drive_synced_at": prefs.get("drive_synced_at"),
+    }
+
+
+def _get_valid_drive_access_token(user_id):
+    prefs = get_section_preferences(user_id, "google_drive") or {}
+    if not prefs.get("google_drive_connected"):
+        raise ValueError("Google Drive is not connected.")
+    access_token = _decrypt_secret_token(prefs.get("access_token_enc", ""))
+    expires_at_str = prefs.get("token_expires_at")
+    needs_refresh = not access_token
+    if expires_at_str:
+        try:
+            exp_dt = datetime.fromisoformat(expires_at_str)
+            if timezone.is_naive(exp_dt):
+                exp_dt = timezone.make_aware(exp_dt)
+            if exp_dt <= timezone.now() + timedelta(seconds=60):
+                needs_refresh = True
+        except Exception:
+            pass
+
+    if not needs_refresh:
+        return access_token
+
+    refresh_token = _decrypt_secret_token(prefs.get("refresh_token_enc", ""))
+    client_id = getattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "")
+    client_secret = getattr(settings, "GOOGLE_OAUTH_CLIENT_SECRET", "")
+    if not refresh_token or not client_id or not client_secret:
+        if access_token:
+            return access_token
+        raise ValueError("Google Drive token expired. Please reconnect Google Drive.")
+
+    form_data = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    code, payload = _http_json_request(
+        "https://oauth2.googleapis.com/token",
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body_bytes=form_data,
+    )
+    if code != 200 or not payload.get("access_token"):
+        raise ValueError("Unable to refresh Google Drive token. Please reconnect Google Drive.")
+
+    new_token = payload["access_token"]
+    expires_in = int(payload.get("expires_in") or 3600)
+    update_section_preferences(user_id, "google_drive", {
+        "access_token_enc": _encrypt_secret_token(new_token),
+        "token_expires_at": (timezone.now() + timedelta(seconds=expires_in)).isoformat(),
+    })
+    return new_token
+
+
+def _find_drive_backup_file_id(access_token, filename="exi_chat_backup.json.gz"):
+    query = urllib.parse.urlencode({
+        "spaces": "appDataFolder",
+        "q": f"name = '{filename}' and trashed = false",
+        "fields": "files(id, name, modifiedTime, size)",
+        "pageSize": 1,
+    })
+    code, payload = _http_json_request(
+        f"https://www.googleapis.com/drive/v3/files?{query}",
+        method="GET",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    if code != 200:
+        return None
+    files = payload.get("files") or []
+    return files[0]["id"] if files else None
+
+
+def upload_backup_to_google_drive(user, backup_payload):
+    access_token = _get_valid_drive_access_token(user.id)
+    prefs = get_section_preferences(user.id, "google_drive") or {}
+    filename = prefs.get("drive_file_name") or "exi_chat_backup.json.gz"
+    compressed = gzip.compress(json.dumps(backup_payload).encode("utf-8"))
+
+    file_id = prefs.get("drive_file_id") or _find_drive_backup_file_id(access_token, filename)
+    metadata = {"name": filename}
+    if not file_id:
+        metadata["parents"] = ["appDataFolder"]
+
+    boundary = f"exi_boundary_{secrets.token_hex(8)}"
+    body = (
+        f"--{boundary}\r\n"
+        f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        f"{json.dumps(metadata)}\r\n"
+        f"--{boundary}\r\n"
+        f"Content-Type: application/gzip\r\n\r\n"
+    ).encode("utf-8") + compressed + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": f"multipart/related; boundary={boundary}",
+    }
+    if file_id:
+        url = f"https://www.googleapis.com/upload/drive/v3/files/{urllib.parse.quote(file_id)}?uploadType=multipart"
+        code, resp = _http_json_request(url, method="PATCH", headers=headers, body_bytes=body, timeout=30)
+        if code == 404:
+            metadata["parents"] = ["appDataFolder"]
+            body = (
+                f"--{boundary}\r\n"
+                f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+                f"{json.dumps(metadata)}\r\n"
+                f"--{boundary}\r\n"
+                f"Content-Type: application/gzip\r\n\r\n"
+            ).encode("utf-8") + compressed + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+            code, resp = _http_json_request(url, method="POST", headers=headers, body_bytes=body, timeout=30)
+    else:
+        url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+        code, resp = _http_json_request(url, method="POST", headers=headers, body_bytes=body, timeout=30)
+
+    if code not in (200, 201) or not resp.get("id"):
+        err = resp.get("error", {}).get("message") if isinstance(resp.get("error"), dict) else resp
+        raise ValueError(f"Google Drive upload failed: {err}")
+
+    now_iso = timezone.now().isoformat()
+    update_section_preferences(user.id, "google_drive", {
+        "drive_file_id": resp["id"],
+        "drive_synced_at": now_iso,
+    })
+    return {
+        "uploaded_to_drive": True,
+        "drive_file_id": resp["id"],
+        "drive_synced_at": now_iso,
+        "compressed_size_bytes": len(compressed),
+    }
+
+
+def download_backup_from_google_drive(user):
+    access_token = _get_valid_drive_access_token(user.id)
+    prefs = get_section_preferences(user.id, "google_drive") or {}
+    filename = prefs.get("drive_file_name") or "exi_chat_backup.json.gz"
+    file_id = prefs.get("drive_file_id") or _find_drive_backup_file_id(access_token, filename)
+    if not file_id:
+        raise ValueError("No chat backup found in Google Drive.")
+
+    url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+    except Exception as exc:
+        raise ValueError(f"Failed to download backup from Google Drive: {exc}")
+
+    try:
+        decompressed = gzip.decompress(raw)
+        return json.loads(decompressed.decode("utf-8"))
+    except Exception:
+        return json.loads(raw.decode("utf-8"))
+
+
+def disconnect_google_drive(user_id, unlink_login=False):
+    prefs = get_section_preferences(user_id, "google_drive") or {}
+    token = _decrypt_secret_token(prefs.get("refresh_token_enc") or prefs.get("access_token_enc") or "")
+    if token:
+        try:
+            body = urllib.parse.urlencode({"token": token}).encode("utf-8")
+            _http_json_request(
+                "https://oauth2.googleapis.com/revoke",
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body_bytes=body,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+    updates = {
+        "google_drive_connected": False,
+        "drive_file_id": "",
+        "drive_synced_at": None,
+        "scopes": [],
+        "access_token_enc": "",
+        "refresh_token_enc": "",
+        "token_expires_at": None,
+    }
+    if unlink_login:
+        sub = prefs.get("google_sub")
+        if sub:
+            idx = _load_google_index()
+            if str(sub) in idx:
+                idx.pop(str(sub), None)
+                _save_google_index(idx)
+        updates.update({
+            "google_connected": False,
+            "google_sub": "",
+            "google_email": "",
+            "google_name": "",
+            "google_picture": "",
+        })
+
+    update_section_preferences(user_id, "google_drive", updates)
+    return get_google_drive_status(user_id)
 
 
 def export_user_chat_history(user, chat_id=None):

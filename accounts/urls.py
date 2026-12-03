@@ -1,13 +1,21 @@
 from django.urls import path
-from rest_framework_simplejwt.views import TokenRefreshView
 # pyrefly: ignore[missing-import]
 
 from .views import (
     # Auth & Profile
     ForgotPasswordView,
+    GoogleDriveAuthUrlView,
+    GoogleDriveCallbackView,
+    GoogleDriveConnectView,
+    GoogleDriveDisconnectView,
+    GoogleDriveStatusView,
+    GoogleLinkView,
+    GoogleLoginView,
+    GoogleSkipView,
     LoginSendOTPView,
     LoginView,
     LogoutView,
+    VersionedTokenRefreshView,
     MyProfileView,
     OnlineStatusView,
     ProfileByExiIdView,
@@ -107,6 +115,13 @@ from .views import (
     AIRecommendationsView,
     BusinessProfileView,
     BusinessSetupView,
+    BusinessOnboardingOverviewView,
+    BusinessDetailsStepView,
+    BusinessContactLocationStepView,
+    BusinessHoursStepView,
+    BusinessVerificationStepView,
+    BusinessReviewView,
+    BusinessSubmitView,
     BusinessProductsView,
     BusinessProductDetailView,
     BusinessOffersView,
@@ -170,6 +185,9 @@ urlpatterns = [
     # Login & Auth
     path("auth/login/send-otp/", LoginSendOTPView.as_view()),
     path("auth/login/", LoginView.as_view()),
+    path("auth/google/", GoogleLoginView.as_view()),
+    path("auth/google/link/", GoogleLinkView.as_view()),
+    path("auth/google/skip/", GoogleSkipView.as_view()),
     path("auth/logout/", LogoutView.as_view()),
     path("auth/delete-account/", DeleteAccountView.as_view()),
     path("logout/", LogoutView.as_view()),
@@ -178,7 +196,7 @@ urlpatterns = [
     path("account/delete-account/", DeleteAccountView.as_view()),
     path("auth/forgot-password/", ForgotPasswordView.as_view()),
     path("auth/reset-password/", ResetPasswordView.as_view()),
-    path("auth/token/refresh/", TokenRefreshView.as_view()),
+    path("auth/token/refresh/", VersionedTokenRefreshView.as_view()),
 
     # OTP Verification
     path("auth/send-otp/", SendOTPView.as_view()),
@@ -309,6 +327,11 @@ urlpatterns = [
     path("settings/chats/wallpaper/", ChatWallpaperView.as_view()),
     path("settings/chats/theme/", ChatThemeView.as_view()),
     path("settings/chats/backup/", ChatBackupView.as_view()),
+    path("settings/chats/backup/google/auth-url/", GoogleDriveAuthUrlView.as_view()),
+    path("settings/chats/backup/google/callback/", GoogleDriveCallbackView.as_view()),
+    path("settings/chats/backup/google/connect/", GoogleDriveConnectView.as_view()),
+    path("settings/chats/backup/google/status/", GoogleDriveStatusView.as_view()),
+    path("settings/chats/backup/google/disconnect/", GoogleDriveDisconnectView.as_view()),
     path("settings/chats/restore/", ChatRestoreView.as_view()),
     path("settings/chats/history/export/", ChatHistoryExportView.as_view()),
     path("settings/chats/history/clear-all/", ChatHistoryClearAllView.as_view()),
@@ -367,6 +390,13 @@ urlpatterns = [
     path("discovery/ai-recommendations/", AIRecommendationsView.as_view()),
 
     # Business
+    path("business/onboarding/", BusinessOnboardingOverviewView.as_view()),
+    path("business/onboarding/details/", BusinessDetailsStepView.as_view()),
+    path("business/onboarding/contact-location/", BusinessContactLocationStepView.as_view()),
+    path("business/onboarding/hours/", BusinessHoursStepView.as_view()),
+    path("business/onboarding/verification/", BusinessVerificationStepView.as_view()),
+    path("business/onboarding/review/", BusinessReviewView.as_view()),
+    path("business/onboarding/submit/", BusinessSubmitView.as_view()),
     path("business/setup/", BusinessSetupView.as_view()),
     path("business/profile/", BusinessProfileView.as_view()),
     path("business/search/", NearbyBusinessesView.as_view()),
