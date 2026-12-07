@@ -256,30 +256,9 @@ class OnlineStatusView(APIView):
 # ---------- OTP Verification ----------
 
 def _handle_send_otp(request, data):
-    identifier = str(
-        data.get("email_or_phone")
-        or data.get("phone")
-        or data.get("phone_number")
-        or data.get("email")
-        or ""
-    ).strip().lower()
-
     allowed, retry_after = throttle_request(request, "send-otp", limit=10, window_seconds=3600)
     if not allowed:
         return too_many_requests("Too many OTP requests. Try again later.", retry_after)
-
-    if identifier:
-        allowed, retry_after = throttle_request(
-            request,
-            "send-otp-identifier",
-            limit=3,
-            window_seconds=600,
-            identifier=identifier,
-        )
-        if not allowed:
-            return too_many_requests(
-                "An OTP was already sent. Wait before requesting another.", retry_after
-            )
 
     serializer = SendOTPSerializer(data=data)
     serializer.is_valid(raise_exception=True)
