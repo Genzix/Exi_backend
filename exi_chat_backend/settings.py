@@ -17,6 +17,16 @@ import os
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Load .env so every manage.py command (migrate, shell, cron jobs) sees the
+# same DB_* settings as the systemd service. Without this, a plain shell
+# silently falls back to db.sqlite3. Variables already set in the
+# environment (e.g. by systemd) win over the file.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / '.env')
+except ImportError:
+    pass
+
 # Tests write preference files to a temp folder, never the real data/.
 TEST_RUNNER = 'exi_chat_backend.test_runner.IsolatedDataRunner'
 
