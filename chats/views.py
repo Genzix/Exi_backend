@@ -1,4 +1,6 @@
 import re
+import time
+from django.core.cache import cache
 from django.db import models, transaction
 from django.db.models import F, Sum
 from django.http import FileResponse
@@ -1007,6 +1009,35 @@ def guard_message_send(request, conversation):
     return None
 
 
+_SEND_PENDING = "__pending__"
+# How long a client_id is remembered. Longer than any client retry window
+# (including an app that queued a send offline and came back hours later).
+_SEND_IDEMPOTENCY_TTL = 60 * 60 * 24
+
+
+def _await_idempotent_send(idem_key, wait_seconds=2.0, step=0.1):
+    """The message an earlier copy of this send saved, or None if that copy
+    is still in flight after [wait_seconds] (or its row is gone)."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        value = cache.get(idem_key)
+        if value and value != _SEND_PENDING:
+            return Message.objects.filter(id=value).first()
+        if value is None:
+            # The first copy failed and released the key.
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(step)
+
+
+def _send_response(request, msg, client_id, http_status):
+    data = dict(MessageSerializer(msg, context={"request": request}).data)
+    if client_id:
+        data["client_id"] = client_id
+    return Response(data, status=http_status)
+
+
 class SendMessageView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -1027,33 +1058,62 @@ class SendMessageView(APIView):
         serializer = SendMessageSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         payload = serializer.validated_data
+        client_id = payload.get("client_id") or ""
 
-        msg = Message.objects.create(
-            conversation_id=chat_id,
-            sender=request.user,
-            content=payload["content"],
-            ciphertext=payload["ciphertext"],
-            is_encrypted=payload["is_encrypted"],
-            encryption_version=payload["encryption_version"],
-            sender_device_id=payload.get("sender_device_id") or "",
-            forwarded_from_id=payload.get("forwarded_from_id"),
-            scheduled_for=payload.get("scheduled_for"),
-            is_scheduled=bool(payload.get("scheduled_for")),
-            status='scheduled' if bool(payload.get("scheduled_for")) else 'sent',
+        # --- Idempotency -----------------------------------------------------
+        # Phones on flaky networks retry. Without this every retry is a new
+        # row and the other person sees the message twice. The key is claimed
+        # atomically (cache.add) *before* the row is written, so even two
+        # copies of one request racing each other produce a single message.
+        idem_key = (
+            f"msg-send:{request.user.id}:{chat_id}:{client_id}" if client_id else None
         )
+        if idem_key and not cache.add(idem_key, _SEND_PENDING, _SEND_IDEMPOTENCY_TTL):
+            existing = _await_idempotent_send(idem_key)
+            if existing is not None:
+                return _send_response(request, existing, client_id, status.HTTP_200_OK)
+            # The first copy is still being written; the client retries.
+            return Response(
+                {"detail": "This message is already being sent.", "retryable": True},
+                status=status.HTTP_409_CONFLICT,
+            )
 
+        try:
+            with transaction.atomic():
+                msg = Message.objects.create(
+                    conversation_id=chat_id,
+                    sender=request.user,
+                    content=payload["content"],
+                    ciphertext=payload["ciphertext"],
+                    is_encrypted=payload["is_encrypted"],
+                    encryption_version=payload["encryption_version"],
+                    sender_device_id=payload.get("sender_device_id") or "",
+                    forwarded_from_id=payload.get("forwarded_from_id"),
+                    scheduled_for=payload.get("scheduled_for"),
+                    is_scheduled=bool(payload.get("scheduled_for")),
+                    status='scheduled' if bool(payload.get("scheduled_for")) else 'sent',
+                )
+                if not msg.is_scheduled:
+                    Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
+                    ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(
+                        user=request.user
+                    ).update(unread_count=F("unread_count") + 1, deleted_at=None)
+        except Exception:
+            # Nothing was saved: free the key so a retry can go through.
+            if idem_key:
+                cache.delete(idem_key)
+            raise
+
+        if idem_key:
+            cache.set(idem_key, str(msg.id), _SEND_IDEMPOTENCY_TTL)
+
+        # The message is saved, so the send has succeeded. Fan-out (sockets,
+        # inbox, push) is best effort inside broadcast_chat_message and can
+        # no longer turn a delivered message into a 500.
         if not msg.is_scheduled:
-            Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
-            ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(
-                user=request.user
-            ).update(unread_count=F("unread_count") + 1, deleted_at=None)
+            broadcast_chat_message(chat_id, msg, client_id=client_id)
 
-            broadcast_chat_message(chat_id, msg)
-
-        return Response(
-            MessageSerializer(msg, context={"request": request}).data,
-            status=status.HTTP_201_CREATED,
-        )
+        return _send_response(request, msg, client_id, status.HTTP_201_CREATED)
 
 
 class SendMediaMessageView(APIView):

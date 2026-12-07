@@ -277,9 +277,17 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
 
     async def chat_message(self, event):
         payload = {"type": "chat_message", "message": event["message"]}
-        # Only the socket that sent it gets its client_id back.
-        if event.get("client_id") and event.get("sender_channel") == self.channel_name:
-            payload["client_id"] = event["client_id"]
+        # Only the sender gets its client_id back: the socket that sent it, or
+        # for a REST send (no sending socket) every socket of the sender.
+        if event.get("client_id"):
+            channel = event.get("sender_channel")
+            mine = (
+                channel == self.channel_name
+                if channel
+                else event.get("sender_user_id") == getattr(self.scope.get("user"), "id", None)
+            )
+            if mine:
+                payload["client_id"] = event["client_id"]
         await self.send(text_data=json.dumps(payload, cls=DjangoJSONEncoder))
 
     async def message_status(self, event):

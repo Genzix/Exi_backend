@@ -320,6 +320,11 @@ class SendMessageSerializer(serializers.Serializer):
     sender_device_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
     forwarded_from_id = serializers.UUIDField(required=False, allow_null=True)
     scheduled_for = serializers.DateTimeField(required=False, allow_null=True)
+    # Idempotency key minted by the sending device. A retry carrying the same
+    # one gets the message already saved back instead of a second copy.
+    client_id = serializers.CharField(
+        required=False, allow_blank=True, max_length=64, trim_whitespace=True
+    )
 
     def validate(self, data):
         content = (data.get('content') or '').strip()
