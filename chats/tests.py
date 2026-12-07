@@ -373,3 +373,117 @@ class CallLifecycleTests(APITestCase):
         self.Call.objects.filter(id=call_id).update(last_heartbeat_at=old)
         self.assertEqual(expire_stale_calls(), 1)
         self.assertEqual(self.Call.objects.get(id=call_id).status, "ended")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class CallLogInChatTests(APITestCase):
+    """Every finished call shows up once in its chat, worded per side."""
+
+    def setUp(self):
+        from chats.models import Call
+
+        self.Call = Call
+        self.me = _user("logcaller")
+        self.them = _user("logcallee")
+        self.chat = _chat(self.me, self.them)
+        self._as(self.me)
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _dial(self, call_type="voice"):
+        self._as(self.me)
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(
+                "/api/calls/",
+                {"chat_id": str(self.chat.id), "call_type": call_type},
+                format="json",
+            )
+        self.assertEqual(r.status_code, 201, r.data)
+        return r.data["id"]
+
+    def _post(self, user, path):
+        self._as(user)
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(path)
+
+    def _logs(self):
+        return list(Message.objects.filter(conversation=self.chat, message_type="call"))
+
+    def _unread(self, user):
+        return ConversationParticipant.objects.get(conversation=self.chat, user=user).unread_count
+
+    def test_unanswered_call_is_logged_as_missed_and_unread_for_callee(self):
+        call_id = self._dial()
+        self._post(self.me, f"/api/calls/{call_id}/cancel/")
+        logs = self._logs()
+        self.assertEqual(len(logs), 1)
+        log = logs[0]
+        self.assertEqual(log.sender_id, self.me.id)
+        self.assertEqual(str(log.call_id), str(call_id))
+        self.assertGreaterEqual(log.created_at, self.Call.objects.get(id=call_id).ended_at)
+        self.assertEqual(self._unread(self.them), 1)
+        self.assertEqual(self._unread(self.me), 0)
+
+        self._as(self.them)
+        r = self.client.get(f"/api/chats/{self.chat.id}/messages/")
+        self.assertEqual(r.status_code, 200)
+        rows = r.data["results"] if isinstance(r.data, dict) and "results" in r.data else r.data
+        if isinstance(rows, dict):
+            rows = rows.get("messages", [])
+        entry = next(m for m in rows if m["message_type"] == "call")
+        self.assertEqual(entry["call_log"]["outcome"], "missed")
+        self.assertEqual(entry["call_log"]["call_type"], "voice")
+        self.assertEqual(entry["call_log"]["caller_id"], self.me.id)
+
+    def test_answered_call_is_logged_with_duration_and_not_unread(self):
+        call_id = self._dial("video")
+        self._post(self.them, f"/api/calls/{call_id}/accept/")
+        self.Call.objects.filter(id=call_id).update(
+            answered_at=timezone.now() - timedelta(seconds=151)
+        )
+        self._post(self.them, f"/api/calls/{call_id}/end/")
+        (log,) = self._logs()
+        self.assertEqual(log.status, "read")
+        self.assertEqual(log.content, "📞 Video call · 2:31")
+        self.assertEqual(self._unread(self.them), 0)
+
+    def test_declined_call_is_logged_as_declined(self):
+        call_id = self._dial()
+        self._post(self.them, f"/api/calls/{call_id}/reject/")
+        from chats.call_messages import call_log_payload
+
+        (log,) = self._logs()
+        self.assertEqual(call_log_payload(log.call)["outcome"], "declined")
+        self.assertEqual(self._unread(self.them), 0)
+
+    def test_repeat_hangups_and_reaper_log_the_call_once(self):
+        from chats.call_lifecycle import expire_stale_calls
+        from chats.call_messages import log_call_in_chat
+
+        call_id = self._dial()
+        self._post(self.me, f"/api/calls/{call_id}/cancel/")
+        self._post(self.me, f"/api/calls/{call_id}/cancel/")
+        log_call_in_chat(call_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            expire_stale_calls()
+        self.assertEqual(len(self._logs()), 1)
+
+    def test_ring_timeout_reaper_logs_a_missed_call(self):
+        from chats.call_lifecycle import expire_stale_calls
+
+        call_id = self._dial()
+        self.Call.objects.filter(id=call_id).update(
+            started_at=timezone.now() - timedelta(minutes=5)
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            expire_stale_calls()
+        (log,) = self._logs()
+        self.assertEqual(log.content, "📞 Missed voice call")
+
+    def test_three_missed_calls_make_three_logs(self):
+        for _ in range(3):
+            call_id = self._dial()
+            self._post(self.me, f"/api/calls/{call_id}/cancel/")
+        self.assertEqual(len(self._logs()), 3)
+        self.assertEqual(self._unread(self.them), 3)

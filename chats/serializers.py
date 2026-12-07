@@ -29,12 +29,21 @@ class ParticipantUserSerializer(PrivacyMaskedProfileMixin, serializers.ModelSeri
 
 
 class MessagePreviewSerializer(serializers.ModelSerializer):
+    # A call as the chat list's last line: worded per side by the client.
+    call_log = serializers.SerializerMethodField()
+
     class Meta:
         model = Message
         fields = [
             'id', 'content', 'message_type', 'attachment_name',
-            'status', 'created_at', 'sender_id'
+            'status', 'created_at', 'sender_id', 'call_log'
         ]
+
+    def get_call_log(self, obj):
+        if obj.message_type != 'call' or not obj.call_id:
+            return None
+        from .call_messages import call_log_payload
+        return call_log_payload(obj.call)
 
 
 class MessageSearchResultSerializer(serializers.ModelSerializer):
@@ -173,6 +182,9 @@ class MessageSerializer(serializers.ModelSerializer):
     # Small base64 JPEG preview from the sender (a video's first frame); stays
     # after the file is purged.
     attachment_thumbnail = serializers.CharField(read_only=True)
+    # For message_type='call': what happened, for the client to word from
+    # its own side ("Missed voice call" vs "No answer"). Null otherwise.
+    call_log = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
@@ -184,8 +196,14 @@ class MessageSerializer(serializers.ModelSerializer):
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
             'reactions', 'is_starred', 'forwarded_from', 'scheduled_for', 'is_scheduled',
-            'expires_at', 'is_disappearing'
+            'expires_at', 'is_disappearing', 'call_log'
         ]
+
+    def get_call_log(self, obj):
+        if obj.message_type != 'call' or not obj.call_id:
+            return None
+        from .call_messages import call_log_payload
+        return call_log_payload(obj.call)
 
     def get_reply_to(self, obj):
         """A small quote of the message this one answers, enough for the

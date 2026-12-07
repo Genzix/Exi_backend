@@ -56,6 +56,7 @@ class Message(models.Model):
         ('exi_pop', 'EXI Pop'),
         ('poll', 'Poll'),
         ('business', 'Business Card'),
+        ('call', 'Call Log'),
     )
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='messages')
@@ -75,6 +76,17 @@ class Message(models.Model):
     reply_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='replies')
     scheduled_for = models.DateTimeField(null=True, blank=True)
     is_scheduled = models.BooleanField(default=False)
+
+    # For message_type='call': the call this entry logs in the thread
+    # (see chats/call_messages.py). One-to-one, so a call is logged once no
+    # matter how many paths race to close it.
+    call = models.OneToOneField(
+        'Call',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='chat_message',
+    )
 
     # End-to-end encryption. When is_encrypted is set, `content` stays empty and
     # only the client-encrypted payload is stored.
@@ -304,6 +316,16 @@ class Call(models.Model):
         if self.answered_at:
             self.duration_seconds = int((now - self.answered_at).total_seconds())
         self.save(update_fields=['status', 'ended_at', 'duration_seconds'])
+
+        # Every way a call ends (hang-up, decline, ring timeout, reaper)
+        # passes through here, so this is the one place the call is written
+        # into the chat. After commit: the log never names a call whose
+        # ending was rolled back.
+        from django.db import transaction
+        from .call_messages import log_call_in_chat
+
+        call_id = self.pk
+        transaction.on_commit(lambda: log_call_in_chat(call_id))
 
 
 class Report(models.Model):

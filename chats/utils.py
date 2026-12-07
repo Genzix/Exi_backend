@@ -447,6 +447,7 @@ def _message_preview(message):
         'document': 'Sent a document',
         'audio': 'Sent an audio file',
         'voice': 'Sent a voice note',
+        'call': (message.content or 'Call').replace('📞 ', ''),
     }
     return labels.get(message.message_type, 'New message')
 
