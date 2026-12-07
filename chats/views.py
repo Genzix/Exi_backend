@@ -2727,7 +2727,15 @@ class MessageEditDeleteView(APIView):
 # --- Appended from call_views.py ---
 
 from django.conf import settings
-from .utils import broadcast_call_event, broadcast_call_signal, broadcast_to_user
+from .utils import (
+    broadcast_call_event,
+    broadcast_call_signal,
+    broadcast_to_user,
+    get_ice_servers_for_user,
+    notify_call_status_push,
+    notify_incoming_call,
+    notify_missed_call,
+)
 def _get_participant_call(user, call_id):
     try:
         call = Call.objects.select_related(
@@ -2760,6 +2768,7 @@ class InitiateCallView(APIView):
         call_data = CallSerializer(call, context={'request': request}).data
         broadcast_to_user(call.callee_id, 'incoming_call', call_data)
         broadcast_to_user(call.caller_id, 'outgoing_call', call_data)
+        notify_incoming_call(call)
 
         return Response(call_data, status=status.HTTP_201_CREATED)
 
@@ -2788,6 +2797,7 @@ class AcceptCallView(APIView):
         call.save(update_fields=['status', 'answered_at'])
 
         broadcast_call_event(call, 'call_accepted', request)
+        notify_call_status_push(call, 'call_accepted')
         return Response(CallSerializer(call, context={'request': request}).data)
 
 
@@ -2812,6 +2822,7 @@ class RejectCallView(APIView):
 
         call.finalize('rejected')
         broadcast_call_event(call, 'call_rejected', request)
+        notify_call_status_push(call, 'call_rejected')
         return Response(CallSerializer(call, context={'request': request}).data)
 
 
@@ -2836,8 +2847,7 @@ class CancelCallView(APIView):
 
         call.finalize('cancelled')
         broadcast_call_event(call, 'call_cancelled', request)
-        from .utils import notify_missed_call
-
+        notify_call_status_push(call, 'call_cancelled')
         notify_missed_call(call)
         return Response(CallSerializer(call, context={'request': request}).data)
 
@@ -2860,8 +2870,6 @@ class EndCallView(APIView):
             if call.caller_id == request.user.id:
                 call.finalize('cancelled')
                 event = 'call_cancelled'
-                from .utils import notify_missed_call
-
                 notify_missed_call(call)
             else:
                 call.finalize('rejected')
@@ -2871,6 +2879,7 @@ class EndCallView(APIView):
             event = 'call_ended'
 
         broadcast_call_event(call, event, request)
+        notify_call_status_push(call, event)
         return Response(CallSerializer(call, context={'request': request}).data)
 
 
@@ -2939,11 +2948,8 @@ class IceServersView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        servers = getattr(settings, 'CALL_ICE_SERVERS', [
-            {'urls': 'stun:stun.l.google.com:19302'},
-            {'urls': 'stun:stun1.l.google.com:19302'},
-        ])
-        return Response({'ice_servers': servers})
+        servers, ttl = get_ice_servers_for_user(request.user)
+        return Response({'ice_servers': servers, 'ttl': ttl})
 
 
 # --- Appended from media_views.py ---

@@ -1,11 +1,17 @@
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.conf import settings
+from django.core.cache import cache
 from django.db import models
 from django.db.models import Sum
 
@@ -294,39 +300,186 @@ def broadcast_notification(user_id, notification_payload, badge_count):
     broadcast_badge_update(user_id, badge_count)
 
 
-def send_push_to_user(user, title, body, data=None, badge_count=0):
-    """Send FCM push to all active devices with a push_token. No-op without FCM_SERVER_KEY."""
-    server_key = getattr(settings, 'FCM_SERVER_KEY', '') or ''
-    if not server_key:
-        logger.debug('FCM_SERVER_KEY not set; skipping push for user %s', user.id)
-        return 0
+def _load_firebase_service_account():
+    raw_json = (getattr(settings, 'FIREBASE_SERVICE_ACCOUNT_JSON', '') or '').strip()
+    if raw_json:
+        try:
+            info = json.loads(raw_json)
+            if isinstance(info, dict) and info.get('project_id') and info.get('private_key'):
+                return info
+        except ValueError:
+            logger.warning('Invalid FIREBASE_SERVICE_ACCOUNT_JSON value.')
+            return None
 
-    tokens = list(
-        UserDevice.objects.filter(
-            user=user,
-            is_active=True,
-        )
-        .exclude(push_token='')
-        .values_list('push_token', flat=True)
+    file_path = (getattr(settings, 'FIREBASE_SERVICE_ACCOUNT_FILE', '') or '').strip()
+    if file_path:
+        try:
+            with open(file_path, 'r', encoding='utf-8') as fh:
+                info = json.load(fh)
+            if isinstance(info, dict) and info.get('project_id') and info.get('private_key'):
+                return info
+        except (OSError, ValueError) as exc:
+            logger.warning('Could not load FIREBASE_SERVICE_ACCOUNT_FILE %s: %s', file_path, exc)
+    return None
+
+
+def _get_fcm_v1_access_token(service_account):
+    project_id = service_account['project_id']
+    client_email = service_account['client_email']
+    cache_key = f'fcm_v1_token:{project_id}:{client_email}'
+    cached = cache.get(cache_key)
+    if cached:
+        return cached
+
+    import jwt
+
+    now = int(time.time())
+    token_uri = service_account.get('token_uri') or 'https://oauth2.googleapis.com/token'
+    assertion = jwt.encode(
+        {
+            'iss': client_email,
+            'sub': client_email,
+            'aud': token_uri,
+            'scope': 'https://www.googleapis.com/auth/firebase.messaging',
+            'iat': now,
+            'exp': now + 3600,
+        },
+        service_account['private_key'],
+        algorithm='RS256',
     )
-    if not tokens:
+    if isinstance(assertion, bytes):
+        assertion = assertion.decode('utf-8')
+
+    body = urllib.parse.urlencode(
+        {
+            'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+            'assertion': assertion,
+        }
+    ).encode('utf-8')
+    req = urllib.request.Request(
+        token_uri,
+        data=body,
+        headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        token_data = json.loads(resp.read().decode('utf-8'))
+
+    access_token = token_data.get('access_token')
+    if access_token:
+        ttl = max(int(token_data.get('expires_in', 3600)) - 120, 60)
+        cache.set(cache_key, access_token, ttl)
+    return access_token
+
+
+def _send_fcm_v1(
+    service_account,
+    tokens,
+    *,
+    title,
+    body,
+    data,
+    badge_count=0,
+    high_priority_call=False,
+    collapse_key=None,
+    send_notification=True,
+):
+    try:
+        access_token = _get_fcm_v1_access_token(service_account)
+    except Exception as exc:
+        logger.warning('Failed to obtain FCM v1 access token: %s', exc)
+        return 0
+    if not access_token:
         return 0
 
-    data = {str(k): str(v) for k, v in (data or {}).items()}
-    data.setdefault('badge_count', str(badge_count))
+    project_id = service_account['project_id']
+    endpoint = f'https://fcm.googleapis.com/v1/projects/{project_id}/messages:send'
+    sent_count = 0
 
+    for token in tokens:
+        android_cfg = {'priority': 'HIGH' if high_priority_call else 'NORMAL'}
+        if collapse_key:
+            android_cfg['collapse_key'] = collapse_key
+        if high_priority_call:
+            android_cfg['ttl'] = '30s'
+
+        apns_headers = {'apns-priority': '10' if high_priority_call else '5'}
+        aps = {'badge': badge_count}
+        if send_notification:
+            apns_headers['apns-push-type'] = 'alert'
+            aps['sound'] = 'default'
+        else:
+            apns_headers['apns-push-type'] = 'background'
+            aps['content-available'] = 1
+
+        message = {
+            'token': token,
+            'data': data,
+            'android': android_cfg,
+            'apns': {'headers': apns_headers, 'payload': {'aps': aps}},
+        }
+        if send_notification and (title or body):
+            message['notification'] = {'title': title, 'body': body}
+
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps({'message': message}).encode('utf-8'),
+            headers={
+                'Authorization': f'Bearer {access_token}',
+                'Content-Type': 'application/json',
+            },
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10):
+                sent_count += 1
+        except urllib.error.HTTPError as exc:
+            err_body = ''
+            try:
+                err_body = exc.read().decode('utf-8', errors='ignore')
+            except Exception:
+                pass
+            if exc.code in (400, 404) and any(
+                marker in err_body for marker in ('UNREGISTERED', 'INVALID_ARGUMENT', 'registration-token-not-registered')
+            ):
+                UserDevice.objects.filter(push_token=token).update(push_token='')
+            else:
+                logger.warning('FCM v1 send error (%s): %s', exc.code, err_body or exc)
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            logger.warning('FCM v1 request failed: %s', exc)
+
+    return sent_count
+
+
+def _send_fcm_legacy(
+    server_key,
+    tokens,
+    *,
+    title,
+    body,
+    data,
+    badge_count=0,
+    high_priority_call=False,
+    collapse_key=None,
+    send_notification=True,
+):
     payload = {
         'registration_ids': tokens,
-        'notification': {
-            'title': title,
-            'body': body,
-            'sound': 'default',
-            'badge': badge_count,
-        },
         'data': data,
         'priority': 'high',
         'content_available': True,
     }
+    if send_notification and (title or body):
+        payload['notification'] = {
+            'title': title,
+            'body': body,
+            'sound': 'default',
+            'badge': badge_count,
+        }
+    if collapse_key:
+        payload['collapse_key'] = collapse_key
+    if high_priority_call:
+        payload['time_to_live'] = 30
 
     request = urllib.request.Request(
         'https://fcm.googleapis.com/fcm/send',
@@ -341,15 +494,71 @@ def send_push_to_user(user, title, body, data=None, badge_count=0):
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             result = json.loads(response.read().decode('utf-8'))
-            # Clear invalid tokens
             results = result.get('results') or []
             for token, item in zip(tokens, results):
                 if item.get('error') in ('NotRegistered', 'InvalidRegistration'):
                     UserDevice.objects.filter(push_token=token).update(push_token='')
             return int(result.get('success') or 0)
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError) as exc:
-        logger.warning('FCM push failed for user %s: %s', user.id, exc)
+        logger.warning('FCM legacy push failed: %s', exc)
         return 0
+
+
+def send_push_to_user(
+    user,
+    title,
+    body,
+    data=None,
+    badge_count=0,
+    high_priority_call=False,
+    collapse_key=None,
+    send_notification=True,
+):
+    """Send FCM push (HTTP v1 if service account set, else legacy FCM_SERVER_KEY)."""
+    service_account = _load_firebase_service_account()
+    server_key = (getattr(settings, 'FCM_SERVER_KEY', '') or '').strip()
+    if not service_account and not server_key:
+        logger.debug('Neither Firebase service account nor FCM_SERVER_KEY is set; skipping push for user %s', user.id)
+        return 0
+
+    tokens = list(
+        UserDevice.objects.filter(
+            user=user,
+            is_active=True,
+        )
+        .exclude(push_token='')
+        .values_list('push_token', flat=True)
+    )
+    if not tokens:
+        return 0
+
+    clean_data = {str(k): str(v) for k, v in (data or {}).items()}
+    clean_data.setdefault('badge_count', str(badge_count))
+
+    if service_account:
+        return _send_fcm_v1(
+            service_account,
+            tokens,
+            title=title,
+            body=body,
+            data=clean_data,
+            badge_count=badge_count,
+            high_priority_call=high_priority_call,
+            collapse_key=collapse_key,
+            send_notification=send_notification,
+        )
+
+    return _send_fcm_legacy(
+        server_key,
+        tokens,
+        title=title,
+        body=body,
+        data=clean_data,
+        badge_count=badge_count,
+        high_priority_call=high_priority_call,
+        collapse_key=collapse_key,
+        send_notification=send_notification,
+    )
 
 
 def create_notification(
@@ -473,6 +682,104 @@ def notify_new_message(message):
                 'message_type': message.message_type,
             },
         )
+
+
+def get_ice_servers_for_user(user):
+    """Return configured STUN/TURN servers, minting ephemeral coturn HMAC credentials if configured."""
+    base_servers = getattr(
+        settings,
+        'CALL_ICE_SERVERS',
+        [
+            {'urls': 'stun:stun.l.google.com:19302'},
+            {'urls': 'stun:stun1.l.google.com:19302'},
+        ],
+    )
+    servers = [dict(item) for item in base_servers]
+    ttl = int(getattr(settings, 'TURN_CREDENTIAL_TTL', 86400) or 86400)
+
+    turn_urls = getattr(settings, 'TURN_URLS', None) or []
+    turn_secret = (getattr(settings, 'TURN_STATIC_AUTH_SECRET', '') or '').strip()
+    if turn_urls and turn_secret:
+        expiry = int(time.time()) + ttl
+        user_key = getattr(user, 'id', None) or 'anon'
+        username = f'{expiry}:{user_key}'
+        digest = hmac.new(
+            turn_secret.encode('utf-8'),
+            username.encode('utf-8'),
+            hashlib.sha1,
+        ).digest()
+        credential = base64.b64encode(digest).decode('ascii')
+        servers.append(
+            {
+                'urls': list(turn_urls) if len(turn_urls) > 1 else turn_urls[0],
+                'username': username,
+                'credential': credential,
+            }
+        )
+
+    return servers, ttl
+
+
+def notify_incoming_call(call):
+    """Send a high-priority push wakeup to the callee when a call starts ringing."""
+    from accounts.user_preferences import is_notifications_muted, get_section_preferences
+
+    if is_notifications_muted(call.callee_id):
+        return 0
+
+    notif_prefs = get_section_preferences(call.callee_id, 'notifications')
+    if not notif_prefs.get('call_alerts', True):
+        return 0
+
+    prefs = _user_notification_prefs(call.callee)
+    if not prefs.push_notifications_enabled:
+        return 0
+
+    caller_name = _sender_display_name(call.caller)
+    call_label = 'video' if call.call_type == 'video' else 'voice'
+    badge = get_badge_count(call.callee)
+    return send_push_to_user(
+        call.callee,
+        caller_name,
+        f'Incoming {call_label} call',
+        data={
+            'type': 'incoming_call',
+            'call_id': str(call.id),
+            'call_type': call.call_type,
+            'conversation_id': str(call.conversation_id),
+            'caller_id': str(call.caller_id),
+            'caller_name': caller_name,
+            'status': call.status,
+        },
+        badge_count=badge,
+        high_priority_call=True,
+        collapse_key=f'call_{call.id}',
+        send_notification=True,
+    )
+
+
+def notify_call_status_push(call, event_type):
+    """Send a silent high-priority data push to dismiss/update background call UI."""
+    prefs = _user_notification_prefs(call.callee)
+    if not prefs.push_notifications_enabled:
+        return 0
+
+    return send_push_to_user(
+        call.callee,
+        '',
+        '',
+        data={
+            'type': event_type,
+            'call_id': str(call.id),
+            'call_type': call.call_type,
+            'conversation_id': str(call.conversation_id),
+            'status': call.status,
+        },
+        badge_count=get_badge_count(call.callee),
+        high_priority_call=True,
+        collapse_key=f'call_{call.id}',
+        send_notification=False,
+    )
 
 
 def notify_missed_call(call):

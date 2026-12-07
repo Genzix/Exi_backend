@@ -222,13 +222,45 @@ else:
     }
 
 # WebRTC STUN/TURN servers for voice & video calls
-CALL_ICE_SERVERS = [
-    {'urls': 'stun:stun.l.google.com:19302'},
-    {'urls': 'stun:stun1.l.google.com:19302'},
+_stun_urls = [
+    u.strip()
+    for u in os.environ.get(
+        'STUN_URLS',
+        'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302',
+    ).split(',')
+    if u.strip()
 ]
+_turn_urls = [u.strip() for u in os.environ.get('TURN_URLS', '').split(',') if u.strip()]
+_turn_host = os.environ.get('TURN_HOST', '').strip()
+if not _turn_urls and _turn_host:
+    _turn_port = os.environ.get('TURN_PORT', '3478').strip() or '3478'
+    _turns_port = os.environ.get('TURNS_PORT', '5349').strip() or '5349'
+    _turn_urls = [
+        f'turn:{_turn_host}:{_turn_port}?transport=udp',
+        f'turn:{_turn_host}:{_turn_port}?transport=tcp',
+        f'turns:{_turn_host}:{_turns_port}?transport=tcp',
+    ]
 
-# FCM legacy server key for push notifications (leave blank to disable pushes)
-FCM_SERVER_KEY = ''
+TURN_URLS = _turn_urls
+TURN_STATIC_AUTH_SECRET = os.environ.get('TURN_STATIC_AUTH_SECRET', '').strip()
+TURN_CREDENTIAL_TTL = int(os.environ.get('TURN_CREDENTIAL_TTL', '86400'))
+
+CALL_ICE_SERVERS = [{'urls': url} for url in _stun_urls]
+_turn_username = os.environ.get('TURN_USERNAME', '').strip()
+_turn_password = os.environ.get('TURN_PASSWORD', '').strip()
+if TURN_URLS and _turn_username and _turn_password and not TURN_STATIC_AUTH_SECRET:
+    CALL_ICE_SERVERS.append(
+        {
+            'urls': TURN_URLS if len(TURN_URLS) > 1 else TURN_URLS[0],
+            'username': _turn_username,
+            'credential': _turn_password,
+        }
+    )
+
+# FCM push configuration: supports FCM HTTP v1 (service account) and legacy FCM_SERVER_KEY
+FCM_SERVER_KEY = os.environ.get('FCM_SERVER_KEY', '').strip()
+FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '').strip()
+FIREBASE_SERVICE_ACCOUNT_FILE = os.environ.get('FIREBASE_SERVICE_ACCOUNT_FILE', '').strip()
 
 # Google OAuth & Google Drive Chat Backup (optional login + optional Drive backup)
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get('GOOGLE_OAUTH_CLIENT_ID', '')
