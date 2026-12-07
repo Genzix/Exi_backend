@@ -74,6 +74,11 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         if user and not user.is_anonymous:
             # Room leave ≠ global logout; only refresh last_seen
             await sync_to_async(self._touch_last_seen)(user)
+            # Gone mid-sentence (app killed, signal lost, chat closed): the
+            # others stop seeing "typing…" now, not when the TTL runs out.
+            from .utils import clear_typing_status
+
+            await sync_to_async(clear_typing_status)(self.conversation_id, user.id)
             if getattr(self, "shares_presence", False):
                 await self.channel_layer.group_send(
                     self.room_group_name,
@@ -105,11 +110,15 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         if action == "ping":
             await self.send(text_data=json.dumps({"type": "pong"}))
         elif action == "typing":
-            is_typing = data.get("is_typing", False)
+            # `is_typing` must be a real true to start; anything else stops.
+            # `activity`: "typing" (default) or "recording" (a voice note).
             from .utils import set_typing_status
 
             await sync_to_async(set_typing_status)(
-                self.conversation_id, self.scope["user"].id, is_typing
+                self.conversation_id,
+                self.scope["user"].id,
+                data.get("is_typing") is True,
+                data.get("activity"),
             )
         elif action == "send_message":
             content = (data.get("content") or "").strip()
@@ -141,6 +150,12 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                     "client_id": client_id,
                     "sender_channel": self.channel_name,
                 },
+            )
+            # Sent: whatever they were typing has landed.
+            from .utils import clear_typing_status
+
+            await sync_to_async(clear_typing_status)(
+                self.conversation_id, self.scope["user"].id
             )
         elif action in ("set_permissions", "update_permissions"):
             from .chat_permissions import update_chat_permissions
@@ -280,17 +295,26 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         )
 
     async def typing_status(self, event):
-        if event["user_id"] != self.scope["user"].id:
-            await self.send(
-                text_data=json.dumps(
-                    {
-                        "type": "typing_status",
-                        "user_id": event["user_id"],
-                        "is_typing": event["is_typing"],
-                    },
-                    cls=DjangoJSONEncoder,
-                )
+        viewer_id = self.scope["user"].id
+        if event["user_id"] == viewer_id:
+            return
+        # Only the people the typer's privacy (and blocks) allow.
+        audience = event.get("audience")
+        if audience is not None and viewer_id not in audience:
+            return
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "typing_status",
+                    "user_id": event["user_id"],
+                    "is_typing": event["is_typing"],
+                    "activity": event.get("activity", "typing"),
+                    "ttl": event.get("ttl"),
+                    "display_name": event.get("display_name", ""),
+                },
+                cls=DjangoJSONEncoder,
             )
+        )
 
     async def presence_update(self, event):
         if event["user_id"] != self.scope["user"].id:
@@ -848,6 +872,23 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                     'message_id': event.get('message_id'),
                     'sender_id': event.get('sender_id'),
                     'message_type': event.get('message_type'),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
+
+    async def typing_event(self, event):
+        """Someone is typing in one of your chats: the inbox shows it."""
+        await self.send(
+            text_data=json.dumps(
+                {
+                    'type': 'chat_typing',
+                    'chat_id': event.get('chat_id'),
+                    'user_id': event.get('user_id'),
+                    'is_typing': event.get('is_typing', False),
+                    'activity': event.get('activity', 'typing'),
+                    'ttl': event.get('ttl'),
+                    'display_name': event.get('display_name', ''),
                 },
                 cls=DjangoJSONEncoder,
             )

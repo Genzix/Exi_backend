@@ -3769,7 +3769,12 @@ class UnifiedSearchView(APIView):
 
 # --- Appended from typing_views.py ---
 
-from .utils import get_active_typers, set_typing_status
+from .utils import (
+    TYPING_TTL_SECONDS,
+    get_active_typing,
+    set_typing_status,
+    typing_audience,
+)
 User = get_user_model()
 
 
@@ -3796,7 +3801,8 @@ class TypingIndicatorView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        set_typing_status(chat_id, request.user.id, is_typing)
+        activity = request.data.get("activity")
+        set_typing_status(chat_id, request.user.id, is_typing, activity)
 
         return Response(
             {
@@ -3804,6 +3810,7 @@ class TypingIndicatorView(APIView):
                 "chat_id": str(chat_id),
                 "user_id": request.user.id,
                 "is_typing": is_typing,
+                "ttl": TYPING_TTL_SECONDS,
             }
         )
 
@@ -3818,16 +3825,26 @@ class TypingIndicatorView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        typer_ids = [
-            uid for uid in get_active_typers(chat_id) if uid != request.user.id
-        ]
-        users = User.objects.filter(id__in=typer_ids)
+        # Only typers whose privacy (and blocks) let this viewer see them.
+        active = {
+            uid: activity
+            for uid, activity in get_active_typing(chat_id).items()
+            if uid != request.user.id
+            and request.user.id in typing_audience(chat_id, uid)
+        }
+        users = User.objects.filter(id__in=list(active))
+        typing_users = PublicProfileSerializer(
+            users, many=True, context={"request": request}
+        ).data
+        for person in typing_users:
+            person["activity"] = active.get(person.get("id"), "typing")
 
         return Response(
             {
                 "chat_id": str(chat_id),
-                "count": users.count(),
-                "typing_users": PublicProfileSerializer(users, many=True).data,
+                "count": len(typing_users),
+                "ttl": TYPING_TTL_SECONDS,
+                "typing_users": typing_users,
             }
         )
 
