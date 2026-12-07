@@ -22,23 +22,39 @@ from .serializers import MessageSerializer, CallSerializer
 logger = logging.getLogger(__name__)
 
 
-def broadcast_chat_message(conversation_id, message):
-    channel_layer = get_channel_layer()
-    if channel_layer is not None:
-        async_to_sync(channel_layer.group_send)(
-            f"chat_{conversation_id}",
-            {
-                "type": "chat_message",
-                "message": MessageSerializer(message).data,
-            },
-        )
+def broadcast_chat_message(conversation_id, message, client_id=""):
+    """Fans a saved message out: chat socket, typing reset, inbox and push.
+
+    Called only after the message is in the database, so the send has already
+    succeeded. Every step is best effort and isolated: Redis down, a bad push
+    token or a broken preference row is logged, never raised. Raising here
+    used to turn a delivered message into a 500, so the sender saw "couldn't
+    send" for a message the other person had already received.
+
+    [client_id], the sender's idempotency key, rides on the event (not in the
+    message) and the consumer hands it back only to the sender's own sockets,
+    so the sending device can match the echo to its pending bubble.
+    """
+    try:
+        channel_layer = get_channel_layer()
+        if channel_layer is not None:
+            event = {"type": "chat_message", "message": MessageSerializer(message).data}
+            if client_id:
+                event["client_id"] = client_id
+                event["sender_user_id"] = getattr(message, "sender_id", None)
+            async_to_sync(channel_layer.group_send)(f"chat_{conversation_id}", event)
+    except Exception:
+        logger.exception("chat socket broadcast failed for message %s", message.pk)
     # The message is what they were typing: the indicator goes with it.
     # (Clients drop it when the message lands; this is for everyone else.)
     try:
         clear_typing_status(conversation_id, getattr(message, "sender_id", None))
     except Exception:
         logger.exception("clearing typing after a send failed")
-    notify_new_message(message)
+    try:
+        notify_new_message(message)
+    except Exception:
+        logger.exception("new-message notifications failed for message %s", message.pk)
 
 
 def broadcast_message_status(conversation_id, message_id, status_value):
@@ -792,44 +808,57 @@ def notify_new_message(message):
     )
 
     for participant in participants:
-        # The inbox moves for every recipient, muted or not: mute silences
-        # alerts, not the list.
-        broadcast_chat_activity(participant.user_id, conversation.id, message)
-        if participant.is_muted:
-            continue
+        # One recipient's failure (stale push token, bad prefs row) must not
+        # cost everyone after them in a group their alert.
+        try:
+            _notify_participant(participant, sender, conversation, message, title, body)
+        except Exception:
+            logger.exception(
+                "notifying user %s of message %s failed", participant.user_id, message.pk
+            )
 
-        from accounts.user_preferences import (
-            is_notifications_muted,
-            get_section_preferences,
-            should_show_preview,
-        )
 
-        user_id = participant.user_id
-        if is_notifications_muted(user_id):
-            continue
+def _notify_participant(participant, sender, conversation, message, title, body):
+    """Inbox update and, unless muted or switched off, an alert for one
+    recipient of [message]."""
+    from accounts.user_preferences import (
+        is_notifications_muted,
+        get_section_preferences,
+        should_show_preview,
+    )
 
-        notif_prefs = get_section_preferences(user_id, 'notifications')
-        if conversation.type == 'group' and not notif_prefs.get('group_alerts', True):
-            continue
-        if conversation.type == 'direct' and not notif_prefs.get('message_alerts', True):
-            continue
+    # The inbox moves for every recipient, muted or not: mute silences
+    # alerts, not the list.
+    broadcast_chat_activity(participant.user_id, conversation.id, message)
+    if participant.is_muted:
+        return
 
-        msg_body = body if should_show_preview(user_id) else 'New message'
+    user_id = participant.user_id
+    if is_notifications_muted(user_id):
+        return
 
-        create_notification(
-            recipient=participant.user,
-            sender=sender,
-            notification_type='new_message',
-            title=title,
-            body=msg_body,
-            conversation=conversation,
-            message=message,
-            data={
-                'conversation_id': str(conversation.id),
-                'message_id': str(message.id),
-                'message_type': message.message_type,
-            },
-        )
+    notif_prefs = get_section_preferences(user_id, 'notifications')
+    if conversation.type == 'group' and not notif_prefs.get('group_alerts', True):
+        return
+    if conversation.type == 'direct' and not notif_prefs.get('message_alerts', True):
+        return
+
+    msg_body = body if should_show_preview(user_id) else 'New message'
+
+    create_notification(
+        recipient=participant.user,
+        sender=sender,
+        notification_type='new_message',
+        title=title,
+        body=msg_body,
+        conversation=conversation,
+        message=message,
+        data={
+            'conversation_id': str(conversation.id),
+            'message_id': str(message.id),
+            'message_type': message.message_type,
+        },
+    )
 
 
 def get_ice_servers_for_user(user):
