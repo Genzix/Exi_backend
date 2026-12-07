@@ -338,6 +338,8 @@ class StorageFeaturesTestCase(APITestCase):
         self._as(self.other_user)
         theirs = self.client.get("/api/settings/storage/usage/").json()["storage_usage"]
         self.assertEqual(theirs["photos"]["count"], 2)
+        self.assertEqual(clear_data["cleared_message_ids"], [str(photo1.id)])
+        self.assertEqual(preview_data["cleared_message_ids"], [])
         self._as(self.user)
 
         # Verify photo2 (starred) is completely intact with its attachment
@@ -349,3 +351,31 @@ class StorageFeaturesTestCase(APITestCase):
         video1.refresh_from_db()
         self.assertTrue(bool(video1.attachment))
         self.assertEqual(video1.attachment_size, 4096)
+
+    def test_10_5_clear_media_only_reaches_your_own_chats(self):
+        """A chat_id you're not in, or junk, clears and reveals nothing."""
+        stranger = User.objects.create_user(
+            username="stranger",
+            email="stranger@example.com",
+            password="Password123!",
+            display_name="Stranger",
+        )
+        elsewhere = Conversation.objects.create(type="direct")
+        ConversationParticipant.objects.create(conversation=elsewhere, user=stranger)
+        theirs = Message.objects.create(
+            conversation=elsewhere,
+            sender=stranger,
+            message_type="image",
+            attachment=SimpleUploadedFile("t.jpg", b"x" * 512, content_type="image/jpeg"),
+            attachment_name="t.jpg",
+            attachment_size=512,
+        )
+        for chat_id in (str(elsewhere.id), "not-a-uuid"):
+            for path in (
+                "/api/settings/storage/clear-media/preview/",
+                "/api/settings/storage/clear-media/",
+            ):
+                resp = self.client.post(path, {"chat_id": chat_id, "older_than_days": "x"})
+                self.assertEqual(resp.status_code, status.HTTP_200_OK, (chat_id, path))
+                self.assertEqual(resp.json()["deleted_files_count"], 0)
+        self.assertFalse(MessageClearance.objects.filter(message=theirs).exists())

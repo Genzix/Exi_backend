@@ -1300,16 +1300,29 @@ def clear_user_media(
     their files and messages (see delete_manage_storage_items).
     Supports dry_run=True for previewing before deleting.
     """
+    from django.core.exceptions import ValidationError
     from chats.models import Media, Message, StarredMessage, ConversationParticipant
 
+    # Only chats this user is in: a chat_id from elsewhere (or not a chat id
+    # at all) clears, and reveals, nothing.
+    memberships = ConversationParticipant.objects.filter(
+        user=user, deleted_at__isnull=True
+    )
     if chat_id:
-        user_conv_ids = [chat_id]
+        try:
+            memberships = memberships.filter(conversation_id=chat_id)
+            user_conv_ids = list(memberships.values_list('conversation_id', flat=True))
+        except (ValueError, ValidationError):
+            user_conv_ids = []
     else:
-        user_conv_ids = list(
-            ConversationParticipant.objects.filter(
-                user=user, deleted_at__isnull=True
-            ).values_list('conversation_id', flat=True)
-        )
+        user_conv_ids = list(memberships.values_list('conversation_id', flat=True))
+
+    try:
+        older_than_days = int(older_than_days) if older_than_days not in (None, '') else None
+    except (TypeError, ValueError):
+        older_than_days = None
+    if older_than_days is not None and older_than_days <= 0:
+        older_than_days = None
 
     targeted_types = set()
     if clear_photos:
@@ -1353,7 +1366,7 @@ def clear_user_media(
         qs = qs.exclude(id__in=starred_ids)
 
     if older_than_days:
-        cutoff = timezone.now() - timedelta(days=int(older_than_days))
+        cutoff = timezone.now() - timedelta(days=older_than_days)
         qs = qs.filter(created_at__lt=cutoff)
 
     deleted_files_count = 0
@@ -1423,6 +1436,8 @@ def clear_user_media(
         "starred_protected_count": starred_protected_count,
         "breakdown": formatted_breakdown,
         "dry_run": dry_run,
+        # So the app can delete its own saved copies of exactly these.
+        "cleared_message_ids": [] if dry_run else [str(m.id) for m in to_clear],
     }
 
     return result
