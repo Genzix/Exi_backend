@@ -173,6 +173,7 @@ from .views import (
     VaultDocumentShareView,
     VaultHistoryView,
 )
+from .contact_discovery import ContactSyncView
 from .privacy_flow import (
     PrivacyFlowView,
     PrivacyFindingYouView,
@@ -425,6 +426,10 @@ urlpatterns = [
 
     # Contacts & User Discovery (Screens: New Contact, All Contacts, Find on EXI)
     path("contacts/", ContactsView.as_view()),
+    # Address-book discovery: which of my phone contacts are on exi.
+    # Must stay above contacts/<id>/ or "sync" is read as an id.
+    path("contacts/sync/", ContactSyncView.as_view()),
+    path("contacts/match/", ContactSyncView.as_view()),
     path("contacts/<str:contact_id>/", ContactDetailView.as_view()),
     path("users/find/", FindOnExiView.as_view()),
     path("users/qr/", UserQRCodeView.as_view()),

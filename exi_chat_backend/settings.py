@@ -44,7 +44,7 @@ DEBUG = os.environ.get('DJANGO_DEBUG', 'False').lower() in ('true', '1', 'yes')
 # Set RETURN_DEBUG_OTP=False in production once real SMS/Email delivery is active.
 RETURN_DEBUG_OTP = os.environ.get('RETURN_DEBUG_OTP', 'True').lower() in ('true', '1', 'yes')
 
-ALLOWED_HOSTS = ['exi.genzix.space', '103.178.160.171', 'localhost', '127.0.0.1']
+ALLOWED_HOSTS = ['exi.genzix.space', 'exi.app', 'www.exi.app', '103.178.160.171', 'localhost', '127.0.0.1']
 
 
 # Application definition

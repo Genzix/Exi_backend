@@ -5321,7 +5321,16 @@ class FindOnExiView(APIView):
                         {"found": False, "detail": "User not found."},
                         status=status.HTTP_404_NOT_FOUND,
                     )
-                if by_phone_perm == "contacts" and not are_contacts(target_user, request.user):
+                # The owner's address book decides "contacts", not the
+                # searcher's: otherwise saving a number would be enough.
+                from .contact_discovery import allows_phone_discovery
+                if by_phone_perm == "contacts" and not allows_phone_discovery(
+                    target_user,
+                    request.user,
+                    direct_chat_ids={target_user.id}
+                    if _get_direct_conversation_id(request.user, target_user)
+                    else set(),
+                ):
                     return Response(
                         {"found": False, "detail": "User not found."},
                         status=status.HTTP_404_NOT_FOUND,
