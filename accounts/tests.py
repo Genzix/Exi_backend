@@ -419,3 +419,31 @@ class StorageFeaturesTestCase(APITestCase):
         flow = self.client.get("/api/settings/storage/flow/").json()
         self.assertEqual(flow["wifi"], ["photos", "videos"])
         self.assertEqual(flow["cellular"], [])
+
+    def test_less_data_for_calls_is_one_setting_on_both_screens(self):
+        """Storage & Data's "use less data for calls" and Call Settings' "low
+        data mode" are the same switch, whichever screen flips it."""
+        from accounts.user_preferences import get_low_data_calls
+
+        def storage_flag():
+            return self.client.get("/api/settings/storage/flow/").json()["low_data_usage_calls"]
+
+        resp = self.client.patch(
+            "/api/settings/storage/", {"low_data_usage_calls": True}, format="json"
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(get_low_data_calls(self.user.id))
+        self.assertTrue(storage_flag())
+
+        resp = self.client.patch(
+            "/api/settings/calls/video/", {"low_data_mode": False}, format="json"
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(get_low_data_calls(self.user.id))
+        self.assertFalse(storage_flag())
+
+        self.client.patch(
+            "/api/settings/storage/flow/", {"low_data_usage_calls": True}, format="json"
+        )
+        self.assertTrue(get_low_data_calls(self.user.id))
+        self.assertTrue(storage_flag())

@@ -2164,6 +2164,26 @@ def _to_b(val, default=False):
     return default
 
 
+
+def get_low_data_calls(user_id):
+    """Whether calls should use less data: one setting, shown in both Call
+    Settings (low_data_mode) and Storage & Data (low_data_usage_calls)."""
+    calls = get_section_preferences(user_id, "calls") or {}
+    return _to_b(calls.get("low_data_mode", False))
+
+
+def set_low_data_calls(user_id, value):
+    """Sets "use less data for calls" in both places it's shown, so neither
+    screen can disagree with the other."""
+    on = _to_b(value)
+    calls = dict(get_section_preferences(user_id, "calls") or {})
+    calls["low_data_mode"] = on
+    update_section_preferences(user_id, "calls", calls)
+    storage = dict(get_section_preferences(user_id, "storage") or {})
+    storage["low_data_usage_calls"] = on
+    update_section_preferences(user_id, "storage", storage)
+    return on
+
 def normalize_video_quality(val, default="auto"):
     if not val:
         return default
@@ -2603,7 +2623,7 @@ def get_storage_data_flow(user):
         "auto_download_cellular": cellular_norm,
         "cellular": cellular_norm,
         "mobile_data": cellular_norm,
-        "low_data_usage_calls": storage_prefs.get("low_data_usage_calls", False),
+        "low_data_usage_calls": get_low_data_calls(user.id),
     }
 
 
@@ -2678,6 +2698,15 @@ def update_storage_data_flow(user, data):
         storage_prefs["mobile_data"] = new_cell
         storage_prefs["auto_download_mobile"] = new_cell
         storage_prefs["auto_download_cellular"] = new_cell
+
+    # Use less data for calls: the same setting as Call Settings' one.
+    low_data_raw = None
+    for key in ("low_data_usage_calls", "low_data_mode"):
+        if key in data:
+            low_data_raw = data[key]
+            break
+    if low_data_raw is not None:
+        storage_prefs["low_data_usage_calls"] = set_low_data_calls(user.id, low_data_raw)
 
     # 3. Clear Cache if requested
     clear_cache_requested = False

@@ -2383,6 +2383,10 @@ class StorageSettingsView(APIView):
             data["cellular"] = data["mobile_data"]
 
         updated = update_section_preferences(request.user.id, "storage", data)
+        if "low_data_usage_calls" in data:
+            # One setting with Call Settings' "low data mode".
+            from .user_preferences import set_low_data_calls
+            set_low_data_calls(request.user.id, data["low_data_usage_calls"])
         flow_data = get_storage_data_flow(request.user)
         return Response({
             "detail": "Storage settings updated successfully.",
