@@ -413,3 +413,213 @@ class RetentionApiTests(_Base, APITestCase):
         res = self._reupload(self.alice)
         self.assertEqual(res.status_code, 409)
         self.assertEqual(res.json()["code"], "media_delivered")
+
+
+@override_settings(**RETENTION)
+class AttachmentTypeTests(_Base, APITestCase):
+    """The unified attachment endpoint files each kind under its own type."""
+
+    def setUp(self):
+        self.alice = _user("alice")
+        self.bob = _user("bob")
+        self.chat = _chat(self.alice, self.bob)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.alice)}")
+
+    def _send(self, name, mime, **extra):
+        res = self.client.post(
+            f"/api/chats/{self.chat.id}/attachments/send/",
+            {"file": SimpleUploadedFile(name, b"bytes", content_type=mime), **extra},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        return Message.objects.get(id=res.json()["id"] if "id" in res.json() else res.json()["message"]["id"])
+
+    def test_audio_is_audio_not_image(self):
+        self.assertEqual(self._send("song.mp3", "audio/mpeg").message_type, "audio")
+        self.assertEqual(
+            self._send("note.m4a", "audio/mp4", attachment_type="voice").message_type, "voice"
+        )
+
+    def test_other_kinds(self):
+        self.assertEqual(self._send("a.jpg", "image/jpeg").message_type, "image")
+        self.assertEqual(self._send("v.mp4", "video/mp4", attachment_type="media").message_type, "video")
+        self.assertEqual(self._send("d.pdf", "application/pdf").message_type, "document")
+
+    def test_every_kind_gets_a_retention_clock(self):
+        for name, mime in (("v.mp4", "video/mp4"), ("d.pdf", "application/pdf"), ("s.mp3", "audio/mpeg")):
+            msg = self._send(name, mime, attachment_type="media")
+            self.assertIsNotNone(msg.attachment_expires_at)
+
+
+# A 1x1 JPEG, base64.
+TINY_JPEG = (
+    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////"
+    "////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAA"
+    "AAAAAP/aAAgBAQABPxA="
+)
+
+
+@override_settings(**RETENTION)
+class PersonalClearTests(_Base, APITestCase):
+    """Clear media / delete for me act on one person's view only."""
+
+    def setUp(self):
+        self.alice = _user("alice")
+        self.bob = _user("bob")
+        self.chat = _chat(self.alice, self.bob)
+        self.photo = _photo(self.chat, self.alice)
+
+    def as_user(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def row(self, user, message_id):
+        self.as_user(user)
+        rows = self.client.get(f"/api/chats/{self.chat.id}/messages/").json()
+        return next((m for m in rows if m["id"] == str(message_id)), None)
+
+    def test_recipient_clear_hides_file_for_them_only_and_counts_as_receipt(self):
+        media_retention.clear_for_user(self.bob, [self.photo])
+        mine = self.row(self.bob, self.photo.id)
+        self.assertTrue(mine["attachment_cleared"])
+        self.assertFalse(mine["attachment_available"])
+        self.assertIsNone(mine["download_url"])
+        res = self.client.get(f"/api/messages/{self.photo.id}/attachment/")
+        self.assertEqual(res.status_code, 410)
+        self.assertEqual(res.json()["code"], "media_cleared")
+
+        theirs = self.row(self.alice, self.photo.id)
+        self.assertTrue(theirs["attachment_available"])
+        self.assertFalse(theirs["attachment_cleared"])
+        self.assertEqual(self.client.get(f"/api/messages/{self.photo.id}/attachment/").status_code, 200)
+
+        # Bob needed it, now doesn't: the server copy is on its way out.
+        self.photo.refresh_from_db()
+        self.assertIsNotNone(self.photo.attachment_purge_after)
+
+    def test_sender_clear_does_not_release_the_recipients_copy(self):
+        media_retention.clear_for_user(self.alice, [self.photo])
+        self.photo.refresh_from_db()
+        self.assertIsNone(self.photo.attachment_purge_after)
+        self.assertTrue(self.row(self.bob, self.photo.id)["attachment_available"])
+
+    def test_delete_message_hides_it_for_that_person_only(self):
+        media_retention.clear_for_user(self.bob, [self.photo], hide_messages=True)
+        self.assertIsNone(self.row(self.bob, self.photo.id))
+        self.assertIsNotNone(self.row(self.alice, self.photo.id))
+        self.assertTrue(Message.objects.filter(id=self.photo.id).exists())
+
+    def test_delete_for_me_endpoint_now_works(self):
+        self.as_user(self.bob)
+        res = self.client.delete(
+            f"/api/messages/{self.photo.id}/", {"delete_for_everyone": "false"}, format="json"
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNone(self.row(self.bob, self.photo.id))
+        self.assertIsNotNone(self.row(self.alice, self.photo.id))
+
+    def test_delete_for_me_needs_to_be_in_the_chat(self):
+        self.as_user(_user("mallory"))
+        res = self.client.delete(f"/api/messages/{self.photo.id}/", {}, format="json")
+        self.assertEqual(res.status_code, 403)
+
+    def test_delete_for_everyone_frees_the_stored_file(self):
+        name = self.photo.attachment.name
+        self.as_user(self.alice)
+        res = self.client.delete(
+            f"/api/messages/{self.photo.id}/", {"delete_for_everyone": "true"}, format="json"
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(default_storage.exists(name))
+
+    def test_chat_list_preview_skips_messages_deleted_for_me(self):
+        later = Message.objects.create(conversation=self.chat, sender=self.alice, content="later")
+        media_retention.clear_for_user(self.bob, [later], hide_messages=True)
+        self.as_user(self.bob)
+        chats = self.client.get("/api/chats/").json()
+        rows = chats["results"] if isinstance(chats, dict) else chats
+        mine = next(c for c in rows if c["id"] == str(self.chat.id))
+        self.assertNotEqual((mine.get("last_message") or {}).get("id"), str(later.id))
+
+    def test_unsent_own_upload_is_deleted_outright(self):
+        from accounts.user_preferences import delete_manage_storage_items
+        media = Media.objects.create(
+            owner=self.alice, media_type="image", file_name="u.jpg", mime_type="image/jpeg",
+            file_size=9, upload_token="tok-unsent", status="ready",
+            expires_at=timezone.now() + timedelta(minutes=15),
+        )
+        media.file.save("u.jpg", ContentFile(b"jpegbytes"), save=True)
+        name = media.file.name
+        out = delete_manage_storage_items(self.alice, item_ids=[str(media.id)])
+        self.assertEqual(out["deleted_count"], 1)
+        self.assertFalse(Media.objects.filter(id=media.id).exists())
+        self.assertFalse(default_storage.exists(name))
+
+
+@override_settings(**RETENTION)
+class ThumbnailTests(_Base, APITestCase):
+    def setUp(self):
+        self.alice = _user("alice")
+        self.bob = _user("bob")
+        self.chat = _chat(self.alice, self.bob)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.alice)}")
+
+    def _send_video(self, **extra):
+        return self.client.post(
+            f"/api/chats/{self.chat.id}/messages/media/",
+            {
+                "file": SimpleUploadedFile("v.mp4", b"\x00\x00\x00\x18ftypmp42", content_type="video/mp4"),
+                "media_type": "video",
+                **extra,
+            },
+            format="multipart",
+        )
+
+    def test_clean_thumbnail(self):
+        self.assertEqual(media_retention.clean_thumbnail(""), "")
+        self.assertEqual(media_retention.clean_thumbnail(None), "")
+        self.assertEqual(media_retention.clean_thumbnail(TINY_JPEG), TINY_JPEG)
+        self.assertEqual(
+            media_retention.clean_thumbnail(f"data:image/jpeg;base64,{TINY_JPEG}"), TINY_JPEG
+        )
+        for bad in ("not base64!!", "aGVsbG8=", "data:text/plain;base64,aGVsbG8="):
+            with self.assertRaises(media_retention.ThumbnailError):
+                media_retention.clean_thumbnail(bad)
+        import base64
+        huge = base64.b64encode(b"\xff\xd8\xff" + b"0" * (49 * 1024)).decode()
+        with self.assertRaises(media_retention.ThumbnailError):
+            media_retention.clean_thumbnail(huge)
+
+    def test_video_keeps_its_thumbnail_after_the_file_is_purged(self):
+        res = self._send_video(thumbnail=TINY_JPEG)
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.json()["attachment_thumbnail"], TINY_JPEG)
+        msg_id = res.json()["id"]
+        media_retention.sweep(now=timezone.now() + timedelta(days=31))
+        msg = Message.objects.get(id=msg_id)
+        self.assertIsNotNone(msg.attachment_purged_at)
+        self.assertEqual(MessageSerializer(msg).data["attachment_thumbnail"], TINY_JPEG)
+
+    def test_bad_thumbnail_is_refused(self):
+        res = self._send_video(thumbnail="aGVsbG8=")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("thumbnail", res.json())
+
+    def test_thumbnail_is_optional(self):
+        res = self._send_video()
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()["attachment_thumbnail"], "")
+
+    def test_upload_flow_carries_thumbnail(self):
+        media = Media.objects.create(
+            owner=self.alice, media_type="video", file_name="v.mp4", mime_type="video/mp4",
+            file_size=9, upload_token="tok-thumb", status="pending",
+            expires_at=timezone.now() + timedelta(minutes=15),
+        )
+        media.file.save("v.mp4", ContentFile(b"videobyte"), save=True)
+        res = self.client.post(
+            "/api/media/complete/",
+            {"media_id": str(media.id), "chat_id": str(self.chat.id), "thumbnail": TINY_JPEG},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["message"]["attachment_thumbnail"], TINY_JPEG)

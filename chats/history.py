@@ -10,10 +10,10 @@ One place for the rules, so `GET chats/<id>/` (recent messages) and
 """
 from datetime import timedelta
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
-from .models import Message
+from .models import Message, MessageClearance
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
@@ -38,7 +38,20 @@ def visible_messages(participant):
         & ~Q(sender_id=participant.user_id)
         & ~Q(message_type='capsule')
     )
-    return qs.exclude(hidden_scheduled)
+    # Deleted for this person only ("delete for me", or clearing media with
+    # its messages): gone from their history, still there for everyone else.
+    hidden_for_me = MessageClearance.objects.filter(
+        message_id=OuterRef('pk'), user_id=participant.user_id, message_hidden=True
+    )
+    # Files this person cleared from their own view.
+    cleared_for_me = MessageClearance.objects.filter(
+        message_id=OuterRef('pk'), user_id=participant.user_id
+    )
+    return (
+        qs.exclude(hidden_scheduled)
+        .exclude(Exists(hidden_for_me))
+        .annotate(cleared_for_me=Exists(cleared_for_me))
+    )
 
 
 def page_size_from(raw):

@@ -11,6 +11,7 @@ from chats.models import (
     ConversationParticipant,
     Media,
     Message,
+    MessageClearance,
     StarredMessage,
 )
 
@@ -34,8 +35,7 @@ class StorageFeaturesTestCase(APITestCase):
         )
 
         # JWT auth
-        refresh = RefreshToken.for_user(self.user)
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}")
+        self._as(self.user)
 
         # Create direct conversation
         self.conversation = Conversation.objects.create(type="direct")
@@ -47,6 +47,10 @@ class StorageFeaturesTestCase(APITestCase):
             conversation=self.conversation,
             user=self.other_user,
         )
+
+    def _as(self, user):
+        refresh = RefreshToken.for_user(user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}")
 
     def test_10_1_storage_usage(self):
         """10.1 Storage Usage: returns categorized breakdown (Photos, Videos, Documents, Audio, Total)."""
@@ -165,8 +169,14 @@ class StorageFeaturesTestCase(APITestCase):
         # Verify the Message row STILL EXISTS in the database
         large_msg.refresh_from_db()
         self.assertEqual(large_msg.content, "Check this large video")
-        self.assertFalse(bool(large_msg.attachment))
-        self.assertEqual(large_msg.attachment_size, 0)
+        # Gone for this user only: the other person still has the file.
+        self.assertTrue(bool(large_msg.attachment))
+        self.assertTrue(MessageClearance.objects.filter(message=large_msg, user=self.user).exists())
+        again = self.client.get("/api/settings/storage/manage/category/?category=large_files").json()
+        self.assertNotIn(str(large_msg.id), [i["id"] for i in again["items"]])
+        self._as(self.other_user)
+        theirs = self.client.get("/api/settings/storage/manage/category/?category=large_files").json()
+        self.assertIn(str(large_msg.id), [i["id"] for i in theirs["items"]])
 
     def test_10_3_large_files_sorting(self):
         """10.3 Large Files: lists large files and sorts by largest, newest, oldest."""
@@ -317,11 +327,18 @@ class StorageFeaturesTestCase(APITestCase):
         self.assertEqual(clear_data["deleted_files_count"], 1)
         self.assertEqual(clear_data["messages_retained"], 1)
 
-        # Verify photo1 message row is retained but attachment is cleared
+        # Verify photo1 message row is retained but the file is cleared for
+        # this user only — the other person in the chat still has it.
         photo1.refresh_from_db()
         self.assertEqual(photo1.content, "Regular photo")
-        self.assertFalse(bool(photo1.attachment))
-        self.assertEqual(photo1.attachment_size, 0)
+        self.assertTrue(bool(photo1.attachment))
+        self.assertTrue(MessageClearance.objects.filter(message=photo1, user=self.user).exists())
+        usage = self.client.get("/api/settings/storage/usage/").json()["storage_usage"]
+        self.assertEqual(usage["photos"]["count"], 1)  # only the starred one is left
+        self._as(self.other_user)
+        theirs = self.client.get("/api/settings/storage/usage/").json()["storage_usage"]
+        self.assertEqual(theirs["photos"]["count"], 2)
+        self._as(self.user)
 
         # Verify photo2 (starred) is completely intact with its attachment
         photo2.refresh_from_db()

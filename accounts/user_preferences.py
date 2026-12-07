@@ -528,6 +528,30 @@ def get_chat_title_for_user(conversation, user):
         return f"Group {str(conversation.id)[:8]}"
 
 
+def _messages_for(user):
+    """Messages whose files still count for [user]: not cleared by them.
+
+    "Clear media" and "Manage storage" remove a file from one person's view
+    only (chats.media_retention.clear_for_user); everything here that sizes,
+    lists or clears files looks through this, so a file someone cleared
+    stops counting for them and nobody else is affected.
+    """
+    from django.db.models import Exists, OuterRef
+    from chats.models import Message, MessageClearance
+    return Message.objects.exclude(
+        Exists(MessageClearance.objects.filter(message_id=OuterRef('pk'), user=user))
+    )
+
+
+def _media_for(user):
+    """Uploads still on the server that [user] hasn't cleared."""
+    from django.db.models import Exists, OuterRef
+    from chats.models import Media, MessageClearance
+    return Media.objects.filter(purged_at__isnull=True).exclude(
+        Exists(MessageClearance.objects.filter(message__media_id=OuterRef('pk'), user=user))
+    )
+
+
 def get_storage_usage(user):
     """
     10.1 Storage Usage:
@@ -543,10 +567,10 @@ def get_storage_usage(user):
         ).values_list('conversation_id', flat=True)
     )
 
-    conv_messages = Message.objects.filter(conversation_id__in=user_conv_ids)
+    conv_messages = _messages_for(user).filter(conversation_id__in=user_conv_ids)
 
     # 1. Photos (Image media + image message attachments)
-    photos_media = Media.objects.filter(
+    photos_media = _media_for(user).filter(
         Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
         media_type='image'
     ).distinct()
@@ -561,7 +585,7 @@ def get_storage_usage(user):
     photos_count = photos_media.count() + photos_att.count()
 
     # 2. Videos (Video media + video message attachments)
-    videos_media = Media.objects.filter(
+    videos_media = _media_for(user).filter(
         Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
         media_type='video'
     ).distinct()
@@ -576,7 +600,7 @@ def get_storage_usage(user):
     videos_count = videos_media.count() + videos_att.count()
 
     # 3. Documents (Document media + document message attachments)
-    docs_media = Media.objects.filter(
+    docs_media = _media_for(user).filter(
         Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
         media_type='document'
     ).distinct()
@@ -591,7 +615,7 @@ def get_storage_usage(user):
     docs_count = docs_media.count() + docs_att.count()
 
     # 4. Audio (Audio + Voice notes media and attachments)
-    audio_media = Media.objects.filter(
+    audio_media = _media_for(user).filter(
         Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
         media_type__in=['audio', 'voice']
     ).distinct()
@@ -679,11 +703,11 @@ def get_chat_storage_breakdown(user):
             if other:
                 other_user_id = other.id
 
-        messages = Message.objects.filter(conversation=conv)
+        messages = _messages_for(user).filter(conversation=conv)
         msg_count = messages.count()
 
         media_size = messages.filter(
-            media__isnull=False
+            media__isnull=False, media__purged_at__isnull=True
         ).aggregate(total=Sum('media__file_size'))['total'] or 0
 
         attachment_size = messages.filter(
@@ -732,12 +756,12 @@ def get_manage_storage_overview(user, days_threshold=30, min_size_mb=5.0):
     old_cutoff = timezone.now() - timedelta(days=int(days_threshold))
 
     # 1. Large Files
-    large_media = Media.objects.filter(
+    large_media = _media_for(user).filter(
         Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
         file_size__gte=min_size_bytes
     ).distinct()
     large_media_size = large_media.aggregate(total=Sum('file_size'))['total'] or 0
-    large_att = Message.objects.filter(
+    large_att = _messages_for(user).filter(
         conversation_id__in=user_conv_ids,
         media__isnull=True,
         attachment__isnull=False,
@@ -748,7 +772,7 @@ def get_manage_storage_overview(user, days_threshold=30, min_size_mb=5.0):
     large_count = large_media.count() + large_att.count()
 
     # 2. Frequently Forwarded
-    ff_msgs = Message.objects.filter(
+    ff_msgs = _messages_for(user).filter(
         conversation_id__in=user_conv_ids,
         message_type__in=['image', 'video', 'document', 'audio', 'voice']
     ).filter(
@@ -760,12 +784,12 @@ def get_manage_storage_overview(user, days_threshold=30, min_size_mb=5.0):
     ff_count = ff_msgs.count()
 
     # 3. Old Media
-    old_media = Media.objects.filter(
+    old_media = _media_for(user).filter(
         Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
         created_at__lt=old_cutoff
     ).distinct()
     old_media_size = old_media.aggregate(total=Sum('file_size'))['total'] or 0
-    old_att = Message.objects.filter(
+    old_att = _messages_for(user).filter(
         conversation_id__in=user_conv_ids,
         media__isnull=True,
         attachment__isnull=False,
@@ -776,7 +800,7 @@ def get_manage_storage_overview(user, days_threshold=30, min_size_mb=5.0):
     old_count = old_media.count() + old_att.count()
 
     # 4. Unused Media
-    unused_media = Media.objects.filter(
+    unused_media = _media_for(user).filter(
         owner=user,
         status='ready',
         messages__isnull=True
@@ -841,7 +865,7 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
     old_cutoff = timezone.now() - timedelta(days=int(days_threshold))
 
     if category == 'large_files':
-        medias = Media.objects.filter(
+        medias = _media_for(user).filter(
             Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
             file_size__gte=min_size_bytes
         ).distinct()
@@ -864,7 +888,7 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
                 "chat_title": chat_title,
             })
 
-        attachments = Message.objects.filter(
+        attachments = _messages_for(user).filter(
             conversation_id__in=user_conv_ids,
             media__isnull=True,
             attachment__isnull=False,
@@ -889,7 +913,7 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
             })
 
     elif category == 'frequently_forwarded':
-        ff_msgs = Message.objects.filter(
+        ff_msgs = _messages_for(user).filter(
             conversation_id__in=user_conv_ids,
             message_type__in=['image', 'video', 'document', 'audio', 'voice']
         ).filter(
@@ -930,7 +954,7 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
                 })
 
     elif category == 'old_media':
-        medias = Media.objects.filter(
+        medias = _media_for(user).filter(
             Q(messages__conversation_id__in=user_conv_ids) | Q(owner=user),
             created_at__lt=old_cutoff
         ).distinct()
@@ -952,7 +976,7 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
                 "conversation_id": str(msg.conversation_id) if msg else None,
                 "chat_title": chat_title,
             })
-        attachments = Message.objects.filter(
+        attachments = _messages_for(user).filter(
             conversation_id__in=user_conv_ids,
             media__isnull=True,
             attachment__isnull=False,
@@ -977,7 +1001,7 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
             })
 
     elif category == 'unused_media':
-        unused = Media.objects.filter(
+        unused = _media_for(user).filter(
             owner=user,
             status='ready',
             messages__isnull=True
@@ -1021,11 +1045,15 @@ def get_manage_storage_category(user, category, sort='largest', limit=50, offset
 
 def delete_manage_storage_items(user, item_ids=None, select_all=False, category=None, delete_message=False, days_threshold=30, min_size_mb=5.0):
     """
-    10.2 Delete selected items or all items in a category.
+    10.2 Delete selected items or all items in a category — for this user only.
     CRITICAL MESSAGE RETENTION RULE:
-    If delete_message=False (default), only the downloaded/attached media file
-    is deleted from disk/storage and unlinked. The Message row itself is preserved.
-    If delete_message=True, the entire Message row is deleted.
+    If delete_message=False (default), only the file is removed from this
+    user's view; the message stays. If delete_message=True, the message is
+    hidden from this user too ("delete for me").
+    Nobody else in the chat loses anything: the stored file is deleted by
+    media retention once no one needs it (chats.media_retention). The one
+    exception is the user's own upload that was never sent anywhere, which
+    only they could ever have had, and is deleted outright.
     """
     from chats.models import Media, Message, ConversationParticipant
 
@@ -1081,61 +1109,50 @@ def delete_manage_storage_items(user, item_ids=None, select_all=False, category=
     messages_deleted = 0
 
     # Process Media items
-    medias = Media.objects.filter(
+    medias = _media_for(user).filter(
         id__in=valid_uuids
     ).filter(
         Q(owner=user) | Q(messages__conversation_id__in=user_conv_ids)
     ).distinct()
 
+    from chats.media_retention import clear_for_user
+
     for m in medias:
         deleted_bytes += m.file_size or 0
-        if m.file:
-            try:
-                m.file.delete(save=False)
-            except Exception:
-                pass
-
-        linked_msgs = list(m.messages.all())
+        linked_msgs = list(m.messages.filter(conversation_id__in=user_conv_ids))
+        if not m.messages.exists():
+            # Never sent: nobody else has it, so it really goes.
+            if m.owner_id == user.id:
+                if m.file:
+                    try:
+                        m.file.delete(save=False)
+                    except Exception:
+                        pass
+                m.delete()
+                deleted_count += 1
+            continue
+        clear_for_user(user, linked_msgs, hide_messages=delete_message)
         if delete_message:
-            for msg in linked_msgs:
-                msg.delete()
-                messages_deleted += 1
-            m.delete()
+            messages_deleted += len(linked_msgs)
         else:
-            for msg in linked_msgs:
-                msg.media = None
-                msg.save(update_fields=['media'])
-                messages_retained += 1
-            m.delete()
-
+            messages_retained += len(linked_msgs)
         deleted_count += 1
 
     # Process Message attachments
-    messages = Message.objects.filter(
+    messages = list(_messages_for(user).filter(
         id__in=valid_uuids,
         conversation_id__in=user_conv_ids,
         attachment__isnull=False
-    ).exclude(attachment='')
+    ).exclude(attachment=''))
 
     for msg in messages:
         deleted_bytes += msg.attachment_size or 0
-        if msg.attachment:
-            try:
-                msg.attachment.delete(save=False)
-            except Exception:
-                pass
-
-        if delete_message:
-            msg.delete()
-            messages_deleted += 1
-        else:
-            msg.attachment = None
-            msg.attachment_size = 0
-            msg.attachment_name = ''
-            msg.save(update_fields=['attachment', 'attachment_size', 'attachment_name'])
-            messages_retained += 1
-
-        deleted_count += 1
+    clear_for_user(user, messages, hide_messages=delete_message)
+    deleted_count += len(messages)
+    if delete_message:
+        messages_deleted += len(messages)
+    else:
+        messages_retained += len(messages)
 
     return {
         "deleted_count": deleted_count,
@@ -1179,7 +1196,7 @@ def get_large_files(user, min_size_bytes=5 * 1024 * 1024, sort='largest', media_
     items = []
 
     # Check Media
-    medias_qs = Media.objects.filter(
+    medias_qs = _media_for(user).filter(
         Q(owner=user) | Q(messages__conversation_id__in=user_conv_ids),
         file_size__gte=min_size_bytes
     )
@@ -1206,7 +1223,7 @@ def get_large_files(user, min_size_bytes=5 * 1024 * 1024, sort='largest', media_
         })
 
     # Check Message attachments
-    attachments_qs = Message.objects.filter(
+    attachments_qs = _messages_for(user).filter(
         conversation_id__in=user_conv_ids,
         media__isnull=True,
         attachment__isnull=False,
@@ -1277,7 +1294,10 @@ def clear_user_media(
     Or passing media_types: ['photos', 'videos', ...]
     CRITICAL MESSAGE RETENTION RULE:
     Deleting downloaded media should NOT automatically delete the message
-    unless the user explicitly chooses that (delete_message=True).
+    unless the user explicitly chooses that (delete_message=True), and then
+    only for this user.
+    Clearing acts on this user's view only: the other people in the chat keep
+    their files and messages (see delete_manage_storage_items).
     Supports dry_run=True for previewing before deleting.
     """
     from chats.models import Media, Message, StarredMessage, ConversationParticipant
@@ -1317,7 +1337,7 @@ def clear_user_media(
     if not targeted_types:
         targeted_types = {'image', 'video', 'document', 'audio', 'voice'}
 
-    qs = Message.objects.filter(
+    qs = _messages_for(user).filter(
         conversation_id__in=user_conv_ids,
         message_type__in=list(targeted_types)
     ).filter(
@@ -1365,43 +1385,24 @@ def clear_user_media(
             category_breakdown['audio']['count'] += 1
             category_breakdown['audio']['bytes'] += size
 
+    # Only this user's view changes; see delete_manage_storage_items.
+    to_clear = []
     for msg in qs.select_related('media'):
-        if msg.media:
-            m_size = msg.media.file_size or 0
-            _add_to_breakdown(msg.media.media_type, m_size)
-            if not dry_run:
-                if msg.media.file:
-                    try:
-                        msg.media.file.delete(save=False)
-                    except Exception:
-                        pass
-                if delete_message:
-                    msg.media.delete()
-                    msg.delete()
-                    messages_deleted += 1
-                else:
-                    msg.media.delete()
-                    msg.media = None
-                    msg.save(update_fields=['media'])
-                    messages_retained += 1
-
+        if msg.media and msg.media.purged_at is None:
+            _add_to_breakdown(msg.media.media_type, msg.media.file_size or 0)
         elif msg.attachment:
-            att_size = msg.attachment_size or 0
-            _add_to_breakdown(msg.message_type, att_size)
-            if not dry_run:
-                try:
-                    msg.attachment.delete(save=False)
-                except Exception:
-                    pass
-                if delete_message:
-                    msg.delete()
-                    messages_deleted += 1
-                else:
-                    msg.attachment = None
-                    msg.attachment_size = 0
-                    msg.attachment_name = ''
-                    msg.save(update_fields=['attachment', 'attachment_size', 'attachment_name'])
-                    messages_retained += 1
+            _add_to_breakdown(msg.message_type, msg.attachment_size or 0)
+        else:
+            continue
+        to_clear.append(msg)
+
+    if not dry_run and to_clear:
+        from chats.media_retention import clear_for_user
+        clear_for_user(user, to_clear, hide_messages=delete_message)
+        if delete_message:
+            messages_deleted = len(to_clear)
+        else:
+            messages_retained = len(to_clear)
 
     formatted_breakdown = {
         cat: {

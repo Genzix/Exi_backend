@@ -128,6 +128,12 @@ class RecentConversationSerializer(serializers.ModelSerializer):
         if obj.conversation.disappearing_duration:
             expired_time = timezone.now() - timedelta(seconds=obj.conversation.disappearing_duration)
             qs = qs.filter(created_at__gte=expired_time)
+        # Not one this person deleted for themselves.
+        from django.db.models import Exists, OuterRef
+        from .models import MessageClearance
+        qs = qs.exclude(Exists(MessageClearance.objects.filter(
+            message_id=OuterRef('pk'), user_id=obj.user_id, message_hidden=True,
+        )))
         msg = qs.order_by('-created_at').first()
         if msg:
             return MessagePreviewSerializer(msg).data
@@ -162,6 +168,11 @@ class MessageSerializer(serializers.ModelSerializer):
     attachment_available = serializers.SerializerMethodField()
     attachment_expires_at = serializers.SerializerMethodField()
     attachment_purged_at = serializers.DateTimeField(read_only=True)
+    # The viewer removed this file for themselves (Clear media / Manage storage).
+    attachment_cleared = serializers.SerializerMethodField()
+    # Small base64 JPEG preview from the sender (a video's first frame); stays
+    # after the file is purged.
+    attachment_thumbnail = serializers.CharField(read_only=True)
 
     class Meta:
         model = Message
@@ -169,6 +180,7 @@ class MessageSerializer(serializers.ModelSerializer):
             'id', 'sender', 'sender_id', 'content', 'message_type', 'media_id', 'reply_to',
             'attachment_name', 'attachment_mime_type', 'attachment_size',
             'attachment_available', 'attachment_expires_at', 'attachment_purged_at',
+            'attachment_cleared', 'attachment_thumbnail',
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
             'reactions', 'is_starred', 'forwarded_from', 'scheduled_for', 'is_scheduled',
@@ -319,12 +331,36 @@ class MessageSerializer(serializers.ModelSerializer):
                 pass
         return None
 
+    def _cleared_for_me(self, obj):
+        """Whether the requesting user cleared this file for themselves.
+
+        History queries annotate it (`cleared_for_me`); elsewhere it is looked
+        up once per serializer run for every message it renders.
+        """
+        annotated = getattr(obj, 'cleared_for_me', None)
+        if annotated is not None:
+            return annotated
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated or obj.message_type not in (
+            'image', 'video', 'document', 'audio', 'voice'
+        ):
+            return False
+        cache = self.context.setdefault('_cleared_ids', {})
+        if obj.pk not in cache:
+            from .models import MessageClearance
+            cache[obj.pk] = MessageClearance.objects.filter(message_id=obj.pk, user=user).exists()
+        return cache[obj.pk]
+
+    def get_attachment_cleared(self, obj):
+        return self._cleared_for_me(obj)
+
     def get_attachment_available(self, obj):
-        return obj.has_stored_attachment
+        return obj.has_stored_attachment and not self._cleared_for_me(obj)
 
     def get_attachment_expires_at(self, obj):
         from .media_retention import server_expires_at
-        if not obj.has_stored_attachment:
+        if not obj.has_stored_attachment or self._cleared_for_me(obj):
             return None
         when = server_expires_at(obj)
         # Same format as the model's own date fields.
@@ -332,7 +368,7 @@ class MessageSerializer(serializers.ModelSerializer):
 
     def get_download_url(self, obj):
         request = self.context.get('request')
-        if obj.attachment_purged_at is not None:
+        if obj.attachment_purged_at is not None or self._cleared_for_me(obj):
             return None
         if obj.media_id and obj.media and obj.media.status == 'ready' and obj.media.file:
             path = reverse('media-download', kwargs={'media_id': obj.media_id})
@@ -461,10 +497,23 @@ class MediaUploadUrlSerializer(serializers.Serializer):
         return data
 
 
+def _validated_thumbnail(value):
+    from .media_retention import ThumbnailError, clean_thumbnail
+    try:
+        return clean_thumbnail(value)
+    except ThumbnailError as e:
+        raise serializers.ValidationError(str(e))
+
+
 class MediaCompleteSerializer(serializers.Serializer):
     media_id = serializers.UUIDField()
     chat_id = serializers.UUIDField(required=False)
     caption = serializers.CharField(required=False, allow_blank=True, max_length=2000)
+    # Small base64 preview (a video's first frame), made on the sender's phone.
+    thumbnail = serializers.CharField(required=False, allow_blank=True, trim_whitespace=True)
+
+    def validate_thumbnail(self, value):
+        return _validated_thumbnail(value)
 
     def validate(self, data):
         request = self.context['request']
@@ -521,6 +570,10 @@ class MediaMessageUploadSerializer(serializers.Serializer):
     )
     file = serializers.FileField()
     caption = serializers.CharField(required=False, allow_blank=True, max_length=2000)
+    thumbnail = serializers.CharField(required=False, allow_blank=True, trim_whitespace=True)
+
+    def validate_thumbnail(self, value):
+        return _validated_thumbnail(value)
 
     def validate(self, data):
         uploaded_file = data['file']

@@ -440,3 +440,97 @@ def sweep(now=None, batch_size=200, max_batches=None, dry_run=False):
             logger.exception('media retention: could not remove abandoned upload %s', media.id)
 
     return stats
+
+
+# ---------------------------------------------------------------------------
+# Thumbnails
+# ---------------------------------------------------------------------------
+
+# Largest preview accepted, decoded. A 320px JPEG at modest quality is
+# 10–25 KB; this leaves room without letting message payloads balloon.
+MAX_THUMBNAIL_BYTES = 48 * 1024
+
+
+class ThumbnailError(ValueError):
+    pass
+
+
+def clean_thumbnail(value):
+    """A sender's preview, checked: base64 JPEG/PNG/WebP, small. '' for none.
+
+    Accepts a bare base64 string or a ``data:image/...;base64,`` URI and
+    returns the bare base64. Raises ThumbnailError when it isn't an image or
+    is too big, so a bad preview fails loudly instead of breaking bubbles.
+    """
+    import base64
+    import binascii
+
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        raise ThumbnailError('Thumbnail must be base64 text.')
+    text = value.strip()
+    if not text:
+        return ''
+    if text.startswith('data:'):
+        head, _, text = text.partition(',')
+        if ';base64' not in head or not head[5:].startswith('image/'):
+            raise ThumbnailError('Thumbnail must be a base64 image.')
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        raise ThumbnailError('Thumbnail is not valid base64.')
+    if len(raw) > MAX_THUMBNAIL_BYTES:
+        raise ThumbnailError(
+            f'Thumbnail must be {MAX_THUMBNAIL_BYTES // 1024} KB or smaller.'
+        )
+    is_jpeg = raw[:3] == b'\xff\xd8\xff'
+    is_png = raw[:8] == b'\x89PNG\r\n\x1a\n'
+    is_webp = raw[:4] == b'RIFF' and raw[8:12] == b'WEBP'
+    if not (is_jpeg or is_png or is_webp):
+        raise ThumbnailError('Thumbnail must be a JPEG, PNG or WebP image.')
+    return base64.b64encode(raw).decode('ascii')
+
+
+# ---------------------------------------------------------------------------
+# One person's "clear media" / "delete for me"
+# ---------------------------------------------------------------------------
+
+def clear_for_user(user, messages, hide_messages=False):
+    """Removes these messages' files from [user]'s view only. Returns how many.
+
+    Nobody else loses anything: the stored file stays while anyone else still
+    needs it. For a recipient the clearance also counts as "has no further
+    need of the server copy", so once every recipient has saved or cleared
+    it, the retention sweep deletes the file for real.
+    [hide_messages] hides the messages themselves from [user] too.
+    """
+    from .models import MessageClearance
+
+    messages = [m for m in messages if m is not None]
+    if not messages:
+        return 0
+    ids = [m.id for m in messages]
+    with transaction.atomic():
+        MessageClearance.objects.bulk_create(
+            [MessageClearance(message_id=i, user=user, message_hidden=hide_messages) for i in ids],
+            ignore_conflicts=True,
+        )
+        if hide_messages:
+            MessageClearance.objects.filter(user=user, message_id__in=ids).update(message_hidden=True)
+    received = [m.id for m in messages if m.sender_id != user.id]
+    if received:
+        record_downloads(user, received)
+    return len(ids)
+
+
+def cleared_message_ids(user, message_ids):
+    """Of [message_ids], those [user] has cleared."""
+    from .models import MessageClearance
+
+    if not user or not getattr(user, 'is_authenticated', False):
+        return set()
+    return set(
+        MessageClearance.objects.filter(user=user, message_id__in=list(message_ids))
+        .values_list('message_id', flat=True)
+    )

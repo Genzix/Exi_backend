@@ -3,7 +3,7 @@ import time
 import uuid
 from django.core.cache import cache
 from django.db import models, transaction
-from django.db.models import F, Sum
+from django.db.models import Exists, F, OuterRef, Sum
 from django.http import FileResponse
 from django.urls import reverse
 from rest_framework import generics, permissions, status
@@ -15,7 +15,7 @@ from django.contrib.auth import get_user_model
 
 from accounts.serializers import PublicProfileSerializer
 from .utils import blocked_user_ids, is_blocked
-from .models import Conversation, ConversationParticipant, Message, Media, Call
+from .models import Conversation, ConversationParticipant, Message, MessageClearance, Media, Call
 from .serializers import (
     CallSerializer, CallSignalSerializer, InitiateCallSerializer,
     MediaCompleteSerializer, MediaSerializer, MediaUploadUrlSerializer,
@@ -748,10 +748,15 @@ class SharedMediaView(generics.ListAPIView):
             return Message.objects.none()
 
         qs = Message.objects.filter(
-            conversation_id=chat_id, 
+            conversation_id=chat_id,
             message_type__in=['image', 'video', 'document', 'audio', 'voice']
+        ).exclude(
+            # Not files this person removed for themselves.
+            Exists(MessageClearance.objects.filter(
+                message_id=OuterRef('pk'), user=self.request.user
+            ))
         )
-        
+
         if participant.cleared_at:
             qs = qs.filter(created_at__gt=participant.cleared_at)
             
@@ -1175,6 +1180,7 @@ class SendMediaMessageView(APIView):
             attachment_name=uploaded_file.name,
             attachment_mime_type=uploaded_file.content_type or "",
             attachment_size=uploaded_file.size,
+            attachment_thumbnail=serializer.validated_data.get("thumbnail", ""),
         )
         Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
         ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(
@@ -1393,7 +1399,12 @@ class ChatAttachmentSendView(APIView):
             elif "file" in request.FILES or "file" in request.data:
                 uploaded = request.FILES.get("file") or request.data.get("file")
                 mime = (getattr(uploaded, "content_type", "") or "").lower()
-                att_type = "documents" if mime.startswith(("application/", "text/")) else "photos"
+                if mime.startswith("audio/"):
+                    att_type = "audio"
+                elif mime.startswith(("application/", "text/")):
+                    att_type = "documents"
+                else:
+                    att_type = "photos"
             else:
                 return Response(
                     {"detail": "attachment_type is required: camera, photos, documents, contacts, location, time_capsule, exi_pop, poll, or business."},
@@ -1403,7 +1414,7 @@ class ChatAttachmentSendView(APIView):
         from .chat_permissions import check_chat_media_permission, check_chat_message_permission
 
         # 1. Camera / Photos / Documents
-        if att_type in ("camera", "photos", "photo", "documents", "document", "media"):
+        if att_type in ("camera", "photos", "photo", "documents", "document", "media", "audio", "voice", "voice_note"):
             media_allowed, media_err = check_chat_media_permission(chat_id, request.user.id)
             if not media_allowed:
                 return Response({"detail": media_err}, status=status.HTTP_403_FORBIDDEN)
@@ -1414,13 +1425,24 @@ class ChatAttachmentSendView(APIView):
 
             caption = request.data.get("caption", "")
             mime = (getattr(uploaded_file, "content_type", "") or "").lower()
+            from .media_retention import ThumbnailError, clean_thumbnail
+            try:
+                thumbnail = clean_thumbnail(request.data.get("thumbnail"))
+            except ThumbnailError as e:
+                return Response({"thumbnail": [str(e)]}, status=status.HTTP_400_BAD_REQUEST)
 
+            # Audio used to fall through to "image", so a voice note arrived
+            # as a broken photo.
             if att_type in ("documents", "document") or mime.startswith(("application/", "text/")):
                 media_type = "document"
             elif mime.startswith("video/"):
                 media_type = "video"
-            else:
+            elif mime.startswith("audio/") or att_type in ("audio", "voice", "voice_note"):
+                media_type = "voice" if att_type in ("voice", "voice_note") else "audio"
+            elif mime.startswith("image/") or att_type in ("camera", "photos", "photo"):
                 media_type = "image"
+            else:
+                media_type = "document"
 
             msg = Message.objects.create(
                 conversation_id=chat_id,
@@ -1431,6 +1453,7 @@ class ChatAttachmentSendView(APIView):
                 attachment_name=uploaded_file.name,
                 attachment_mime_type=mime,
                 attachment_size=uploaded_file.size,
+                attachment_thumbnail=thumbnail,
                 status="sent",
             )
 
@@ -2695,6 +2718,8 @@ class DownloadAttachmentView(APIView):
             )
         if msg.attachment_purged_at is not None:
             return _media_gone_response(msg.attachment_purged_at)
+        if MessageClearance.objects.filter(message=msg, user=request.user).exists():
+            return _media_cleared_response()
         if not msg.attachment:
             return Response(
                 {"detail": "This message has no attachment."},
@@ -2720,6 +2745,17 @@ def _media_gone_response(purged_at=None):
             "detail": "This file is no longer on the server. Ask the sender to send it again.",
             "code": "media_expired",
             "purged_at": purged_at,
+        },
+        status=status.HTTP_410_GONE,
+    )
+
+
+def _media_cleared_response():
+    """410 for a file this person removed for themselves (Clear media)."""
+    return Response(
+        {
+            "detail": "You removed this file from your storage.",
+            "code": "media_cleared",
         },
         status=status.HTTP_410_GONE,
     )
@@ -2954,11 +2990,21 @@ class MessageEditDeleteView(APIView):
             if msg.sender != request.user:
                 return Response({"detail": "You can only delete your own messages for everyone."}, status=status.HTTP_403_FORBIDDEN)
             
-            # For everyone, we just delete the message from the database
+            # Its stored file goes with it; deleting only the row used to
+            # leave the file in storage, paid for and unreachable.
+            from .media_retention import purge_message_attachment
+            if msg.has_stored_attachment:
+                purge_message_attachment(msg)
             msg.delete()
             return Response({"detail": "Message deleted for everyone."}, status=status.HTTP_200_OK)
         else:
-            # Delete for me (without schema changes, we can just return success)
+            # Delete for me: hidden from this person's history only.
+            if not ConversationParticipant.objects.filter(
+                user=request.user, conversation_id=msg.conversation_id
+            ).exists():
+                return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
+            from .media_retention import clear_for_user
+            clear_for_user(request.user, [msg], hide_messages=True)
             return Response({"detail": "Message deleted for you."}, status=status.HTTP_200_OK)
 
 
@@ -3348,6 +3394,7 @@ class MediaCompleteView(APIView):
                 attachment_name=media.file_name,
                 attachment_mime_type=media.mime_type,
                 attachment_size=media.file_size,
+                attachment_thumbnail=serializer.validated_data.get('thumbnail', ''),
                 media=media,
             )
             Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
@@ -3449,6 +3496,10 @@ class MediaDownloadView(APIView):
 
         if media.purged_at is not None:
             return _media_gone_response(media.purged_at)
+        mine = Message.objects.filter(media=media, conversation__participants=request.user)
+        if mine.exists() and not mine.exclude(clearances__user=request.user).exists():
+            # Every message of it this person can see, they cleared.
+            return _media_cleared_response()
         if not media.file:
             return Response(
                 {'detail': 'File not available.'},
@@ -3694,7 +3745,11 @@ def search_files_queryset(user, query="", filter_type="all", chat_id=None):
     if norm_filter == "unread":
         media_filter &= ~models.Q(sender=user) & ~models.Q(status="read")
 
-    qs = Message.objects.filter(q_filter).filter(media_filter)
+    qs = (
+        Message.objects.filter(q_filter).filter(media_filter)
+        # Not files this person removed for themselves.
+        .exclude(Exists(MessageClearance.objects.filter(message_id=OuterRef('pk'), user=user)))
+    )
 
     if query:
         qs = qs.filter(

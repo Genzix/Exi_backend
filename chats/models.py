@@ -94,6 +94,10 @@ class Message(models.Model):
     # Set once the stored file is gone. Name, type and size stay on the row
     # so the bubble can still say what it was.
     attachment_purged_at = models.DateTimeField(null=True, blank=True)
+    # A small JPEG preview (base64, no data: prefix) the sender's phone made,
+    # e.g. a video's first frame. Kept after the file itself is purged, so the
+    # bubble still shows what it was. Capped by media_retention.clean_thumbnail.
+    attachment_thumbnail = models.TextField(blank=True, default='')
 
     class Meta:
         ordering = ['-created_at']
@@ -130,6 +134,40 @@ class Message(models.Model):
             from .media_retention import initial_expiry
             self.attachment_expires_at = initial_expiry(self.scheduled_for)
         super().save(*args, **kwargs)
+
+
+class MessageClearance(models.Model):
+    """One person removing a message's file (and maybe the message) for themselves.
+
+    "Clear media" and "Manage storage" act on one person's view only: the file
+    stays for everyone else in the chat. A recipient's clearance also counts
+    as "doesn't need the server copy", so the file is purged once nobody
+    does. [message_hidden] hides the whole message from that person (delete
+    for me).
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, related_name='clearances'
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='message_clearances',
+    )
+    message_hidden = models.BooleanField(default=False)
+    cleared_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['message', 'user'], name='uniq_message_clearance'
+            ),
+        ]
+        indexes = [models.Index(fields=['user', 'message_hidden'])]
+
+    def __str__(self):
+        return f"{self.user_id} cleared Msg {self.message_id}"
 
 
 class AttachmentDownload(models.Model):
