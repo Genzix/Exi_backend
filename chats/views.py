@@ -652,29 +652,83 @@ class ReportUserView(APIView):
 # ---------- Module 3: Messages ----------
 
 class MessageListView(generics.ListAPIView):
+    """`GET chats/<id>/messages/` — a chat's history.
+
+    With `limit`, `before=<message id>` or `after=<message id>` the answer is
+    one page, oldest first::
+
+        {"results": [...], "has_more": true, "next_before": "<id>" | null}
+
+    Without any of them: every visible message, newest first (as before).
+    """
+
     serializer_class = MessageSerializer
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
-        chat_id = self.kwargs.get("chat_id")
-        try:
-            participant = ConversationParticipant.objects.select_related('conversation').get(
-                user=self.request.user, conversation_id=chat_id
-            )
-        except ConversationParticipant.DoesNotExist:
-            return Message.objects.none()
+    def _participant(self):
+        if not hasattr(self, '_cached_participant'):
+            try:
+                self._cached_participant = ConversationParticipant.objects.select_related(
+                    'conversation'
+                ).get(user=self.request.user, conversation_id=self.kwargs.get("chat_id"))
+            except ConversationParticipant.DoesNotExist:
+                self._cached_participant = None
+        return self._cached_participant
 
-        qs = Message.objects.filter(conversation_id=chat_id)
-        
-        if participant.cleared_at:
-            qs = qs.filter(created_at__gt=participant.cleared_at)
-            
-        if participant.conversation.disappearing_duration:
-            from datetime import timedelta
-            expired_time = timezone.now() - timedelta(seconds=participant.conversation.disappearing_duration)
-            qs = qs.filter(created_at__gte=expired_time)
-            
-        return qs
+    def get_queryset(self):
+        from .history import visible_messages
+
+        participant = self._participant()
+        if participant is None:
+            return Message.objects.none()
+        return visible_messages(participant).select_related('media').prefetch_related(
+            'reactions'
+        )
+
+    def list(self, request, *args, **kwargs):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        from .history import page, page_size_from
+
+        params = request.query_params
+        if not any(k in params for k in ('limit', 'before', 'after')):
+            return super().list(request, *args, **kwargs)
+
+        if self._participant() is None:
+            return Response(
+                {"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+        qs = self.get_queryset()
+
+        def anchor(key):
+            raw = params.get(key)
+            if not raw:
+                return None
+            try:
+                return qs.get(id=raw)
+            except (Message.DoesNotExist, ValueError, DjangoValidationError):
+                return False
+
+        before, after = anchor('before'), anchor('after')
+        if before is False or after is False:
+            return Response(
+                {"detail": "Unknown message id for before/after."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        rows, has_more = page(
+            qs, before=before, after=after, limit=page_size_from(params.get('limit'))
+        )
+        return Response(
+            {
+                "results": self.get_serializer(rows, many=True).data,
+                "has_more": has_more,
+                # Older pages are fetched with before=<oldest id shown>.
+                "next_before": (
+                    str(rows[0].id) if rows and has_more and after is None else None
+                ),
+            }
+        )
 
 
 class SharedMediaView(generics.ListAPIView):

@@ -1,3 +1,184 @@
-from django.test import TestCase
+import json
+from datetime import timedelta
 
-# Create your tests here.
+from asgiref.sync import sync_to_async
+from channels.testing import WebsocketCommunicator
+from django.contrib.auth import get_user_model
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from chats.models import Conversation, ConversationParticipant, Message
+
+User = get_user_model()
+
+IN_MEMORY_LAYER = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
+
+
+def _user(name):
+    return User.objects.create_user(
+        username=name, email=f"{name}@example.com", password="Password123!"
+    )
+
+
+def _chat(*users):
+    chat = Conversation.objects.create(type="direct")
+    for u in users:
+        ConversationParticipant.objects.create(conversation=chat, user=u)
+    return chat
+
+
+def _token(user):
+    return str(RefreshToken.for_user(user).access_token)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class MessageHistoryTests(APITestCase):
+    def setUp(self):
+        self.me = _user("me")
+        self.them = _user("them")
+        self.chat = _chat(self.me, self.them)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+        base = timezone.now() - timedelta(hours=1)
+        self.msgs = []
+        for i in range(7):
+            m = Message.objects.create(
+                conversation=self.chat, sender=self.them if i % 2 else self.me,
+                content=f"m{i}",
+            )
+            Message.objects.filter(id=m.id).update(created_at=base + timedelta(minutes=i))
+            self.msgs.append(m)
+
+    def url(self, query=""):
+        return f"/api/chats/{self.chat.id}/messages/{query}"
+
+    def test_without_params_keeps_old_shape(self):
+        res = self.client.get(self.url())
+        self.assertEqual(res.status_code, 200)
+        self.assertIsInstance(res.json(), list)
+
+    def test_newest_page_is_oldest_first(self):
+        body = self.client.get(self.url("?limit=3")).json()
+        self.assertEqual([m["content"] for m in body["results"]], ["m4", "m5", "m6"])
+        self.assertTrue(body["has_more"])
+        self.assertEqual(body["next_before"], str(self.msgs[4].id))
+
+    def test_before_walks_back_to_the_start(self):
+        body = self.client.get(self.url(f"?limit=3&before={self.msgs[4].id}")).json()
+        self.assertEqual([m["content"] for m in body["results"]], ["m1", "m2", "m3"])
+        body = self.client.get(self.url(f"?limit=3&before={self.msgs[1].id}")).json()
+        self.assertEqual([m["content"] for m in body["results"]], ["m0"])
+        self.assertFalse(body["has_more"])
+        self.assertIsNone(body["next_before"])
+
+    def test_after_catches_up(self):
+        body = self.client.get(self.url(f"?after={self.msgs[4].id}")).json()
+        self.assertEqual([m["content"] for m in body["results"]], ["m5", "m6"])
+        self.assertFalse(body["has_more"])
+
+    def test_unknown_anchor_is_400(self):
+        res = self.client.get(self.url("?before=00000000-0000-0000-0000-000000000000"))
+        self.assertEqual(res.status_code, 400)
+        res = self.client.get(self.url("?before=not-a-uuid"))
+        self.assertEqual(res.status_code, 400)
+
+    def test_cleared_messages_stay_hidden(self):
+        ConversationParticipant.objects.filter(user=self.me, conversation=self.chat).update(
+            cleared_at=Message.objects.get(id=self.msgs[4].id).created_at
+        )
+        body = self.client.get(self.url("?limit=50")).json()
+        self.assertEqual([m["content"] for m in body["results"]], ["m5", "m6"])
+
+    def test_others_scheduled_message_is_hidden_until_sent(self):
+        Message.objects.create(
+            conversation=self.chat, sender=self.them, content="later",
+            is_scheduled=True, status="scheduled",
+            scheduled_for=timezone.now() + timedelta(days=1),
+        )
+        Message.objects.create(
+            conversation=self.chat, sender=self.me, content="mine later",
+            is_scheduled=True, status="scheduled",
+            scheduled_for=timezone.now() + timedelta(days=1),
+        )
+        contents = [m["content"] for m in self.client.get(self.url("?limit=50")).json()["results"]]
+        self.assertNotIn("later", contents)
+        self.assertIn("mine later", contents)
+        detail = self.client.get(f"/api/chats/{self.chat.id}/").json()
+        self.assertNotIn("later", [m["content"] for m in detail["messages"]])
+
+    def test_messages_carry_sender_id(self):
+        body = self.client.get(self.url("?limit=1")).json()
+        msg = body["results"][0]
+        self.assertEqual(msg["sender_id"], self.msgs[6].sender_id)
+
+    def test_not_a_participant_is_404(self):
+        stranger = _user("stranger")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(stranger)}")
+        self.assertEqual(self.client.get(self.url("?limit=5")).status_code, 404)
+
+
+@override_settings(CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class ChatSocketTests(TransactionTestCase):
+    def setUp(self):
+        self.me = _user("me")
+        self.them = _user("them")
+        self.chat = _chat(self.me, self.them)
+
+    async def _connect(self, path, user):
+        from exi_chat_backend.asgi import application
+
+        comm = WebsocketCommunicator(application, f"{path}?token={_token(user)}")
+        connected, _ = await comm.connect()
+        self.assertTrue(connected)
+        return comm
+
+    async def _next(self, comm, wanted):
+        """Next frame of type `wanted`, skipping presence chatter."""
+        for _ in range(10):
+            frame = json.loads(await comm.receive_from(timeout=3))
+            if frame["type"] == wanted:
+                return frame
+        self.fail(f"no {wanted} frame")
+
+    async def test_send_message_reaches_both_and_echoes_client_id_to_sender(self):
+        path = f"/ws/chat/{self.chat.id}/"
+        mine = await self._connect(path, self.me)
+        theirs = await self._connect(path, self.them)
+        inbox = await self._connect("/ws/calls/", self.them)
+
+        await mine.send_to(text_data=json.dumps(
+            {"action": "send_message", "content": "hi", "client_id": "local-1"}
+        ))
+        echo = await self._next(mine, "chat_message")
+        other = await self._next(theirs, "chat_message")
+        self.assertEqual(echo["client_id"], "local-1")
+        self.assertNotIn("client_id", other)
+        self.assertEqual(other["message"]["content"], "hi")
+        self.assertEqual(other["message"]["sender_id"], self.me.id)
+
+        activity = await self._next(inbox, "chat_activity")
+        self.assertEqual(activity["chat_id"], str(self.chat.id))
+
+        count = await sync_to_async(Message.objects.filter(conversation=self.chat).count)()
+        self.assertEqual(count, 1)
+        for c in (mine, theirs, inbox):
+            await c.disconnect()
+
+    async def test_bad_frames_and_ping(self):
+        comm = await self._connect(f"/ws/chat/{self.chat.id}/", self.me)
+        await comm.send_to(text_data="not json")
+        self.assertEqual((await self._next(comm, "error"))["type"], "error")
+        await comm.send_to(text_data=json.dumps({"action": "ping"}))
+        await self._next(comm, "pong")
+        await comm.disconnect()
+
+    async def test_stranger_is_refused(self):
+        from exi_chat_backend.asgi import application
+
+        stranger = await sync_to_async(_user)("stranger")
+        comm = WebsocketCommunicator(
+            application, f"/ws/chat/{self.chat.id}/?token={_token(stranger)}"
+        )
+        connected, _ = await comm.connect()
+        self.assertFalse(connected)

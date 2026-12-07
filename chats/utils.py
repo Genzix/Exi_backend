@@ -400,6 +400,25 @@ def create_notification(
     return notification
 
 
+def broadcast_chat_activity(user_id, conversation_id, message):
+    """Tell a user's app (on `ws/calls/`) that a chat got a new message, so
+    the inbox can move it up without polling. Rides the user's own group."""
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    async_to_sync(channel_layer.group_send)(
+        f'user_calls_{user_id}',
+        {
+            'type': 'inbox_event',
+            'event_type': 'chat_activity',
+            'chat_id': str(conversation_id),
+            'message_id': str(message.id),
+            'sender_id': message.sender_id,
+            'message_type': message.message_type,
+        },
+    )
+
+
 def notify_new_message(message):
     """In-app + push alerts for recipients of a new chat message."""
     from .models import ConversationParticipant
@@ -416,6 +435,9 @@ def notify_new_message(message):
     )
 
     for participant in participants:
+        # The inbox moves for every recipient, muted or not: mute silences
+        # alerts, not the list.
+        broadcast_chat_activity(participant.user_id, conversation.id, message)
         if participant.is_muted:
             continue
 

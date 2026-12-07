@@ -88,11 +88,23 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             )
         await self._leave_session_group()
 
-    async def receive(self, text_data):
-        data = json.loads(text_data)
+    async def receive(self, text_data=None, bytes_data=None):
+        try:
+            data = json.loads(text_data or "")
+        except (TypeError, ValueError):
+            await self._send_error("Frames must be JSON objects.")
+            return
+        if not isinstance(data, dict):
+            await self._send_error("Frames must be JSON objects.")
+            return
         action = data.get("action")
+        # Echoed back on the resulting chat_message so the sender can match
+        # its optimistic bubble to the saved message.
+        client_id = str(data.get("client_id") or "")[:64]
 
-        if action == "typing":
+        if action == "ping":
+            await self.send(text_data=json.dumps({"type": "pong"}))
+        elif action == "typing":
             is_typing = data.get("is_typing", False)
             from .utils import set_typing_status
 
@@ -126,6 +138,8 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 {
                     "type": "chat_message",
                     "message": message_data,
+                    "client_id": client_id,
+                    "sender_channel": self.channel_name,
                 },
             )
         elif action in ("set_permissions", "update_permissions"):
@@ -212,6 +226,8 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                     {
                         "type": "chat_message",
                         "message": message_data,
+                        "client_id": client_id,
+                        "sender_channel": self.channel_name,
                     },
                 )
         elif action == "open_exi_pop":
@@ -245,15 +261,11 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                     )
 
     async def chat_message(self, event):
-        await self.send(
-            text_data=json.dumps(
-                {
-                    "type": "chat_message",
-                    "message": event["message"],
-                },
-                cls=DjangoJSONEncoder,
-            )
-        )
+        payload = {"type": "chat_message", "message": event["message"]}
+        # Only the socket that sent it gets its client_id back.
+        if event.get("client_id") and event.get("sender_channel") == self.channel_name:
+            payload["client_id"] = event["client_id"]
+        await self.send(text_data=json.dumps(payload, cls=DjangoJSONEncoder))
 
     async def message_status(self, event):
         await self.send(
@@ -819,6 +831,28 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             await self.channel_layer.group_discard(self.user_group, self.channel_name)
         await self._leave_session_group()
 
+    async def receive(self, text_data=None, bytes_data=None):
+        try:
+            data = json.loads(text_data or '')
+        except (TypeError, ValueError):
+            return
+        if isinstance(data, dict) and data.get('action') == 'ping':
+            await self.send(text_data=json.dumps({'type': 'pong'}))
+
+    async def inbox_event(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {
+                    'type': event['event_type'],
+                    'chat_id': event.get('chat_id'),
+                    'message_id': event.get('message_id'),
+                    'sender_id': event.get('sender_id'),
+                    'message_type': event.get('message_type'),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def call_event(self, event):
         await self.send(
             text_data=json.dumps(
@@ -870,7 +904,12 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         await self._leave_session_group()
 
     async def receive(self, text_data):
-        data = json.loads(text_data)
+        try:
+            data = json.loads(text_data or '')
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
         action = data.get('action')
 
         if action in ('offer', 'answer', 'ice_candidate'):

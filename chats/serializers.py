@@ -152,11 +152,14 @@ class MessageSerializer(serializers.ModelSerializer):
     expires_at = serializers.SerializerMethodField()
     is_disappearing = serializers.SerializerMethodField()
     attachment_data = serializers.SerializerMethodField()
+    # `sender` is the bare user id; sender_id says so explicitly for clients
+    # that look for it, and both stay for compatibility.
+    sender_id = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Message
         fields = [
-            'id', 'sender', 'content', 'message_type', 'media_id',
+            'id', 'sender', 'sender_id', 'content', 'message_type', 'media_id',
             'attachment_name', 'attachment_mime_type', 'attachment_size',
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
@@ -832,8 +835,17 @@ class ConversationDetailSerializer(RecentConversationSerializer):
         fields = RecentConversationSerializer.Meta.fields + ['messages']
         
     def get_messages(self, obj):
-        messages = obj.conversation.messages.all()[:50]
-        return MessageSerializer(messages, many=True).data
+        # Same rules as `GET chats/<id>/messages/`: nothing cleared, expired
+        # or still scheduled by someone else. Newest 50, newest first.
+        from .history import DEFAULT_PAGE_SIZE, visible_messages
+
+        messages = (
+            visible_messages(obj)
+            .select_related('media')
+            .prefetch_related('reactions')
+            .order_by('-created_at', '-id')[:DEFAULT_PAGE_SIZE]
+        )
+        return MessageSerializer(messages, many=True, context=self.context).data
 
 
 class InitiateCallSerializer(serializers.Serializer):
