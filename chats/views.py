@@ -1060,6 +1060,21 @@ class SendMessageView(APIView):
         payload = serializer.validated_data
         client_id = payload.get("client_id") or ""
 
+        # A reply may only quote a message of this same chat: an id from
+        # elsewhere would leak another conversation's text into the quote.
+        reply_to = None
+        if payload.get("reply_to"):
+            reply_to = (
+                Message.objects.filter(id=payload["reply_to"], conversation_id=chat_id)
+                .select_related("sender")
+                .first()
+            )
+            if reply_to is None:
+                return Response(
+                    {"reply_to": "That message isn't in this chat."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         # --- Idempotency -----------------------------------------------------
         # Phones on flaky networks retry. Without this every retry is a new
         # row and the other person sees the message twice. The key is claimed
@@ -1089,6 +1104,7 @@ class SendMessageView(APIView):
                     encryption_version=payload["encryption_version"],
                     sender_device_id=payload.get("sender_device_id") or "",
                     forwarded_from_id=payload.get("forwarded_from_id"),
+                    reply_to=reply_to,
                     scheduled_for=payload.get("scheduled_for"),
                     is_scheduled=bool(payload.get("scheduled_for")),
                     status='scheduled' if bool(payload.get("scheduled_for")) else 'sent',

@@ -155,17 +155,46 @@ class MessageSerializer(serializers.ModelSerializer):
     # `sender` is the bare user id; sender_id says so explicitly for clients
     # that look for it, and both stay for compatibility.
     sender_id = serializers.IntegerField(read_only=True)
+    reply_to = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
         fields = [
-            'id', 'sender', 'sender_id', 'content', 'message_type', 'media_id',
+            'id', 'sender', 'sender_id', 'content', 'message_type', 'media_id', 'reply_to',
             'attachment_name', 'attachment_mime_type', 'attachment_size',
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
             'reactions', 'is_starred', 'forwarded_from', 'scheduled_for', 'is_scheduled',
             'expires_at', 'is_disappearing'
         ]
+
+    def get_reply_to(self, obj):
+        """A small quote of the message this one answers, enough for the
+        bubble to draw it without fetching the original. Null for a message
+        that isn't a reply, or whose original is gone."""
+        original = obj.reply_to
+        if original is None:
+            return None
+        sender = original.sender
+        if original.is_encrypted:
+            # The server can't read it; the client decrypts its own copy.
+            preview = ''
+        elif original.message_type == 'text':
+            preview = (original.content or '')[:200]
+        else:
+            preview = original.attachment_name or ''
+        return {
+            'id': str(original.id),
+            'sender_id': original.sender_id,
+            'sender_name': (
+                getattr(sender, 'display_name', '')
+                or getattr(sender, 'full_name', '')
+                or sender.username
+            ),
+            'content': preview,
+            'message_type': original.message_type,
+            'is_encrypted': original.is_encrypted,
+        }
 
     def get_attachment_data(self, obj):
         import json
@@ -320,6 +349,9 @@ class SendMessageSerializer(serializers.Serializer):
     sender_device_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
     forwarded_from_id = serializers.UUIDField(required=False, allow_null=True)
     scheduled_for = serializers.DateTimeField(required=False, allow_null=True)
+    # Older app builds send the time as `scheduled_at`; same meaning.
+    scheduled_at = serializers.DateTimeField(required=False, allow_null=True, write_only=True)
+    reply_to = serializers.UUIDField(required=False, allow_null=True)
     # Idempotency key minted by the sending device. A retry carrying the same
     # one gets the message already saved back instead of a second copy.
     client_id = serializers.CharField(
@@ -327,6 +359,23 @@ class SendMessageSerializer(serializers.Serializer):
     )
 
     def validate(self, data):
+        # One name for the send time from here on.
+        alias = data.pop('scheduled_at', None)
+        if data.get('scheduled_for') is None and alias is not None:
+            data['scheduled_for'] = alias
+        when = data.get('scheduled_for')
+        if when is not None:
+            from datetime import timedelta
+            from django.utils import timezone
+            if when <= timezone.now():
+                # A time already past (a slow clock, a draft opened late)
+                # means "now": send it instead of holding it forever.
+                data['scheduled_for'] = None
+            elif when > timezone.now() + timedelta(days=365):
+                raise serializers.ValidationError(
+                    {'scheduled_for': 'Pick a time within the next year.'}
+                )
+
         content = (data.get('content') or '').strip()
         ciphertext = (data.get('ciphertext') or '').strip()
 

@@ -70,6 +70,9 @@ class Message(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     forwarded_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='forwarded_messages')
+    # The message this one answers. SET_NULL: deleting the original for good
+    # leaves the reply standing, just without its quote.
+    reply_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='replies')
     scheduled_for = models.DateTimeField(null=True, blank=True)
     is_scheduled = models.BooleanField(default=False)
 

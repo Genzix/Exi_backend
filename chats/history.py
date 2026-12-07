@@ -22,7 +22,9 @@ MAX_PAGE_SIZE = 100
 def visible_messages(participant):
     """Messages `participant.user` may see in `participant.conversation`."""
     conversation = participant.conversation
-    qs = Message.objects.filter(conversation_id=conversation.id)
+    qs = Message.objects.filter(conversation_id=conversation.id).select_related(
+        'reply_to', 'reply_to__sender'
+    )
 
     if participant.cleared_at:
         qs = qs.filter(created_at__gt=participant.cleared_at)
