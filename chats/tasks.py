@@ -135,3 +135,11 @@ def check_and_deliver_time_capsules():
 def deliver_scheduled_messages():
     """Alias for check_and_deliver_time_capsules."""
     return check_and_deliver_time_capsules()
+
+
+@shared_task
+def expire_stale_calls_task():
+    """Close calls stuck in ringing / active (see chats/call_lifecycle.py)."""
+    from chats.call_lifecycle import expire_stale_calls
+
+    return expire_stale_calls()

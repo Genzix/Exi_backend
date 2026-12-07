@@ -999,13 +999,12 @@ class InitiateCallSerializer(serializers.Serializer):
         if not callee:
             raise serializers.ValidationError({'chat_id': 'No recipient found for this chat.'})
 
-        active_call = Call.objects.filter(
-            status__in=['ringing', 'active'],
-        ).filter(
-            models.Q(caller=request.user) | models.Q(callee=request.user)
-        ).exists()
-        if active_call:
-            raise serializers.ValidationError('You already have an active or ringing call.')
+        # The caller's own leftover calls are handled in InitiateCallView
+        # (under a lock, with a 409 for a call that's really still going).
+        # Here only the callee's dead calls are cleared, so a call that
+        # crashed on their side doesn't read as "busy".
+        from .call_lifecycle import expire_stale_calls
+        expire_stale_calls(user_ids=[callee.id])
 
         # Check Callee Call Waiting setting:
         from accounts.user_preferences import get_section_preferences

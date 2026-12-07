@@ -259,3 +259,117 @@ class SendMessageTests(APITestCase):
         res = self.send(content="hm", reply_to=str(foreign.id))
         self.assertEqual(res.status_code, 400)
         self.assertFalse(Message.objects.filter(content="hm").exists())
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class CallLifecycleTests(APITestCase):
+    """Calls must never get stuck "live" and block the next one."""
+
+    def setUp(self):
+        from chats.models import Call
+
+        self.Call = Call
+        self.me = _user("caller")
+        self.them = _user("callee")
+        self.other = _user("third")
+        self.chat = _chat(self.me, self.them)
+        self.chat2 = _chat(self.me, self.other)
+        self._as(self.me)
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _dial(self, chat=None):
+        return self.client.post(
+            "/api/calls/",
+            {"chat_id": str((chat or self.chat).id), "call_type": "voice"},
+            format="json",
+        )
+
+    def _age(self, call, **fields):
+        self.Call.objects.filter(id=call.id).update(**fields)
+
+    def test_orphaned_ringing_call_is_superseded_by_a_new_dial(self):
+        r = self._dial()
+        self.assertEqual(r.status_code, 201, r.data)
+        # App killed: the cancel never arrives. Dialing again still works.
+        r2 = self._dial()
+        self.assertEqual(r2.status_code, 201, r2.data)
+        self.assertEqual(self.Call.objects.get(id=r.data["id"]).status, "cancelled")
+
+    def test_crashed_active_call_does_not_block(self):
+        call = self.Call.objects.create(
+            conversation=self.chat, caller=self.me, callee=self.them,
+            call_type="voice", status="active",
+        )
+        old = timezone.now() - timedelta(minutes=5)
+        self._age(call, started_at=old, answered_at=old, last_heartbeat_at=old)
+        r = self._dial()
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(self.Call.objects.get(id=call.id).status, "ended")
+
+    def test_call_with_live_heartbeat_on_other_device_is_409(self):
+        call = self.Call.objects.create(
+            conversation=self.chat, caller=self.me, callee=self.them,
+            call_type="voice", status="active",
+            answered_at=timezone.now(), last_heartbeat_at=timezone.now(),
+        )
+        r = self._dial(self.chat2)
+        self.assertEqual(r.status_code, 409, r.data)
+        self.assertEqual(r.data["code"], "already_in_call")
+        self.assertEqual(self.Call.objects.get(id=call.id).status, "active")
+
+    def test_callees_dead_call_does_not_make_them_busy(self):
+        stuck = self.Call.objects.create(
+            conversation=_chat(self.them, self.other), caller=self.them,
+            callee=self.other, call_type="voice", status="ringing",
+        )
+        self._age(stuck, started_at=timezone.now() - timedelta(minutes=10))
+        r = self._dial()
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(self.Call.objects.get(id=stuck.id).status, "missed")
+
+    def test_cancel_racing_accept_still_ends_the_call(self):
+        r = self._dial()
+        call_id = r.data["id"]
+        self._as(self.them)
+        self.assertEqual(self.client.post(f"/api/calls/{call_id}/accept/").status_code, 200)
+        # Caller hung up while still on the ringing screen: sends cancel.
+        self._as(self.me)
+        r = self.client.post(f"/api/calls/{call_id}/cancel/")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(self.Call.objects.get(id=call_id).status, "ended")
+
+    def test_leave_endpoints_are_idempotent(self):
+        call_id = self._dial().data["id"]
+        for path in ("cancel", "end", "cancel"):
+            r = self.client.post(f"/api/calls/{call_id}/{path}/")
+            self.assertEqual(r.status_code, 200, (path, r.data))
+        self.assertEqual(self.Call.objects.get(id=call_id).status, "cancelled")
+
+    def test_accepting_an_expired_ringing_call_is_refused(self):
+        call_id = self._dial().data["id"]
+        self.Call.objects.filter(id=call_id).update(
+            started_at=timezone.now() - timedelta(minutes=5)
+        )
+        self._as(self.them)
+        r = self.client.post(f"/api/calls/{call_id}/accept/")
+        self.assertEqual(r.status_code, 409, r.data)
+        self.assertEqual(self.Call.objects.get(id=call_id).status, "missed")
+
+    def test_heartbeat_keeps_active_call_alive_and_reaper_closes_dead_ones(self):
+        from chats.call_lifecycle import expire_stale_calls
+
+        call_id = self._dial().data["id"]
+        self._as(self.them)
+        self.client.post(f"/api/calls/{call_id}/accept/")
+        old = timezone.now() - timedelta(minutes=2)
+        self.Call.objects.filter(id=call_id).update(last_heartbeat_at=old)
+        r = self.client.post(f"/api/calls/{call_id}/heartbeat/")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(expire_stale_calls(), 0)
+        self.assertEqual(self.Call.objects.get(id=call_id).status, "active")
+
+        self.Call.objects.filter(id=call_id).update(last_heartbeat_at=old)
+        self.assertEqual(expire_stale_calls(), 1)
+        self.assertEqual(self.Call.objects.get(id=call_id).status, "ended")

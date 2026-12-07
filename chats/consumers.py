@@ -973,6 +973,12 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             return
         action = data.get('action')
 
+        if action in ('heartbeat', 'offer', 'answer', 'ice_candidate'):
+            # Any frame from a participant proves the call is still in use.
+            await self._touch_heartbeat(self.call_id, self.scope['user'].id)
+        if action == 'heartbeat':
+            return
+
         if action in ('offer', 'answer', 'ice_candidate'):
             payload = data.get('sdp') if action in ('offer', 'answer') else data.get('candidate')
             if not payload:
@@ -1005,6 +1011,12 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 cls=DjangoJSONEncoder,
             )
         )
+
+    @sync_to_async
+    def _touch_heartbeat(self, call_id, user_id):
+        from .call_lifecycle import touch_heartbeat
+
+        touch_heartbeat(call_id, user_id)
 
     @sync_to_async
     def _is_call_participant(self, user_id, call_id):

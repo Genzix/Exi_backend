@@ -276,9 +276,14 @@ class Call(models.Model):
     answered_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
     duration_seconds = models.PositiveIntegerField(default=0)
+    # Last sign of life from either side (see chats/call_lifecycle.py).
+    last_heartbeat_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['-started_at']
+        indexes = [
+            models.Index(fields=['status', 'started_at'], name='call_status_started_idx'),
+        ]
 
     def __str__(self):
         return f"Call {self.id} ({self.call_type}) — {self.status}"

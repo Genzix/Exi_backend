@@ -3020,6 +3020,19 @@ from .utils import (
     notify_incoming_call,
     notify_missed_call,
 )
+from .call_lifecycle import (
+    RING_TIMEOUT,
+    close_call,
+    expire_stale_calls,
+    supersede_own_calls,
+    touch_heartbeat,
+)
+
+
+def _call_response(call, request, http_status=status.HTTP_200_OK):
+    return Response(CallSerializer(call, context={'request': request}).data, status=http_status)
+
+
 def _get_participant_call(user, call_id):
     try:
         call = Call.objects.select_related(
@@ -3038,16 +3051,37 @@ class InitiateCallView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        serializer = InitiateCallSerializer(data=request.data, context={'request': request})
-        serializer.is_valid(raise_exception=True)
+        User = get_user_model()
+        with transaction.atomic():
+            # One call placement per user at a time: a double tap, or two
+            # devices dialing at once, can't create two ringing calls.
+            User.objects.select_for_update().filter(id=request.user.id).first()
 
-        call = Call.objects.create(
-            conversation=serializer.validated_data['conversation'],
-            caller=request.user,
-            callee=serializer.validated_data['callee'],
-            call_type=serializer.validated_data['call_type'],
-            status='ringing',
-        )
+            serializer = InitiateCallSerializer(data=request.data, context={'request': request})
+            serializer.is_valid(raise_exception=True)
+
+            # Calls this person walked away from (app killed, network gone,
+            # a hang-up that never reached us) are closed here instead of
+            # blocking them. Only a call with a live heartbeat survives.
+            busy = supersede_own_calls(request.user)
+            if busy is not None:
+                return Response(
+                    {
+                        'detail': 'You are already in a call on another device.',
+                        'code': 'already_in_call',
+                        'call': CallSerializer(busy, context={'request': request}).data,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            call = Call.objects.create(
+                conversation=serializer.validated_data['conversation'],
+                caller=request.user,
+                callee=serializer.validated_data['callee'],
+                call_type=serializer.validated_data['call_type'],
+                status='ringing',
+                last_heartbeat_at=timezone.now(),
+            )
 
         call_data = CallSerializer(call, context={'request': request}).data
         broadcast_to_user(call.callee_id, 'incoming_call', call_data)
@@ -3070,15 +3104,23 @@ class AcceptCallView(APIView):
                 {'detail': 'Only the callee can accept the call.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if call.status != 'ringing':
-            return Response(
-                {'detail': f'Call cannot be accepted in {call.status} state.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        with transaction.atomic():
+            call = Call.objects.select_for_update().select_related(
+                'conversation', 'caller', 'callee'
+            ).get(id=call.id)
+            if call.status == 'ringing' and call.started_at < timezone.now() - RING_TIMEOUT:
+                close_call(call, 'missed')
+            if call.status != 'ringing':
+                return Response(
+                    {'detail': 'This call is no longer ringing.', 'status': call.status},
+                    status=status.HTTP_409_CONFLICT,
+                )
 
-        call.status = 'active'
-        call.answered_at = timezone.now()
-        call.save(update_fields=['status', 'answered_at'])
+            now = timezone.now()
+            call.status = 'active'
+            call.answered_at = now
+            call.last_heartbeat_at = now
+            call.save(update_fields=['status', 'answered_at', 'last_heartbeat_at'])
 
         broadcast_call_event(call, 'call_accepted', request)
         notify_call_status_push(call, 'call_accepted')
@@ -3098,16 +3140,7 @@ class RejectCallView(APIView):
                 {'detail': 'Only the callee can reject the call.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if call.status != 'ringing':
-            return Response(
-                {'detail': f'Call cannot be rejected in {call.status} state.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        call.finalize('rejected')
-        broadcast_call_event(call, 'call_rejected', request)
-        notify_call_status_push(call, 'call_rejected')
-        return Response(CallSerializer(call, context={'request': request}).data)
+        return _leave_call(request, call)
 
 
 class CancelCallView(APIView):
@@ -3123,17 +3156,7 @@ class CancelCallView(APIView):
                 {'detail': 'Only the caller can cancel the call.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if call.status != 'ringing':
-            return Response(
-                {'detail': f'Call cannot be cancelled in {call.status} state.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        call.finalize('cancelled')
-        broadcast_call_event(call, 'call_cancelled', request)
-        notify_call_status_push(call, 'call_cancelled')
-        notify_missed_call(call)
-        return Response(CallSerializer(call, context={'request': request}).data)
+        return _leave_call(request, call)
 
 
 class EndCallView(APIView):
@@ -3144,17 +3167,32 @@ class EndCallView(APIView):
         if error:
             return error
 
-        if call.status not in ('ringing', 'active'):
-            return Response(
-                {'detail': f'Call cannot be ended in {call.status} state.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        return _leave_call(request, call)
+
+
+def _leave_call(request, call):
+    """[request.user] is leaving [call], whichever button they pressed.
+
+    cancel / reject / end all mean "I'm out", and must never leave a live
+    row behind: a cancel that loses the race with an accept would otherwise
+    keep the call `active` forever. So, under a row lock:
+
+    * already over          -> 200 with the call as it is (idempotent)
+    * ringing, caller left  -> cancelled (+ missed-call notice)
+    * ringing, callee left  -> rejected
+    * active                -> ended
+    """
+    with transaction.atomic():
+        call = Call.objects.select_for_update().select_related(
+            'conversation', 'caller', 'callee'
+        ).get(id=call.id)
+        if call.is_terminal:
+            return _call_response(call, request)
 
         if call.status == 'ringing':
             if call.caller_id == request.user.id:
                 call.finalize('cancelled')
                 event = 'call_cancelled'
-                notify_missed_call(call)
             else:
                 call.finalize('rejected')
                 event = 'call_rejected'
@@ -3162,19 +3200,44 @@ class EndCallView(APIView):
             call.finalize('ended')
             event = 'call_ended'
 
-        broadcast_call_event(call, event, request)
-        notify_call_status_push(call, event)
-        return Response(CallSerializer(call, context={'request': request}).data)
+    broadcast_call_event(call, event, request)
+    notify_call_status_push(call, event)
+    if event == 'call_cancelled':
+        notify_missed_call(call)
+    return _call_response(call, request)
 
 
 class CallDetailView(APIView):
+    """`GET calls/<id>/` — the call as it stands. Also the call's heartbeat:
+    clients poll it every ~15s while the call is live, and a call nobody
+    polls is closed by call_lifecycle."""
+
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, call_id):
         call, error = _get_participant_call(request.user, call_id)
         if error:
             return error
-        return Response(CallSerializer(call, context={'request': request}).data)
+        if call.status in ('ringing', 'active'):
+            expire_stale_calls(user_ids=[request.user.id])
+            touch_heartbeat(call.id, request.user.id)
+            call.refresh_from_db()
+        return _call_response(call, request)
+
+
+class CallHeartbeatView(APIView):
+    """`POST calls/<id>/heartbeat/` — "I'm still in this call". Returns the
+    call; a terminal `status` tells the client the call is over."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        touch_heartbeat(call.id, request.user.id)
+        call.refresh_from_db()
+        return _call_response(call, request)
 
 
 class CallHistoryView(generics.ListAPIView):
@@ -3183,6 +3246,7 @@ class CallHistoryView(generics.ListAPIView):
 
     def get_queryset(self):
         user = self.request.user
+        expire_stale_calls(user_ids=[user.id])
         call_type = self.request.query_params.get('call_type')
         qs = Call.objects.filter(
             models.Q(caller=user) | models.Q(callee=user)
@@ -3224,6 +3288,7 @@ class CallSignalView(APIView):
             else serializer.validated_data.get('candidate')
         )
 
+        touch_heartbeat(call.id, request.user.id)
         broadcast_call_signal(call.id, request.user.id, signal_type, payload)
         return Response({'detail': 'Signal sent.'})
 
