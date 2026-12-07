@@ -391,6 +391,44 @@ def broadcast_to_user(user_id, event_type, payload):
     )
 
 
+# --- Callee reachability -----------------------------------------------------
+# `User.is_online` is set by chat-room sockets and never cleared on
+# disconnect, so it can't answer "will this call reach them right now?".
+# Instead, every open `ws/calls/` socket keeps a short-lived cache key alive
+# (refreshed on connect and on each ping).
+CALL_SOCKET_TTL = 90
+CALL_RINGING_TTL = 120
+
+
+def _call_socket_key(user_id):
+    return f'call_socket:{user_id}'
+
+
+def mark_call_socket(user_id, channel_name):
+    cache.set(_call_socket_key(user_id), channel_name, CALL_SOCKET_TTL)
+
+
+def clear_call_socket(user_id, channel_name):
+    # Only our own socket's key: another device may have taken it over.
+    if cache.get(_call_socket_key(user_id)) == channel_name:
+        cache.delete(_call_socket_key(user_id))
+
+
+def has_call_socket(user_id):
+    return bool(cache.get(_call_socket_key(user_id)))
+
+
+def mark_call_ringing(call, request=None):
+    """The callee's device has this call: tell the caller once, so their UI
+    can go from "Calling…" (not delivered yet) to "Ringing…"."""
+    if call.status != 'ringing':
+        return False
+    if not cache.add(f'call_ringing:{call.id}', 1, CALL_RINGING_TTL):
+        return False
+    broadcast_to_user(call.caller_id, 'call_ringing', _serialize_call(call, request))
+    return True
+
+
 def broadcast_call_event(call, event_type, request=None):
     data = _serialize_call(call, request)
     broadcast_to_user(call.caller_id, event_type, data)

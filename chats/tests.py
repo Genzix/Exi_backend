@@ -517,3 +517,110 @@ class IceServersAudioTests(APITestCase):
         self.assertFalse(audio["dtx"])
         self.assertTrue(audio["fec"])
         self.assertNotIn("unknown", audio)
+
+
+@override_settings(CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class OfflineCalleeTests(TransactionTestCase):
+    """A call to someone who is offline still reaches them if they come back
+    while it rings, and the caller can tell "Calling…" from "Ringing…"."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.me = _user("caller")
+        self.them = _user("callee")
+        self.chat = _chat(self.me, self.them)
+
+    async def _connect(self, user):
+        from exi_chat_backend.asgi import application
+
+        comm = WebsocketCommunicator(application, f"/ws/calls/?token={_token(user)}")
+        connected, _ = await comm.connect()
+        self.assertTrue(connected)
+        return comm
+
+    async def _next(self, comm, wanted):
+        for _ in range(10):
+            frame = json.loads(await comm.receive_from(timeout=3))
+            if frame["type"] == wanted:
+                return frame
+        self.fail(f"no {wanted} frame")
+
+    @sync_to_async
+    def _dial(self):
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+        return client.post(
+            "/api/calls/",
+            {"chat_id": str(self.chat.id), "call_type": "voice"},
+            format="json",
+        )
+
+    async def test_offline_callee_gets_call_on_connect_and_caller_hears_ringing(self):
+        caller = await self._connect(self.me)
+        r = await self._dial()
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(r.data["callee_reachability"], "offline")
+        out = await self._next(caller, "outgoing_call")
+        self.assertEqual(out["call"]["callee_reachability"], "offline")
+
+        callee = await self._connect(self.them)
+        incoming = await self._next(callee, "incoming_call")
+        self.assertEqual(incoming["call"]["id"], r.data["id"])
+        ringing = await self._next(caller, "call_ringing")
+        self.assertEqual(ringing["call"]["id"], r.data["id"])
+        for c in (caller, callee):
+            await c.disconnect()
+
+    async def test_online_callee_is_reported_online(self):
+        caller = await self._connect(self.me)
+        callee = await self._connect(self.them)
+        r = await self._dial()
+        self.assertEqual(r.data["callee_reachability"], "online")
+        await self._next(callee, "incoming_call")
+        await self._next(caller, "call_ringing")
+        await callee.disconnect()
+
+        # Gone again: the next call is reported offline.
+        from chats.utils import has_call_socket
+
+        self.assertFalse(await sync_to_async(has_call_socket)(self.them.id))
+        await caller.disconnect()
+
+    async def test_expired_ringing_call_is_not_redelivered(self):
+        from chats.models import Call
+
+        r = await self._dial()
+        await sync_to_async(
+            Call.objects.filter(id=r.data["id"]).update
+        )(started_at=timezone.now() - timedelta(minutes=5))
+        callee = await self._connect(self.them)
+        self.assertTrue(await callee.receive_nothing(timeout=0.5))
+        await callee.disconnect()
+
+
+class CallRingingEndpointTests(APITestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.me = _user("caller")
+        self.them = _user("callee")
+        self.chat = _chat(self.me, self.them)
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def test_only_callee_can_report_ringing(self):
+        self._as(self.me)
+        call_id = self.client.post(
+            "/api/calls/", {"chat_id": str(self.chat.id), "call_type": "voice"}, format="json"
+        ).data["id"]
+        self.assertEqual(self.client.post(f"/api/calls/{call_id}/ringing/").status_code, 403)
+        self._as(self.them)
+        r = self.client.post(f"/api/calls/{call_id}/ringing/")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data["status"], "ringing")

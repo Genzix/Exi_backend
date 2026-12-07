@@ -70,6 +70,7 @@ from .views import (
     CallHistoryView,
     CallSignalView,
     CallHeartbeatView,
+    CallRingingView,
     IceServersView,
     NotificationListView,
     NotificationBadgeView,
@@ -272,6 +273,7 @@ urlpatterns = [
     path("calls/<uuid:call_id>/end/", EndCallView.as_view()),
     path("calls/<uuid:call_id>/signal/", CallSignalView.as_view()),
     path("calls/<uuid:call_id>/heartbeat/", CallHeartbeatView.as_view()),
+    path("calls/<uuid:call_id>/ringing/", CallRingingView.as_view()),
 
     # Group Chat
     path("groups/", CreateGroupView.as_view()),

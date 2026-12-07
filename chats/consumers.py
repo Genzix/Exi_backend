@@ -869,10 +869,25 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         await self.channel_layer.group_add(self.user_group, self.channel_name)
         await self._join_session_group()
         await self.accept()
+        await self._mark_socket()
+
+        # Called while offline: a call still ringing for this user was placed
+        # before this socket existed, so its `incoming_call` was never seen.
+        # Deliver it now and tell the caller it is ringing here.
+        for call_data in await self._deliver_pending_calls(user.id):
+            await self.send(
+                text_data=json.dumps(
+                    {'type': 'incoming_call', 'call': call_data},
+                    cls=DjangoJSONEncoder,
+                )
+            )
 
     async def disconnect(self, close_code):
         if hasattr(self, 'user_group'):
             await self.channel_layer.group_discard(self.user_group, self.channel_name)
+            from .utils import clear_call_socket
+
+            await sync_to_async(clear_call_socket)(self.scope['user'].id, self.channel_name)
         await self._leave_session_group()
 
     async def receive(self, text_data=None, bytes_data=None):
@@ -881,7 +896,30 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         except (TypeError, ValueError):
             return
         if isinstance(data, dict) and data.get('action') == 'ping':
+            await self._mark_socket()
             await self.send(text_data=json.dumps({'type': 'pong'}))
+
+    async def _mark_socket(self):
+        from .utils import mark_call_socket
+
+        await sync_to_async(mark_call_socket)(self.scope['user'].id, self.channel_name)
+
+    @sync_to_async
+    def _deliver_pending_calls(self, user_id):
+        from .call_lifecycle import RING_TIMEOUT
+        from .models import Call
+        from .utils import _serialize_call, mark_call_ringing
+
+        calls = Call.objects.select_related('caller', 'callee', 'conversation').filter(
+            callee_id=user_id,
+            status='ringing',
+            started_at__gte=timezone.now() - RING_TIMEOUT,
+        )
+        delivered = []
+        for call in calls:
+            delivered.append(_serialize_call(call))
+            mark_call_ringing(call)
+        return delivered
 
     async def inbox_event(self, event):
         await self.send(

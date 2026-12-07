@@ -3017,6 +3017,8 @@ from .utils import (
     broadcast_to_user,
     get_call_audio_config,
     get_ice_servers_for_user,
+    has_call_socket,
+    mark_call_ringing,
     notify_call_status_push,
     notify_incoming_call,
     notify_missed_call,
@@ -3085,11 +3087,50 @@ class InitiateCallView(APIView):
             )
 
         call_data = CallSerializer(call, context={'request': request}).data
+        callee_online = has_call_socket(call.callee_id)
         broadcast_to_user(call.callee_id, 'incoming_call', call_data)
+        try:
+            pushed = notify_incoming_call(call) or 0
+        except Exception:
+            pushed = 0
+
+        # online  -> the callee's app has a call socket open: it rings now
+        # push    -> app is closed; a wake-up push was handed to FCM/APNs
+        # offline -> nothing can reach them yet. The call keeps ringing: if
+        #            they open the app before RING_TIMEOUT it is delivered on
+        #            connect (UserCallConsumer); otherwise it becomes missed.
+        if callee_online:
+            reachability = 'online'
+        elif pushed:
+            reachability = 'push'
+        else:
+            reachability = 'offline'
+        call_data = {**call_data, 'callee_reachability': reachability}
         broadcast_to_user(call.caller_id, 'outgoing_call', call_data)
-        notify_incoming_call(call)
+        if callee_online:
+            mark_call_ringing(call, request)
 
         return Response(call_data, status=status.HTTP_201_CREATED)
+
+
+class CallRingingView(APIView):
+    """`POST calls/<id>/ringing/` — callee's device is showing the call (e.g.
+    CallKit / ConnectionService raised from the wake-up push before any
+    socket is open). The caller gets `call_ringing` once."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        if call.callee_id != request.user.id:
+            return Response(
+                {'detail': 'Only the callee can report ringing.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        mark_call_ringing(call, request)
+        return _call_response(call, request)
 
 
 class AcceptCallView(APIView):
