@@ -920,6 +920,20 @@ def get_ice_servers_for_user(user):
     return servers, ttl
 
 
+def get_call_audio_config():
+    """How apps should process and encode call voice (see settings.CALL_AUDIO)."""
+    defaults = {
+        'android_processing': 'software',
+        'android_overrides': [],
+        'fec': True,
+        'dtx': True,
+        'highpass_filter': True,
+        'max_average_bitrate': 32000,
+    }
+    configured = getattr(settings, 'CALL_AUDIO', None) or {}
+    return {**defaults, **{k: v for k, v in configured.items() if k in defaults}}
+
+
 def notify_incoming_call(call):
     """Send a high-priority push wakeup to the callee when a call starts ringing."""
     from accounts.user_preferences import is_notifications_muted, get_section_preferences

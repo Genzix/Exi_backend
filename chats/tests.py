@@ -487,3 +487,33 @@ class CallLogInChatTests(APITestCase):
             self._post(self.me, f"/api/calls/{call_id}/cancel/")
         self.assertEqual(len(self._logs()), 3)
         self.assertEqual(self._unread(self.them), 3)
+
+
+class IceServersAudioTests(APITestCase):
+    def setUp(self):
+        self.me = _user("me")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+
+    def test_sends_default_call_audio(self):
+        res = self.client.get("/api/calls/ice-servers/")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("ice_servers", res.data)
+        audio = res.data["audio"]
+        self.assertEqual(audio["android_processing"], "software")
+        self.assertTrue(audio["fec"])
+        self.assertTrue(audio["dtx"])
+        self.assertEqual(audio["max_average_bitrate"], 32000)
+
+    @override_settings(CALL_AUDIO={
+        "android_processing": "hardware",
+        "android_overrides": ["google pixel"],
+        "dtx": False,
+        "unknown": "dropped",
+    })
+    def test_server_overrides_are_sent(self):
+        audio = self.client.get("/api/calls/ice-servers/").data["audio"]
+        self.assertEqual(audio["android_processing"], "hardware")
+        self.assertEqual(audio["android_overrides"], ["google pixel"])
+        self.assertFalse(audio["dtx"])
+        self.assertTrue(audio["fec"])
+        self.assertNotIn("unknown", audio)

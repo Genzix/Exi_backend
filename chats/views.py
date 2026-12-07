@@ -3015,6 +3015,7 @@ from .utils import (
     broadcast_call_event,
     broadcast_call_signal,
     broadcast_to_user,
+    get_call_audio_config,
     get_ice_servers_for_user,
     notify_call_status_push,
     notify_incoming_call,
@@ -3298,7 +3299,11 @@ class IceServersView(APIView):
 
     def get(self, request):
         servers, ttl = get_ice_servers_for_user(request.user)
-        return Response({'ice_servers': servers, 'ttl': ttl})
+        return Response({
+            'ice_servers': servers,
+            'ttl': ttl,
+            'audio': get_call_audio_config(),
+        })
 
 
 # --- Appended from media_views.py ---

@@ -332,6 +332,37 @@ if TURN_URLS and _turn_username and _turn_password and not TURN_STATIC_AUTH_SECR
         }
     )
 
+# Call voice processing and encoding, sent to apps beside the ICE servers
+# (GET calls/ice-servers/ -> "audio"). Lets you retune calls without an
+# app release.
+#   CALL_AUDIO_ANDROID_PROCESSING: "software" (WebRTC's own echo canceller
+#     and noise suppressor; same sound on every phone) or "hardware" (the
+#     phone's built-in effects). Applies from the app's next start.
+#   CALL_AUDIO_ANDROID_OVERRIDES: comma-separated lowercase pieces of
+#     "manufacturer model" that take the other path, e.g. "google pixel 8".
+#   CALL_AUDIO_FEC / CALL_AUDIO_DTX: Opus loss recovery / silence suppression.
+#   CALL_AUDIO_MAX_BITRATE: the voice bitrate ceiling, bits per second.
+def _env_flag(name, default):
+    return os.environ.get(name, default).strip().lower() in ('true', '1', 'yes')
+
+
+CALL_AUDIO = {
+    'android_processing': (
+        'hardware'
+        if os.environ.get('CALL_AUDIO_ANDROID_PROCESSING', '').strip().lower() == 'hardware'
+        else 'software'
+    ),
+    'android_overrides': [
+        m.strip().lower()
+        for m in os.environ.get('CALL_AUDIO_ANDROID_OVERRIDES', '').split(',')
+        if m.strip()
+    ],
+    'fec': _env_flag('CALL_AUDIO_FEC', 'true'),
+    'dtx': _env_flag('CALL_AUDIO_DTX', 'true'),
+    'highpass_filter': _env_flag('CALL_AUDIO_HIGHPASS', 'true'),
+    'max_average_bitrate': max(6000, min(510000, int(os.environ.get('CALL_AUDIO_MAX_BITRATE', '32000')))),
+}
+
 # FCM push configuration: supports FCM HTTP v1 (service account) and legacy FCM_SERVER_KEY
 FCM_SERVER_KEY = os.environ.get('FCM_SERVER_KEY', '').strip()
 FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '').strip()
