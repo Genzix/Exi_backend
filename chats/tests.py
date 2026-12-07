@@ -182,3 +182,80 @@ class ChatSocketTests(TransactionTestCase):
         )
         connected, _ = await comm.connect()
         self.assertFalse(connected)
+
+
+@override_settings(
+    SECURE_SSL_REDIRECT=False,
+    CHANNEL_LAYERS=IN_MEMORY_LAYER,
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+)
+class SendMessageTests(APITestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.me = _user("sender")
+        self.them = _user("receiver")
+        self.chat = _chat(self.me, self.them)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+        self.url = f"/api/chats/{self.chat.id}/messages/send/"
+
+    def send(self, **body):
+        return self.client.post(self.url, body, format="json")
+
+    def test_a_retry_with_the_same_client_id_makes_no_second_copy(self):
+        first = self.send(content="What's app", client_id="m1")
+        again = self.send(content="What's app", client_id="m1")
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(first.json()["id"], again.json()["id"])
+        self.assertEqual(again.json()["client_id"], "m1")
+        self.assertEqual(Message.objects.filter(conversation=self.chat).count(), 1)
+
+    def test_without_a_client_id_each_send_is_its_own(self):
+        self.send(content="a")
+        self.send(content="a")
+        self.assertEqual(Message.objects.filter(conversation=self.chat).count(), 2)
+
+    def test_a_failing_notification_does_not_fail_the_send(self):
+        from unittest import mock
+
+        with mock.patch("chats.utils.create_notification", side_effect=RuntimeError("push down")):
+            res = self.send(content="still sent", client_id="m2")
+        self.assertEqual(res.status_code, 201)
+        self.assertTrue(Message.objects.filter(content="still sent").exists())
+
+    def test_scheduled_for_holds_the_message(self):
+        when = (timezone.now() + timedelta(hours=2)).isoformat()
+        res = self.send(content="later", scheduled_for=when)
+        self.assertEqual(res.status_code, 201)
+        msg = Message.objects.get(content="later")
+        self.assertTrue(msg.is_scheduled)
+        self.assertEqual(msg.status, "scheduled")
+
+    def test_scheduled_at_is_read_as_scheduled_for(self):
+        when = (timezone.now() + timedelta(hours=2)).isoformat()
+        self.send(content="older app", scheduled_at=when)
+        self.assertTrue(Message.objects.get(content="older app").is_scheduled)
+
+    def test_a_time_already_past_sends_now(self):
+        when = (timezone.now() - timedelta(minutes=1)).isoformat()
+        self.send(content="late", scheduled_for=when)
+        self.assertFalse(Message.objects.get(content="late").is_scheduled)
+
+    def test_a_reply_is_saved_and_quoted(self):
+        original = Message.objects.create(conversation=self.chat, sender=self.them, content="Lunch?")
+        res = self.send(content="Sure!", reply_to=str(original.id))
+        self.assertEqual(res.status_code, 201)
+        quote = res.json()["reply_to"]
+        self.assertEqual(quote["id"], str(original.id))
+        self.assertEqual(quote["content"], "Lunch?")
+        self.assertEqual(quote["sender_id"], self.them.id)
+        self.assertEqual(Message.objects.get(content="Sure!").reply_to_id, original.id)
+
+    def test_a_reply_to_another_chats_message_is_refused(self):
+        other = _chat(self.them, _user("stranger"))
+        foreign = Message.objects.create(conversation=other, sender=self.them, content="secret")
+        res = self.send(content="hm", reply_to=str(foreign.id))
+        self.assertEqual(res.status_code, 400)
+        self.assertFalse(Message.objects.filter(content="hm").exists())
