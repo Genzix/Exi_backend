@@ -185,22 +185,32 @@ def record_downloads(user, message_ids=(), media_ids=()):
             ignore_conflicts=True,
         )
 
+        # Messages that may now be with everyone: one query for their chats'
+        # members and one for their receipts, however big the batch.
+        waiting = [
+            m for m in to_receipt
+            if m.attachment_purged_at is None and m.attachment_purge_after is None
+        ]
         members_by_chat = {}
-        for msg in to_receipt:
-            if msg.attachment_purged_at is None and msg.attachment_purge_after is None:
-                members = members_by_chat.get(msg.conversation_id)
-                if members is None:
-                    members = list(
-                        ConversationParticipant.objects.filter(
-                            conversation_id=msg.conversation_id
-                        ).values_list('user_id', 'joined_at', 'deleted_at')
-                    )
-                    members_by_chat[msg.conversation_id] = members
-                if not pending_recipient_ids(msg, members):
-                    msg.attachment_purge_after = now + grace
-                    msg.save(update_fields=['attachment_purge_after'])
-                    result.scheduled_for_purge.append(str(msg.id))
-            result.acked.append(str(msg.id))
+        for conv_id, user_id, joined_at, deleted_at in ConversationParticipant.objects.filter(
+            conversation_id__in={m.conversation_id for m in waiting}
+        ).values_list('conversation_id', 'user_id', 'joined_at', 'deleted_at'):
+            members_by_chat.setdefault(conv_id, []).append((user_id, joined_at, deleted_at))
+        receipts = {}
+        for message_id, user_id in AttachmentDownload.objects.filter(
+            message_id__in=[m.id for m in waiting]
+        ).values_list('message_id', 'user_id'):
+            receipts.setdefault(message_id, set()).add(user_id)
+
+        ready_ids = [
+            m.id for m in waiting
+            if not expected_recipient_ids(m, members_by_chat.get(m.conversation_id, []))
+            - receipts.get(m.id, set())
+        ]
+        if ready_ids:
+            Message.objects.filter(id__in=ready_ids).update(attachment_purge_after=now + grace)
+        result.scheduled_for_purge = [str(i) for i in ready_ids]
+        result.acked = [str(m.id) for m in to_receipt]
 
     result.ignored = sorted((message_ids - set(result.acked)) | (media_ids - acked_media))
     return result
