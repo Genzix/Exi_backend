@@ -537,7 +537,7 @@ class PersonalClearTests(_Base, APITestCase):
         self.as_user(self.bob)
         chats = self.client.get("/api/chats/").json()
         rows = chats["results"] if isinstance(chats, dict) else chats
-        mine = next(c for c in rows if c["id"] == str(self.chat.id))
+        mine = next(c for c in rows if c["conversation_id"] == str(self.chat.id))
         self.assertNotEqual((mine.get("last_message") or {}).get("id"), str(later.id))
 
     def test_unsent_own_upload_is_deleted_outright(self):
