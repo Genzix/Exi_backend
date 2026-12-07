@@ -394,8 +394,9 @@ def generate_chat_zip_archive(user, conversation, messages, transcript_text):
                 fname = getattr(med, "file_name", None) or (os.path.basename(med.file.name) if getattr(med, "file", None) else f"media_{med.id}.bin")
                 zip_path = f"media/{media_count:03d}_{fname}"
                 try:
-                    if getattr(med, "file", None) and hasattr(med.file, "path") and os.path.exists(med.file.path):
-                        with open(med.file.path, "rb") as f:
+                    # Read through the storage backend so this works for local disk and Spaces/S3.
+                    if getattr(med, "file", None) and med.file.storage.exists(med.file.name):
+                        with med.file.storage.open(med.file.name, "rb") as f:
                             zip_file.writestr(zip_path, f.read())
                     else:
                         zip_file.writestr(zip_path, f"Media file: {fname}".encode("utf-8"))

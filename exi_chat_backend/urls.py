@@ -25,5 +25,5 @@ urlpatterns = [
     path("api/", include("chats.urls")),
 ]
 
-if settings.DEBUG:
+if settings.DEBUG and not getattr(settings, "USE_S3_MEDIA", False):
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

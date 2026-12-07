@@ -3995,6 +3995,10 @@ def can_view_status(creator, viewer, status_data):
     return are_contacts(creator, viewer)
 
 
+# Status media URLs are saved with the status (24h life), so sign them for a bit longer.
+STATUS_MEDIA_URL_EXPIRE_SECONDS = 26 * 60 * 60
+
+
 def create_status(user, status_type, caption="", text_content="", background_color="#1E293B", font_style="default", media_file=None, media_url="", media_type="", visibility=None, selected_contacts=None, excluded_contacts=None, request=None):
     """
     Create a new status for a user.
@@ -4014,7 +4018,10 @@ def create_status(user, status_type, caption="", text_content="", background_col
     else:
         stype = "text" if (text_content and not media_file and not media_url) else "photo"
 
+    from exi_chat_backend.media_storage import media_url as _storage_url, file_field_url
+
     final_media_url = media_url or ""
+    final_media_path = ""
     final_media_type = media_type or ""
     final_media_size = 0
 
@@ -4024,10 +4031,9 @@ def create_status(user, status_type, caption="", text_content="", background_col
         safe_name = f"{uuid.uuid4().hex[:16]}{file_ext}"
         rel_path = f"status_media/{date_prefix}/{safe_name}"
         saved_path = default_storage.save(rel_path, media_file)
-        if request:
-            final_media_url = request.build_absolute_uri(settings.MEDIA_URL + saved_path)
-        else:
-            final_media_url = f"{settings.MEDIA_URL}{saved_path}"
+        final_media_path = saved_path
+        # The URL is stored with the status, so it must stay valid for its 24h lifetime.
+        final_media_url = _storage_url(saved_path, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
         final_media_type = getattr(media_file, "content_type", "") or ("image/jpeg" if stype == "photo" else "video/mp4")
         final_media_size = getattr(media_file, "size", 0)
 
@@ -4046,10 +4052,7 @@ def create_status(user, status_type, caption="", text_content="", background_col
 
     profile_photo_url = ""
     if getattr(user, "profile_photo", None):
-        try:
-            profile_photo_url = request.build_absolute_uri(user.profile_photo.url) if request else user.profile_photo.url
-        except Exception:
-            profile_photo_url = str(user.profile_photo)
+        profile_photo_url = file_field_url(user.profile_photo, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
 
     status_id = str(uuid.uuid4())
     status_entry = {
@@ -4068,6 +4071,7 @@ def create_status(user, status_type, caption="", text_content="", background_col
         "background_color": str(background_color or "#1E293B").strip()[:30],
         "font_style": str(font_style or "default").strip()[:30],
         "media_url": final_media_url,
+        "media_path": final_media_path,
         "media_type": final_media_type,
         "media_size": final_media_size,
         "visibility": vis,
@@ -4779,12 +4783,35 @@ def get_vault_history(user, limit=50):
     return []
 
 
+def _vault_file_url(path):
+    """Fresh (signed, when on Spaces/S3) URL for a vault file stored in media storage."""
+    from exi_chat_backend.media_storage import media_url as _storage_url
+    return _storage_url(path)
+
+
+def _refresh_vault_urls(items):
+    """Re-sign file_url for every vault doc/share that has a stored file_path.
+
+    Signed URLs expire, so the URL saved alongside a document goes stale; the
+    path is the durable reference.
+    """
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("file_path"):
+            item["file_url"] = _vault_file_url(item["file_path"]) or item.get("file_url", "")
+        for share in item.get("shares") or []:
+            if isinstance(share, dict) and share.get("file_path"):
+                share["file_url"] = item.get("file_url", share.get("file_url", ""))
+    return items
+
+
 def get_user_vault_documents(user_id):
     uid = str(user_id)
     cache_key = _vault_cache_key(uid)
     cached = cache.get(cache_key)
     if cached is not None and isinstance(cached, list):
-        return cached
+        return _refresh_vault_urls(cached)
 
     fpath = _vault_file(uid)
     if os.path.exists(fpath):
@@ -4792,7 +4819,7 @@ def get_user_vault_documents(user_id):
             with open(fpath, "r", encoding="utf-8") as f:
                 docs = json.load(f)
             cache.set(cache_key, docs, timeout=86400)
-            return docs
+            return _refresh_vault_urls(docs)
         except Exception:
             return []
     return []
@@ -4899,6 +4926,7 @@ def add_vault_document(user, title, category, file=None, file_url="", descriptio
     cat_name = VAULT_CAT_MAP.get(cat_id, "Personal")
 
     final_file_url = file_url or ""
+    final_file_path = ""
     file_name = ""
     file_size = 0
     mime_type = ""
@@ -4921,11 +4949,8 @@ def add_vault_document(user, title, category, file=None, file_url="", descriptio
         safe_name = f"{uuid.uuid4().hex[:16]}_{file.name.replace(' ', '_')}"
         rel_path = f"vault_documents/{user.id}/{date_prefix}/{safe_name}"
         saved_path = default_storage.save(rel_path, file)
-
-        if request:
-            final_file_url = request.build_absolute_uri(settings.MEDIA_URL + saved_path)
-        else:
-            final_file_url = f"{settings.MEDIA_URL}{saved_path}"
+        final_file_path = saved_path
+        final_file_url = _vault_file_url(saved_path)
     else:
         file_name = title or "Document"
         if final_file_url.lower().endswith(".pdf"):
@@ -4950,6 +4975,7 @@ def add_vault_document(user, title, category, file=None, file_url="", descriptio
         "category": cat_name,
         "description": str(description or "").strip()[:500],
         "file_url": final_file_url,
+        "file_path": final_file_path,
         "file_name": file_name,
         "file_type": file_type,
         "file_size": file_size,
@@ -5038,6 +5064,7 @@ def share_vault_document(user, doc_id, recipient_user, permissions="view", expir
         "document_id": doc["id"],
         "document_title": doc["title"],
         "file_url": doc["file_url"],
+        "file_path": doc.get("file_path", ""),
         "file_type": doc["file_type"],
         "file_size": doc["file_size"],
         "sender_id": user.id,
@@ -5083,7 +5110,7 @@ def get_shared_with_me_documents(user):
             except Exception:
                 pass
         active.append(s)
-    return active
+    return _refresh_vault_urls(active)
 
 
 def set_vault_pin(user, pin):

@@ -198,6 +198,56 @@ STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
 MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 
+# Media storage: DigitalOcean Spaces (S3-compatible) when DO_SPACES_BUCKET is set,
+# otherwise the local MEDIA_ROOT folder (local development).
+DO_SPACES_BUCKET = os.environ.get('DO_SPACES_BUCKET', '').strip()
+USE_S3_MEDIA = bool(DO_SPACES_BUCKET)
+
+if USE_S3_MEDIA:
+    DO_SPACES_REGION = os.environ.get('DO_SPACES_REGION', 'sgp1').strip()
+    DO_SPACES_ENDPOINT = os.environ.get(
+        'DO_SPACES_ENDPOINT', f'https://{DO_SPACES_REGION}.digitaloceanspaces.com'
+    ).strip()
+    # Private by default: objects are not publicly readable and every URL is a
+    # time-limited signed URL. Set DO_SPACES_PUBLIC_MEDIA=True only if all media
+    # may be world-readable (then the CDN endpoint is used for URLs).
+    DO_SPACES_PUBLIC_MEDIA = os.environ.get('DO_SPACES_PUBLIC_MEDIA', 'False').lower() in ('true', '1', 'yes')
+    DO_SPACES_CDN_ENDPOINT = os.environ.get('DO_SPACES_CDN_ENDPOINT', '').strip()
+    MEDIA_URL_EXPIRE_SECONDS = int(os.environ.get('MEDIA_URL_EXPIRE_SECONDS', '3600'))
+
+    _s3_options = {
+        'access_key': os.environ.get('DO_SPACES_KEY', '').strip(),
+        'secret_key': os.environ.get('DO_SPACES_SECRET', '').strip(),
+        'bucket_name': DO_SPACES_BUCKET,
+        'region_name': DO_SPACES_REGION,
+        'endpoint_url': DO_SPACES_ENDPOINT,
+        'location': os.environ.get('DO_SPACES_LOCATION', 'media').strip().strip('/'),
+        'file_overwrite': False,
+        'signature_version': 's3v4',
+        'addressing_style': 'virtual',
+        'object_parameters': {'CacheControl': 'max-age=86400'},
+    }
+    if DO_SPACES_PUBLIC_MEDIA:
+        _s3_options.update({'default_acl': 'public-read', 'querystring_auth': False})
+        if DO_SPACES_CDN_ENDPOINT:
+            _s3_options['custom_domain'] = DO_SPACES_CDN_ENDPOINT.replace('https://', '').replace('http://', '').rstrip('/')
+    else:
+        _s3_options.update({
+            'default_acl': 'private',
+            'querystring_auth': True,
+            'querystring_expire': MEDIA_URL_EXPIRE_SECONDS,
+        })
+
+    STORAGES = {
+        'default': {
+            'BACKEND': 'exi_chat_backend.s3_storage.ExiSpacesStorage',
+            'OPTIONS': _s3_options,
+        },
+        'staticfiles': {
+            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+        },
+    }
+
 if USE_REDIS:
     CACHES = {
         'default': {
