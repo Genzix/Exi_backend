@@ -32,6 +32,12 @@ def broadcast_chat_message(conversation_id, message):
                 "message": MessageSerializer(message).data,
             },
         )
+    # The message is what they were typing: the indicator goes with it.
+    # (Clients drop it when the message lands; this is for everyone else.)
+    try:
+        clear_typing_status(conversation_id, getattr(message, "sender_id", None))
+    except Exception:
+        logger.exception("clearing typing after a send failed")
     notify_new_message(message)
 
 
@@ -45,20 +51,6 @@ def broadcast_message_status(conversation_id, message_id, status_value):
             "type": "message_status",
             "message_id": str(message_id),
             "status": status_value,
-        },
-    )
-
-
-def broadcast_typing_status(conversation_id, user_id, is_typing):
-    channel_layer = get_channel_layer()
-    if channel_layer is None:
-        return
-    async_to_sync(channel_layer.group_send)(
-        f"chat_{conversation_id}",
-        {
-            "type": "typing_status",
-            "user_id": user_id,
-            "is_typing": is_typing,
         },
     )
 
@@ -83,45 +75,201 @@ def broadcast_disappearing_timer(conversation_id, duration, user):
     )
 
 
-TYPING_TTL_SECONDS = 5
+# --- Typing indicators --------------------------------------------------------
+#
+# Modelled on WhatsApp:
+# * The client sends `typing` true on the first keystroke, then again every
+#   ~3 s while the person keeps typing (a heartbeat), and false once they
+#   pause, empty the field, send, leave the chat or background the app.
+# * Each heartbeat refreshes a per-user cache key with a short TTL, so an app
+#   that crashes or loses signal mid-sentence stops "typing" on its own within
+#   TYPING_TTL_SECONDS. Nobody waits on a "stopped" that never comes.
+# * Heartbeats are re-broadcast at most every TYPING_REBROADCAST_SECONDS, so a
+#   chatty or buggy client can't flood a room. Changes (start, stop, typing ->
+#   recording) always go out at once.
+# * Sending a message, or the typer's socket closing, clears it straight away.
+# * Who sees it follows the typer's privacy choice (everyone / contacts /
+#   contacts except / nobody) and blocks, decided per viewer: the event names
+#   its audience and each socket drops what isn't for it.
+# * The activity is "typing" or "recording" (a voice note).
+# * Besides the open chat (`ws/chat/<id>/`), each viewer's own socket
+#   (`ws/calls/`) gets a `chat_typing` frame, so the inbox can say "typing…"
+#   under the chat the way WhatsApp's chat list does.
+
+TYPING_TTL_SECONDS = 6
+TYPING_REBROADCAST_SECONDS = 2.5
+TYPING_ACTIVITIES = ("typing", "recording")
+# Past this many viewers the inbox frames stop: in a huge group the chat list
+# doesn't need to know, and the fan-out would cost more than it's worth.
+TYPING_INBOX_FANOUT_LIMIT = 256
+# How long a typer's audience (who may see them) is reused before it is
+# worked out again. Privacy or block changes take effect within this window.
+TYPING_AUDIENCE_TTL_SECONDS = 30
 
 
-def update_typing_cache(conversation_id, user_id, is_typing):
-    from django.core.cache import cache
-    import time
+def _typing_key(conversation_id, user_id):
+    return f"typing:{conversation_id}:{user_id}"
 
-    key = f"typing:{conversation_id}"
-    typers = cache.get(key, {})
-    user_key = str(user_id)
 
-    if is_typing:
-        typers[user_key] = time.time()
-    else:
-        typers.pop(user_key, None)
+def normalize_typing_activity(value):
+    value = str(value or "typing").strip().lower()
+    return value if value in TYPING_ACTIVITIES else "typing"
 
-    cache.set(key, typers, timeout=60)
+
+def typing_audience(conversation_id, user_id):
+    """Ids of the other participants allowed to see `user_id` typing in this
+    chat: not blocked either way, and allowed by the typer's privacy choice.
+    Cached for TYPING_AUDIENCE_TTL_SECONDS."""
+    key = f"typing_audience:{conversation_id}:{user_id}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    from django.contrib.auth import get_user_model
+
+    from accounts.utils import can_see_typing
+
+    from .models import ConversationParticipant
+
+    owner = get_user_model().objects.filter(id=user_id).first()
+    if owner is None:
+        return []
+    participants = (
+        ConversationParticipant.objects.filter(
+            conversation_id=conversation_id, deleted_at__isnull=True
+        )
+        .exclude(user_id=user_id)
+        .select_related("user")
+    )
+    audience = []
+    for participant in participants:
+        viewer = participant.user
+        try:
+            if is_blocked(owner, viewer) or not can_see_typing(owner, viewer):
+                continue
+        except Exception:  # A bad privacy record mustn't break typing.
+            logger.exception("typing audience check failed")
+            continue
+        audience.append(viewer.id)
+    cache.set(key, audience, timeout=TYPING_AUDIENCE_TTL_SECONDS)
+    return audience
+
+
+def _typing_display_name(user_id):
+    key = f"typing_name:{user_id}"
+    name = cache.get(key)
+    if name is None:
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.filter(id=user_id).first()
+        name = ""
+        if user is not None:
+            name = (
+                getattr(user, "display_name", "")
+                or getattr(user, "first_name", "")
+                or user.username
+                or ""
+            )
+        cache.set(key, name, timeout=300)
+    return name
+
+
+def _broadcast_typing(conversation_id, user_id, is_typing, activity):
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    audience = typing_audience(conversation_id, user_id)
+    if not audience:
+        return
+    frame = {
+        "user_id": user_id,
+        "is_typing": is_typing,
+        "activity": activity,
+        "ttl": TYPING_TTL_SECONDS,
+        "display_name": _typing_display_name(user_id),
+    }
+    async_to_sync(channel_layer.group_send)(
+        f"chat_{conversation_id}",
+        {"type": "typing_status", "audience": audience, **frame},
+    )
+    if len(audience) > TYPING_INBOX_FANOUT_LIMIT:
+        return
+    for viewer_id in audience:
+        async_to_sync(channel_layer.group_send)(
+            f"user_calls_{viewer_id}",
+            {"type": "typing_event", "chat_id": str(conversation_id), **frame},
+        )
+
+
+def set_typing_status(conversation_id, user_id, is_typing, activity="typing"):
+    """A typing heartbeat (`is_typing` true) or a stop from `user_id`."""
+    if not is_typing:
+        # Always tell the room: the stop is sent once per burst, and the
+        # state may live in another worker's cache.
+        clear_typing_status(conversation_id, user_id, force=True)
+        return
+
+    from accounts.utils import get_typing_privacy
+
+    if not get_typing_privacy(user_id):
+        # Switched off: nothing may linger from before it was.
+        clear_typing_status(conversation_id, user_id)
+        return
+
+    activity = normalize_typing_activity(activity)
+    key = _typing_key(conversation_id, user_id)
+    previous = cache.get(key)
+    now = time.time()
+    changed = not isinstance(previous, dict) or previous.get("activity") != activity
+    due = changed or now - previous.get("broadcast_at", 0) >= TYPING_REBROADCAST_SECONDS
+    cache.set(
+        key,
+        {
+            "activity": activity,
+            "at": now,
+            "broadcast_at": now if due else previous.get("broadcast_at", now),
+        },
+        timeout=TYPING_TTL_SECONDS,
+    )
+    if due:
+        _broadcast_typing(conversation_id, user_id, True, activity)
+
+
+def clear_typing_status(conversation_id, user_id, force=False):
+    """Ends `user_id`'s typing here: after a send, on disconnect, on stop.
+    Broadcasts only if they were typing, unless `force`."""
+    if not user_id:
+        return False
+    key = _typing_key(conversation_id, user_id)
+    previous = cache.get(key)
+    if previous is None and not force:
+        return False
+    cache.delete(key)
+    activity = previous.get("activity", "typing") if isinstance(previous, dict) else "typing"
+    _broadcast_typing(conversation_id, user_id, False, activity)
+    return True
+
+
+def get_active_typing(conversation_id):
+    """{user_id: activity} for everyone typing here right now."""
+    from .models import ConversationParticipant
+
+    user_ids = ConversationParticipant.objects.filter(
+        conversation_id=conversation_id, deleted_at__isnull=True
+    ).values_list("user_id", flat=True)
+    keys = {_typing_key(conversation_id, uid): uid for uid in user_ids}
+    if not keys:
+        return {}
+    found = cache.get_many(list(keys))
+    return {
+        keys[key]: normalize_typing_activity(state.get("activity"))
+        for key, state in found.items()
+        if isinstance(state, dict)
+    }
 
 
 def get_active_typers(conversation_id):
-    from django.core.cache import cache
-    import time
-
-    key = f"typing:{conversation_id}"
-    typers = cache.get(key, {})
-    now = time.time()
-    return [
-        int(user_id)
-        for user_id, timestamp in typers.items()
-        if now - timestamp < TYPING_TTL_SECONDS
-    ]
-
-
-def set_typing_status(conversation_id, user_id, is_typing):
-    from accounts.utils import get_typing_privacy
-    if is_typing and not get_typing_privacy(user_id):
-        return
-    update_typing_cache(conversation_id, user_id, is_typing)
-    broadcast_typing_status(conversation_id, user_id, is_typing)
+    return list(get_active_typing(conversation_id))
 
 
 def is_blocked(user_a, user_b):
