@@ -1,4 +1,5 @@
 import json
+import logging
 
 from asgiref.sync import sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
@@ -7,6 +8,8 @@ from django.utils import timezone
 from django.db import models
 
 from .utils import broadcast_call_signal
+
+call_log = logging.getLogger('chats.calls')
 
 
 class _SingleSessionMixin:
@@ -996,8 +999,13 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         await self.channel_layer.group_add(self.room_group, self.channel_name)
         await self._join_session_group()
         await self.accept()
+        backlog = await self._signal_backlog(user.id)
+        call_log.info(
+            'call %s: user %s socket connected, replaying %s',
+            self.call_id, user.id, [s['signal_type'] for s in backlog],
+        )
         # Catch up on what the other side sent while this socket was down.
-        for signal in await self._signal_backlog(user.id):
+        for signal in backlog:
             await self.send(
                 text_data=json.dumps(
                     {
@@ -1011,6 +1019,10 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
 
     async def disconnect(self, close_code):
         if hasattr(self, 'room_group'):
+            call_log.info(
+                'call %s: user %s socket closed (code %s)',
+                self.call_id, getattr(self.scope.get('user'), 'id', None), close_code,
+            )
             await self.channel_layer.group_discard(self.room_group, self.channel_name)
         await self._leave_session_group()
 
@@ -1041,6 +1053,9 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 return
 
             signal_type = 'ice_candidate' if action == 'ice_candidate' else action
+            call_log.info(
+                'call %s: user %s sent %s', self.call_id, self.scope['user'].id, signal_type,
+            )
             await sync_to_async(broadcast_call_signal)(
                 self.call_id,
                 self.scope['user'].id,

@@ -478,6 +478,8 @@ LOGGING = {
     'loggers': {
         'django.request': {'handlers': ['console'], 'level': 'ERROR', 'propagate': False},
         'django.channels.server': {'handlers': ['console'], 'level': 'WARNING', 'propagate': False},
+        # Call signaling trace: who connected, what each side sent.
+        'chats.calls': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
     },
     'root': {'handlers': ['console'], 'level': 'WARNING'},
 }
