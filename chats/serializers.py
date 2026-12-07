@@ -388,7 +388,10 @@ class MessageSerializer(serializers.ModelSerializer):
         conv = getattr(obj, 'conversation', None)
         if conv and conv.disappearing_duration and obj.created_at:
             from datetime import timedelta
-            return obj.created_at + timedelta(seconds=conv.disappearing_duration)
+            when = obj.created_at + timedelta(seconds=conv.disappearing_duration)
+            # A string, not a datetime: message data is also sent over the
+            # Redis channel layer (msgpack), which can't encode a datetime.
+            return serializers.DateTimeField().to_representation(when)
         return None
 
     def get_is_disappearing(self, obj):

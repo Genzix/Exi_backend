@@ -162,7 +162,12 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
         return obj.is_online if self._visible(obj)["online_status"] else None
 
     def get_last_seen(self, obj):
-        return obj.last_seen if self._visible(obj)["last_seen"] else None
+        # Return a string, like every other DateTimeField: this data is also
+        # sent over the Redis channel layer (msgpack), which can't encode a
+        # raw datetime and made POST /api/calls/ fail with a 500.
+        if not obj.last_seen or not self._visible(obj)["last_seen"]:
+            return None
+        return serializers.DateTimeField().to_representation(obj.last_seen)
 
     def get_exi_id(self, obj):
         return obj.exi_id if self._visible(obj).get("exi_id", True) else None
