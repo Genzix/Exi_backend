@@ -397,3 +397,25 @@ class StorageFeaturesTestCase(APITestCase):
         self.assertIsNotNone(
             self.client.get("/api/settings/storage/cache/").json()["last_cleared_at"]
         )
+
+    def test_auto_download_can_be_turned_off_for_every_type(self):
+        """An empty choice turns auto-download off, rather than being ignored."""
+        for path, key in (
+            ("/api/settings/storage/wifi/", "wifi"),
+            ("/api/settings/storage/cellular/", "cellular"),
+        ):
+            resp = self.client.patch(path, {"selected": []}, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(resp.json()["selected"], [])
+            flow = self.client.get("/api/settings/storage/flow/").json()
+            self.assertEqual(flow[key], [], path)
+
+        resp = self.client.patch(
+            "/api/settings/storage/",
+            {"wifi": ["photos", "videos"], "cellular": []},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        flow = self.client.get("/api/settings/storage/flow/").json()
+        self.assertEqual(flow["wifi"], ["photos", "videos"])
+        self.assertEqual(flow["cellular"], [])

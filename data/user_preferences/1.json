@@ -68,34 +68,18 @@
     "font_size": "medium"
   },
   "storage": {
-    "mobile_data": [
-      "photos",
-      "audio"
-    ],
-    "cellular": [
-      "photos",
-      "audio"
-    ],
+    "mobile_data": [],
+    "cellular": [],
     "wifi": [
       "photos",
-      "videos",
-      "documents",
-      "audio"
+      "videos"
     ],
     "roaming": [],
-    "auto_download_mobile": [
-      "photos",
-      "audio"
-    ],
-    "auto_download_cellular": [
-      "photos",
-      "audio"
-    ],
+    "auto_download_mobile": [],
+    "auto_download_cellular": [],
     "auto_download_wifi": [
       "photos",
-      "videos",
-      "documents",
-      "audio"
+      "videos"
     ],
     "auto_download_roaming": [],
     "low_data_usage_calls": true,
@@ -105,7 +89,7 @@
     "upload_quality": "standard",
     "download_quality": "standard",
     "use_wifi_for_large_files": true,
-    "cache_last_cleared_at": "2026-12-07T14:50:13.503457+00:00"
+    "cache_last_cleared_at": "2026-12-07T14:53:19.690702+00:00"
   },
   "privacy": {
     "find_by_exi_id": "everyone",

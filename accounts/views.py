@@ -2460,7 +2460,13 @@ class StorageWifiAutoDownloadView(APIView):
 
     def patch(self, request):
         from .user_preferences import update_storage_data_flow, get_storage_data_flow
-        val = request.data.get("selected") or request.data.get("media_types") or request.data
+        # "selected": [] means "none" — not "missing" — so test for the key.
+        if "selected" in request.data:
+            val = request.data.get("selected")
+        elif "media_types" in request.data:
+            val = request.data.get("media_types")
+        else:
+            val = request.data
         updated = update_storage_data_flow(request.user, {
             "auto_download_wifi": val,
         })
@@ -2487,7 +2493,13 @@ class StorageCellularAutoDownloadView(APIView):
 
     def patch(self, request):
         from .user_preferences import update_storage_data_flow, get_storage_data_flow
-        val = request.data.get("selected") or request.data.get("media_types") or request.data
+        # "selected": [] means "none" — not "missing" — so test for the key.
+        if "selected" in request.data:
+            val = request.data.get("selected")
+        elif "media_types" in request.data:
+            val = request.data.get("media_types")
+        else:
+            val = request.data
         updated = update_storage_data_flow(request.user, {
             "auto_download_cellular": val,
         })
