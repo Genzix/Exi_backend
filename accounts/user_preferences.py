@@ -2470,87 +2470,32 @@ VALID_AUTO_DOWNLOAD_MEDIA = [
 
 def get_cache_and_temp_usage(user):
     """
-    Calculates estimated cache and temporary data size for the user.
-    Aggregates files in data/temp/, media/cache/, and cache entries.
+    The user's cache and temporary data on the server: none to speak of.
+
+    Cache lives on the phone (the app sizes and clears it itself). The
+    server's own temp folders (data/temp/, media/cache/) are shared by every
+    account, so they are neither reported as one person's usage nor cleared
+    on one person's request.
     """
-    total_bytes = 0
-    file_count = 0
-
-    # Scan data/temp directory
-    if os.path.exists(TEMP_DIR):
-        try:
-            for entry in os.scandir(TEMP_DIR):
-                if entry.is_file():
-                    total_bytes += entry.stat().st_size
-                    file_count += 1
-        except OSError:
-            pass
-
-    # Scan media/cache if present
-    media_cache_dir = os.path.join(settings.MEDIA_ROOT, "cache")
-    if os.path.exists(media_cache_dir):
-        try:
-            for entry in os.scandir(media_cache_dir):
-                if entry.is_file():
-                    total_bytes += entry.stat().st_size
-                    file_count += 1
-        except OSError:
-            pass
-
     storage_prefs = get_section_preferences(user.id, "storage") or {}
-    last_cleared = storage_prefs.get("cache_last_cleared_at")
-
     return {
-        "cache_size_bytes": total_bytes,
-        "cache_size_formatted": format_file_size(total_bytes),
-        "temp_files_count": file_count,
-        "last_cleared_at": last_cleared,
+        "cache_size_bytes": 0,
+        "cache_size_formatted": format_file_size(0),
+        "temp_files_count": 0,
+        "last_cleared_at": storage_prefs.get("cache_last_cleared_at"),
     }
 
 
 def clear_cache_and_temp_data(user):
     """
-    Clears cache and deletes temporary files for the user.
+    Clears this user's server-side cache entries and records when.
+
+    Never touches the shared temp folders: those hold other people's
+    in-progress files too (see get_cache_and_temp_usage).
     """
-    deleted_bytes = 0
-    deleted_count = 0
-
-    # 1. Clear data/temp files
-    if os.path.exists(TEMP_DIR):
-        try:
-            for entry in os.scandir(TEMP_DIR):
-                if entry.is_file():
-                    sz = entry.stat().st_size
-                    try:
-                        os.remove(entry.path)
-                        deleted_bytes += sz
-                        deleted_count += 1
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-
-    # 2. Clear media/cache files
-    media_cache_dir = os.path.join(settings.MEDIA_ROOT, "cache")
-    if os.path.exists(media_cache_dir):
-        try:
-            for entry in os.scandir(media_cache_dir):
-                if entry.is_file():
-                    sz = entry.stat().st_size
-                    try:
-                        os.remove(entry.path)
-                        deleted_bytes += sz
-                        deleted_count += 1
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-
-    # 3. Clear Django user-specific cache keys
     cache.delete(f"user_prefs_{user.id}")
     cache.delete(f"storage_usage_{user.id}")
 
-    # 4. Record timestamp in user preferences
     storage_prefs = get_section_preferences(user.id, "storage") or {}
     now_iso = timezone.now().isoformat()
     storage_prefs["cache_last_cleared_at"] = now_iso
@@ -2558,9 +2503,9 @@ def clear_cache_and_temp_data(user):
 
     return {
         "detail": "Cache and temporary data cleared successfully.",
-        "freed_bytes": deleted_bytes,
-        "freed_formatted": format_file_size(deleted_bytes),
-        "files_cleared": deleted_count,
+        "freed_bytes": 0,
+        "freed_formatted": format_file_size(0),
+        "files_cleared": 0,
         "cleared_at": now_iso,
     }
 

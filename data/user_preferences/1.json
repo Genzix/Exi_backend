@@ -105,7 +105,7 @@
     "upload_quality": "standard",
     "download_quality": "standard",
     "use_wifi_for_large_files": true,
-    "cache_last_cleared_at": null
+    "cache_last_cleared_at": "2026-12-07T14:50:13.503457+00:00"
   },
   "privacy": {
     "find_by_exi_id": "everyone",

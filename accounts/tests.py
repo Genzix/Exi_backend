@@ -379,3 +379,21 @@ class StorageFeaturesTestCase(APITestCase):
                 self.assertEqual(resp.status_code, status.HTTP_200_OK, (chat_id, path))
                 self.assertEqual(resp.json()["deleted_files_count"], 0)
         self.assertFalse(MessageClearance.objects.filter(message=theirs).exists())
+
+    def test_clear_cache_never_touches_shared_server_files(self):
+        """One person's "clear cache" can't delete anyone else's temp files."""
+        import os
+        from accounts.user_preferences import TEMP_DIR
+        path = os.path.join(TEMP_DIR, "someone-elses-upload.part")
+        with open(path, "wb") as f:
+            f.write(b"x" * 100)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+
+        usage = self.client.get("/api/settings/storage/cache/").json()
+        self.assertEqual(usage["cache_size_bytes"], 0)
+        resp = self.client.post("/api/settings/storage/clear-cache/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(os.path.exists(path))
+        self.assertIsNotNone(
+            self.client.get("/api/settings/storage/cache/").json()["last_cleared_at"]
+        )
