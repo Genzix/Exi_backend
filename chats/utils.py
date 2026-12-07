@@ -397,7 +397,44 @@ def broadcast_call_event(call, event_type, request=None):
     broadcast_to_user(call.callee_id, event_type, data)
 
 
+CALL_SIGNAL_BACKLOG_TTL = 120
+CALL_SIGNAL_BACKLOG_MAX = 60
+
+
+def _call_signal_key(call_id):
+    return f'call_signals:{call_id}'
+
+
+def remember_call_signal(call_id, sender_id, signal_type, data):
+    """Keep a call's recent signals so a side whose socket was down (still
+    opening, reconnecting, woken from a notification) can catch up. Without
+    this a lost offer or answer leaves both phones on "Connecting" for good.
+    A new offer starts a new negotiation, so it replaces that sender's
+    earlier offer and candidates."""
+    key = _call_signal_key(call_id)
+    try:
+        backlog = cache.get(key) or []
+        if signal_type == 'offer':
+            backlog = [s for s in backlog if s['sender_id'] != sender_id]
+        backlog.append(
+            {'sender_id': sender_id, 'signal_type': signal_type, 'data': data}
+        )
+        cache.set(key, backlog[-CALL_SIGNAL_BACKLOG_MAX:], CALL_SIGNAL_BACKLOG_TTL)
+    except Exception:  # The cache is a nicety: the live relay still works.
+        logger.exception('Could not keep call signal backlog')
+
+
+def call_signal_backlog(call_id, exclude_sender_id):
+    """The signals the other participant sent recently, oldest first."""
+    try:
+        backlog = cache.get(_call_signal_key(call_id)) or []
+    except Exception:
+        return []
+    return [s for s in backlog if s['sender_id'] != exclude_sender_id]
+
+
 def broadcast_call_signal(call_id, sender_id, signal_type, data):
+    remember_call_signal(call_id, sender_id, signal_type, data)
     channel_layer = get_channel_layer()
     if channel_layer is None:
         return

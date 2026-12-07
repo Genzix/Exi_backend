@@ -958,6 +958,18 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         await self.channel_layer.group_add(self.room_group, self.channel_name)
         await self._join_session_group()
         await self.accept()
+        # Catch up on what the other side sent while this socket was down.
+        for signal in await self._signal_backlog(user.id):
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        'type': signal['signal_type'],
+                        'sender_id': signal['sender_id'],
+                        'data': signal['data'],
+                    },
+                    cls=DjangoJSONEncoder,
+                )
+            )
 
     async def disconnect(self, close_code):
         if hasattr(self, 'room_group'):
@@ -1017,6 +1029,12 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         from .call_lifecycle import touch_heartbeat
 
         touch_heartbeat(call_id, user_id)
+
+    @sync_to_async
+    def _signal_backlog(self, user_id):
+        from .utils import call_signal_backlog
+
+        return call_signal_backlog(self.call_id, user_id)
 
     @sync_to_async
     def _is_call_participant(self, user_id, call_id):
