@@ -116,14 +116,22 @@ if USE_REDIS:
             channel_host = f"redis://:{redis_password.strip()}@{redis_host}:{redis_port}/0"
             cache_location = f"redis://:{redis_password.strip()}@{redis_host}:{redis_port}/1"
         else:
-            channel_host = (redis_host, redis_port)
+            channel_host = f"redis://{redis_host}:{redis_port}/0"
             cache_location = f"redis://{redis_host}:{redis_port}/1"
 
     CHANNEL_LAYERS = {
         'default': {
             'BACKEND': 'channels_redis.core.RedisChannelLayer',
             'CONFIG': {
-                'hosts': [channel_host],
+                'hosts': [{
+                    'address': channel_host,
+                    # channels_redis blocks on BZPOPMIN for 5s per receive;
+                    # redis-py 8 defaults socket_timeout to 5s, so reads hit
+                    # TimeoutError and kill the socket (calls stuck on
+                    # "Connecting"). Keep this well above 5s.
+                    'socket_timeout': 30,
+                    'socket_keepalive': True,
+                }],
             },
         },
     }
