@@ -10,3 +10,5 @@ staticfiles/
 media/
 
 *.log
+# Per-user runtime data (preferences, statuses, vault…): never in git.
+data/

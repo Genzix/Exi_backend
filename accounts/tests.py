@@ -447,3 +447,25 @@ class StorageFeaturesTestCase(APITestCase):
         )
         self.assertTrue(get_low_data_calls(self.user.id))
         self.assertTrue(storage_flag())
+
+    def test_typing_indicator_switch_reaches_the_typing_check(self):
+        """Turning typing off in Chat Settings or Privacy stops the server
+        sharing it, and survives a cache flush (it's a saved preference)."""
+        from django.core.cache import cache
+        from accounts.utils import get_typing_privacy
+
+        self.assertTrue(get_typing_privacy(self.user))
+        resp = self.client.patch(
+            "/api/settings/chats/", {"typing_indicator": False}, format="json"
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(get_typing_privacy(self.user))
+
+        cache.clear()
+        self.assertFalse(get_typing_privacy(self.user))
+
+        resp = self.client.patch(
+            "/api/privacy/activity/", {"typing_indicator": "contacts"}, format="json"
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(get_typing_privacy(self.user))

@@ -174,22 +174,33 @@ def is_user_blocked(user_a, user_b):
 
 
 def get_typing_privacy(user):
-    """Returns True if typing indicator is enabled for the user, False otherwise."""
+    """Whether this user lets others see them typing.
+
+    Read from their saved privacy preference ("typing_indicator": everyone /
+    contacts / nobody), which Chat Settings and Privacy Settings both write:
+    on unless it's "nobody".
+    """
     if not user:
         return True
     user_id = getattr(user, "id", user)
-    val = cache.get(f"privacy:typing:{user_id}")
-    if val is not None:
-        return bool(val)
-    return True
+    from .user_preferences import get_section_preferences
+
+    raw = (get_section_preferences(user_id, "privacy") or {}).get("typing_indicator", "everyone")
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).lower().strip() not in ("nobody", "off", "false", "none")
 
 
 def set_typing_privacy(user, enabled):
-    """Save user typing status privacy setting."""
+    """Turns this user's typing indicator on (everyone) or off (nobody)."""
     if not user:
         return
     user_id = getattr(user, "id", user)
-    cache.set(f"privacy:typing:{user_id}", bool(enabled), timeout=None)
+    from .user_preferences import get_section_preferences, update_section_preferences
+
+    privacy = dict(get_section_preferences(user_id, "privacy") or {})
+    privacy["typing_indicator"] = "everyone" if enabled else "nobody"
+    update_section_preferences(user_id, "privacy", privacy)
 
 
 def are_contacts(user_a, user_b):
