@@ -302,6 +302,18 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
+    async def attachment_update(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "attachment_update",
+                    "message_id": event["message_id"],
+                    "attachment_available": event["attachment_available"],
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def typing_status(self, event):
         viewer_id = self.scope["user"].id
         if event["user_id"] == viewer_id:

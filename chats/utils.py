@@ -71,6 +71,28 @@ def broadcast_message_status(conversation_id, message_id, status_value):
     )
 
 
+def broadcast_attachment_update(conversation_id, message_id, available):
+    """Tells open chats a message's file came back (sender re-upload) or went.
+
+    Best effort: a client that misses it learns the same from the message's
+    `attachment_available` next time it loads, or from a 410 on download.
+    """
+    try:
+        channel_layer = get_channel_layer()
+        if channel_layer is None:
+            return
+        async_to_sync(channel_layer.group_send)(
+            f"chat_{conversation_id}",
+            {
+                "type": "attachment_update",
+                "message_id": str(message_id),
+                "attachment_available": bool(available),
+            },
+        )
+    except Exception:
+        logger.exception("attachment update broadcast failed for message %s", message_id)
+
+
 def broadcast_disappearing_timer(conversation_id, duration, user):
     """Broadcast disappearing messages timer change to all conversation participants."""
     channel_layer = get_channel_layer()

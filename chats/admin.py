@@ -1,6 +1,7 @@
 from django.contrib import admin
 
 from .models import (
+    AttachmentDownload,
     Call,
     Conversation,
     ConversationParticipant,
@@ -66,3 +67,10 @@ class MessageAdmin(admin.ModelAdmin):
 admin.site.register(Conversation)
 admin.site.register(ConversationParticipant)
 admin.site.register(Media)
+
+
+@admin.register(AttachmentDownload)
+class AttachmentDownloadAdmin(admin.ModelAdmin):
+    list_display = ('message', 'user', 'downloaded_at')
+    search_fields = ('message__id', 'user__username')
+    raw_id_fields = ('message', 'user')

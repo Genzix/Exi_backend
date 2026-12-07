@@ -1098,6 +1098,9 @@ class GroupDismissView(APIView):
         ConversationParticipant.objects.filter(
             conversation=conversation, deleted_at__isnull=True
         ).update(deleted_at=timezone.now())
+        # A bulk update sends no signals: let waiting media go explicitly.
+        from .media_retention import refresh_purge_schedule
+        refresh_purge_schedule(conversation.id)
 
         meta["dissolved"] = True
         _save_group_meta(group_id, meta)

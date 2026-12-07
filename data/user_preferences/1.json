@@ -1,0 +1,280 @@
+{
+  "notifications": {
+    "message_alerts": true,
+    "message_sound": "default",
+    "message_vibration": "default",
+    "group_alerts": true,
+    "group_sound": "default",
+    "group_vibration": "default",
+    "mention_notifications": true,
+    "reaction_notifications": true,
+    "reply_notifications": true,
+    "call_alerts": true,
+    "missed_calls": true,
+    "call_reminders": true,
+    "call_ringtone": "default",
+    "call_vibration": "default",
+    "sounds": true,
+    "in_app_sound_effects": true,
+    "group_notifications": true,
+    "vibration": true,
+    "preview": true,
+    "hide_content_on_lock_screen": false,
+    "show_sender_name": true,
+    "mute_all": false,
+    "mute_until": null
+  },
+  "chats": {
+    "theme": "system",
+    "chat_wallpaper": {
+      "preset": "default",
+      "url": "",
+      "color": "#0F172A",
+      "blur": 0,
+      "opacity": 1.0
+    },
+    "font_size": "medium",
+    "show_link_previews": true,
+    "auto_download_media": "wifi_only",
+    "media_quality": "standard",
+    "read_receipts": true,
+    "typing_indicator": true,
+    "message_reactions": true,
+    "auto_backup_frequency": "off",
+    "backup_over_wifi_only": true,
+    "include_videos": true,
+    "last_backup_at": null,
+    "last_backup_size": 0,
+    "default_disappearing_timer": 0,
+    "apply_disappearing_to_new_chats": true,
+    "enter_is_send": false,
+    "enter_to_send": false,
+    "keep_chats_archived": true,
+    "edit_messages": true,
+    "forwarding_information": true
+  },
+  "appearance": {
+    "theme_mode": "system",
+    "theme": "system",
+    "chat_theme": "classic",
+    "accent_color": "#0084FF",
+    "wallpaper": {
+      "preset": "default",
+      "url": "",
+      "color": "#0F172A",
+      "blur": 0,
+      "opacity": 1.0
+    },
+    "font_size": "medium"
+  },
+  "storage": {
+    "mobile_data": [
+      "photos",
+      "audio"
+    ],
+    "cellular": [
+      "photos",
+      "audio"
+    ],
+    "wifi": [
+      "photos",
+      "videos",
+      "documents",
+      "audio"
+    ],
+    "roaming": [],
+    "auto_download_mobile": [
+      "photos",
+      "audio"
+    ],
+    "auto_download_cellular": [
+      "photos",
+      "audio"
+    ],
+    "auto_download_wifi": [
+      "photos",
+      "videos",
+      "documents",
+      "audio"
+    ],
+    "auto_download_roaming": [],
+    "low_data_usage_calls": true,
+    "save_photos_to_gallery": true,
+    "save_videos_to_gallery": true,
+    "exi_media_folder": true,
+    "upload_quality": "standard",
+    "download_quality": "standard",
+    "use_wifi_for_large_files": true,
+    "cache_last_cleared_at": null
+  },
+  "privacy": {
+    "find_by_exi_id": "everyone",
+    "find_by_id": "everyone",
+    "find_by_phone": "everyone",
+    "show_exi_id_on_profile": true,
+    "message_requests": true,
+    "last_seen": "everyone",
+    "last_seen_except": [],
+    "online_status": "everyone",
+    "online_status_except": [],
+    "typing_indicator": "everyone",
+    "typing_indicator_except": [],
+    "read_receipts": true,
+    "notification_sound": "default",
+    "notification_sound_audience": "everyone",
+    "notification_sound_except": [],
+    "notification_sound_tone": "default",
+    "profile_photo": "everyone",
+    "profile_photo_except": [],
+    "about": "everyone",
+    "about_except": [],
+    "status": "contacts",
+    "status_except": [],
+    "status_selected_contacts": [],
+    "groups": "everyone",
+    "groups_except": [],
+    "add_to_groups": "everyone",
+    "restricted_users": [],
+    "location_sharing": "when_shared",
+    "group_invitations": "allow",
+    "add_to_help_requests": "everyone",
+    "see_exi_activity": "everyone"
+  },
+  "calls": {
+    "who_can_call": "everyone",
+    "allow_calls_from": "everyone",
+    "video_quality": "auto",
+    "low_data_mode": false,
+    "mirror_my_video": true,
+    "call_waiting": true,
+    "silence_unknown_callers": false,
+    "show_caller_id": true,
+    "call_history_visibility": "show",
+    "unknown_caller_protection": false,
+    "camera_preview": true,
+    "background_effects": false,
+    "automatically_switch_camera": false
+  },
+  "exi_intelligence": {
+    "exi_reminders": true,
+    "exi_insights": true,
+    "i_noticed": true,
+    "relationship_reminders": true,
+    "smart_suggestions": true,
+    "smart_reminders": true,
+    "important_dates": true,
+    "conversation_insights": true,
+    "suggested_actions": true,
+    "context_memory": true
+  },
+  "security": {
+    "app_lock": false,
+    "app_lock_enabled": false,
+    "app_lock_method": "pin",
+    "use_biometrics": false,
+    "biometric_lock": false,
+    "passcode_lock": false,
+    "lock_after_seconds": 60,
+    "lock_on_background": true,
+    "two_step_verification": false,
+    "two_step_enabled": false,
+    "two_step_email": "",
+    "two_step_last_changed_at": null,
+    "e2ee_enabled": true,
+    "show_security_notifications": true,
+    "security_notifications": true,
+    "new_login_alert": true,
+    "security_code_change_alert": true,
+    "password_change_alert": true,
+    "suspicious_activity_alert": true,
+    "two_step_change_alert": true,
+    "alert_push": true,
+    "alert_email": "",
+    "encrypted_backup": false,
+    "silence_unknown_callers": false,
+    "block_unknown_callers": false,
+    "unknown_caller_protection": false
+  },
+  "chat_backup": {
+    "automatic_backup": "off",
+    "include_videos": false
+  },
+  "safety": {
+    "filter_unknown_messages": false,
+    "automatically_move_suspicious_messages": true,
+    "warn_about_suspicious_links": true,
+    "helper_approval_required": true
+  },
+  "exi_help": {
+    "visibility_contacts": true,
+    "visibility_nearby": true,
+    "contact_me_about_request": "both",
+    "allow_nearby_offers": true,
+    "allow_contacts_offers": true
+  },
+  "location": {
+    "approximate_by_default": true,
+    "exact_only_when_chosen": true
+  },
+  "group_settings": {
+    "who_can_add_to_groups": "everyone",
+    "who_can_add_me_to_groups": "everyone",
+    "groups_except": [],
+    "group_invitations": "allow",
+    "allow_invite_links": true,
+    "member_approval_by_default": false,
+    "member_approval": false,
+    "admin_controls_preset": "admins",
+    "admin_permissions": {
+      "edit_group_info": true,
+      "send_messages": true,
+      "add_other_members": true,
+      "pin_messages": true
+    },
+    "edit_group_info": true,
+    "send_messages": true,
+    "add_other_members": true,
+    "pin_messages": true,
+    "group_info_visibility": "everyone",
+    "show_groups_on_profile": true
+  },
+  "exi_card": {
+    "theme": "classic",
+    "badge_title": "Verified Member",
+    "show_phone": false,
+    "show_email": false,
+    "show_bio": true,
+    "show_qr": true,
+    "custom_tagline": ""
+  },
+  "health_card_settings": {
+    "emergency_sharing_enabled": true,
+    "share_blood_group": true,
+    "share_allergies": true,
+    "share_emergency_contacts": true,
+    "share_medications": true,
+    "share_token": ""
+  },
+  "vault_settings": {
+    "vault_lock_enabled": false,
+    "use_biometrics": false,
+    "auto_lock_timeout": 300,
+    "vault_pin_hash": ""
+  },
+  "google_drive": {
+    "google_connected": false,
+    "google_skipped": false,
+    "google_drive_connected": false,
+    "google_sub": "",
+    "google_email": "",
+    "google_name": "",
+    "google_picture": "",
+    "drive_file_id": "",
+    "drive_file_name": "exi_chat_backup.json.gz",
+    "drive_synced_at": null,
+    "scopes": [],
+    "access_token_enc": "",
+    "refresh_token_enc": "",
+    "token_expires_at": null
+  }
+}

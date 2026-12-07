@@ -83,6 +83,18 @@ class Message(models.Model):
     encryption_version = models.PositiveSmallIntegerField(default=0)
     sender_device_id = models.CharField(max_length=64, blank=True)
 
+    # Server-side media retention (see chats/media_retention.py). The server
+    # is a relay for attachments, not their home: once every recipient has
+    # saved the file on their phone it is deleted after a short grace period,
+    # and in any case once it is older than the retention window.
+    # When the last recipient confirmed the download; the file goes after this.
+    attachment_purge_after = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Hard cutoff: the file goes now even if somebody never fetched it.
+    attachment_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Set once the stored file is gone. Name, type and size stay on the row
+    # so the bubble can still say what it was.
+    attachment_purged_at = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         ordering = ['-created_at']
 
@@ -96,6 +108,58 @@ class Message(models.Model):
 
     def __str__(self):
         return f"Msg {self.id} by {self.sender.username}"
+
+    @property
+    def has_stored_attachment(self):
+        """True while the server still holds a file for this message."""
+        if self.attachment_purged_at is not None:
+            return False
+        if self.attachment:
+            return True
+        media = self.media if self.media_id else None
+        return bool(media and media.file and media.purged_at is None)
+
+    def save(self, *args, **kwargs):
+        # Every way a message is made (REST, socket, admin) gets its
+        # retention clock here, so no create site can forget it.
+        if (
+            self._state.adding
+            and self.attachment_expires_at is None
+            and (self.attachment or self.media_id)
+        ):
+            from .media_retention import initial_expiry
+            self.attachment_expires_at = initial_expiry(self.scheduled_for)
+        super().save(*args, **kwargs)
+
+
+class AttachmentDownload(models.Model):
+    """A recipient's confirmation that an attachment is saved on their device.
+
+    The app sends it after the file is written to durable storage (not when
+    the download merely starts), so a receipt means the server copy is no
+    longer that person's only copy.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, related_name='attachment_downloads'
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='attachment_downloads',
+    )
+    downloaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['message', 'user'], name='uniq_attachment_download'
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.user_id} saved attachment of Msg {self.message_id}"
 
 
 class Media(models.Model):
@@ -128,6 +192,8 @@ class Media(models.Model):
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    # Set when the stored file was removed by media retention.
+    purged_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['-created_at']

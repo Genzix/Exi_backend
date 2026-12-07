@@ -248,6 +248,18 @@ if USE_S3_MEDIA:
         },
     }
 
+# Server-side media retention (chats/media_retention.py). The server relays
+# chat attachments; phones keep them. Run `manage.py purge_delivered_media`
+# from cron (e.g. every 15 minutes) to delete files that are due.
+# Delete a file at the latest this many days after it was sent, downloaded or not.
+MEDIA_SERVER_RETENTION_DAYS = int(os.environ.get('MEDIA_SERVER_RETENTION_DAYS', '30'))
+# Once every recipient has saved it, keep it this long more (other devices,
+# a failed save, a reinstall) before deleting.
+MEDIA_DELIVERED_GRACE_SECONDS = int(os.environ.get('MEDIA_DELIVERED_GRACE_SECONDS', str(24 * 3600)))
+# Remove reserved uploads that were never completed this long after their
+# upload window closed.
+MEDIA_ABANDONED_UPLOAD_GRACE_SECONDS = int(os.environ.get('MEDIA_ABANDONED_UPLOAD_GRACE_SECONDS', '3600'))
+
 if USE_REDIS:
     CACHES = {
         'default': {

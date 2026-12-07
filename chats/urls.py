@@ -44,7 +44,10 @@ from .views import (
     ContactCardSaveContactView,
     MessageRetryView,
     MessageFailView,
+    AttachmentAckView,
+    AttachmentReuploadView,
     DownloadAttachmentView,
+    MessageAttachmentAckView,
     MessageStatusUpdateView,
     MessageEditDeleteView,
     MediaUploadUrlView,
@@ -210,6 +213,9 @@ urlpatterns = [
         DownloadAttachmentView.as_view(),
         name="message-attachment-download",
     ),
+    # Media retention: the app confirms it saved a file; the sender restores one.
+    path("messages/<uuid:message_id>/attachment/ack/", MessageAttachmentAckView.as_view()),
+    path("messages/<uuid:message_id>/attachment/reupload/", AttachmentReuploadView.as_view()),
     path("messages/<uuid:message_id>/status/", MessageStatusUpdateView.as_view()),
     path("messages/<uuid:message_id>/", MessageEditDeleteView.as_view()),
     path("messages/<uuid:message_id>/reaction/", MessageReactionView.as_view()),
@@ -240,6 +246,7 @@ urlpatterns = [
 
     # Module 4 — Media (presigned upload flow)
     path("media/upload-url/", MediaUploadUrlView.as_view()),
+    path("media/acks/", AttachmentAckView.as_view()),
     path("media/complete/", MediaCompleteView.as_view()),
     path("media/<uuid:media_id>/", MediaDetailView.as_view()),
     path(

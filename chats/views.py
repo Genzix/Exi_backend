@@ -1,5 +1,6 @@
 import re
 import time
+import uuid
 from django.core.cache import cache
 from django.db import models, transaction
 from django.db.models import F, Sum
@@ -34,7 +35,7 @@ from .serializers import (
     PollVoteSerializer,
     UnifiedAttachmentSerializer,
 )
-from .utils import broadcast_chat_message, broadcast_message_status
+from .utils import broadcast_attachment_update, broadcast_chat_message, broadcast_message_status
 
 User = get_user_model()
 
@@ -2692,6 +2693,8 @@ class DownloadAttachmentView(APIView):
             return Response(
                 {"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN
             )
+        if msg.attachment_purged_at is not None:
+            return _media_gone_response(msg.attachment_purged_at)
         if not msg.attachment:
             return Response(
                 {"detail": "This message has no attachment."},
@@ -2704,6 +2707,165 @@ class DownloadAttachmentView(APIView):
             filename=msg.attachment_name,
             content_type=msg.attachment_mime_type or "application/octet-stream",
         )
+
+
+def _media_gone_response(purged_at=None):
+    """410 for an attachment the server no longer holds (media retention).
+
+    `code` lets the app tell this apart from a failed download: it shows the
+    file as no longer available rather than offering a retry.
+    """
+    return Response(
+        {
+            "detail": "This file is no longer on the server. Ask the sender to send it again.",
+            "code": "media_expired",
+            "purged_at": purged_at,
+        },
+        status=status.HTTP_410_GONE,
+    )
+
+
+def _id_list(raw):
+    """A list of ids from JSON (a list) or a form (comma separated)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [part for part in raw.split(",")]
+    if not isinstance(raw, (list, tuple)):
+        return None
+    ids = []
+    for item in raw:
+        try:
+            ids.append(str(uuid.UUID(str(item).strip())))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return ids
+
+
+class AttachmentAckView(APIView):
+    """
+    POST /api/media/acks/
+    {"message_ids": [...], "media_ids": [...]}
+
+    The app calls this after it has written received attachments to durable
+    storage on the phone. When every recipient has confirmed, the server copy
+    is scheduled for deletion (see chats/media_retention.py). Batched and
+    idempotent: ids that can't be acknowledged come back in `ignored`.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .media_retention import MAX_ACK_IDS, record_downloads
+
+        message_ids = _id_list(request.data.get("message_ids"))
+        media_ids = _id_list(request.data.get("media_ids"))
+        if message_ids is None or media_ids is None:
+            return Response(
+                {"detail": "message_ids and media_ids must be lists of ids."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not message_ids and not media_ids:
+            return Response(
+                {"detail": "Provide message_ids and/or media_ids."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(message_ids) + len(media_ids) > MAX_ACK_IDS:
+            return Response(
+                {"detail": f"At most {MAX_ACK_IDS} ids per request."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        result = record_downloads(request.user, message_ids, media_ids)
+        return Response(result.as_dict(), status=status.HTTP_200_OK)
+
+
+class MessageAttachmentAckView(APIView):
+    """POST /api/messages/<id>/attachment/ack/ — one message's ack."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, message_id):
+        from .media_retention import record_downloads
+
+        result = record_downloads(request.user, [message_id], [])
+        if str(message_id) not in result.acked:
+            return Response(
+                {"detail": "Nothing to acknowledge for this message.", **result.as_dict()},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(result.as_dict(), status=status.HTTP_200_OK)
+
+
+class AttachmentReuploadView(APIView):
+    """
+    POST /api/messages/<id>/attachment/reupload/  (multipart: file)
+
+    The sender puts back a file the server already deleted, from the copy on
+    their phone, so recipients who missed it can fetch it. Only for the
+    sender, only once the file is gone, and only a file of the same kind.
+    Recipients who already confirmed the download keep their receipts.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request, message_id):
+        from .media_retention import MEDIA_MESSAGE_TYPES, initial_expiry, pending_recipient_ids, delivered_grace
+
+        try:
+            msg = Message.objects.select_related("media").get(id=message_id)
+        except Message.DoesNotExist:
+            return Response({"detail": "Message not found."}, status=status.HTTP_404_NOT_FOUND)
+        if msg.sender_id != request.user.id:
+            return Response(
+                {"detail": "Only the sender can upload this file again."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if msg.message_type not in MEDIA_MESSAGE_TYPES:
+            return Response(
+                {"detail": "This message has no file."}, status=status.HTTP_400_BAD_REQUEST
+            )
+        if msg.attachment_purged_at is None:
+            return Response(
+                {"detail": "The server still has this file.", "code": "media_available"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if not ConversationParticipant.objects.filter(
+            user=request.user, conversation_id=msg.conversation_id, deleted_at__isnull=True
+        ).exists():
+            return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
+
+        upload = MediaMessageUploadSerializer(
+            data={"file": request.FILES.get("file"), "media_type": msg.message_type}
+        )
+        upload.is_valid(raise_exception=True)
+        uploaded_file = upload.validated_data["file"]
+
+        if not pending_recipient_ids(msg):
+            # Everyone already has it: storing it again would only cost money.
+            return Response(
+                {"detail": "Everyone in this chat already has this file.", "code": "media_delivered"},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        msg.attachment = uploaded_file
+        msg.attachment_size = uploaded_file.size
+        msg.attachment_mime_type = uploaded_file.content_type or msg.attachment_mime_type
+        if not msg.attachment_name:
+            msg.attachment_name = uploaded_file.name
+        msg.attachment_purged_at = None
+        msg.attachment_purge_after = None
+        msg.attachment_expires_at = initial_expiry()
+        # The new file lives on the message; the old upload record is spent.
+        msg.media = None
+        msg.save(update_fields=[
+            "attachment", "attachment_size", "attachment_mime_type", "attachment_name",
+            "attachment_purged_at", "attachment_purge_after", "attachment_expires_at", "media",
+        ])
+
+        data = MessageSerializer(msg, context={"request": request}).data
+        broadcast_attachment_update(msg.conversation_id, msg.id, available=True)
+        return Response(data, status=status.HTTP_200_OK)
 
 
 class MessageStatusUpdateView(APIView):
@@ -3285,6 +3447,8 @@ class MediaDownloadView(APIView):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
+        if media.purged_at is not None:
+            return _media_gone_response(media.purged_at)
         if not media.file:
             return Response(
                 {'detail': 'File not available.'},

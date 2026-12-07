@@ -156,12 +156,19 @@ class MessageSerializer(serializers.ModelSerializer):
     # that look for it, and both stay for compatibility.
     sender_id = serializers.IntegerField(read_only=True)
     reply_to = serializers.SerializerMethodField()
+    # Media retention: whether the server still holds the file, and when it
+    # is due to go, so the app can fetch it in time and, after that, show it
+    # as no longer available instead of failing a download.
+    attachment_available = serializers.SerializerMethodField()
+    attachment_expires_at = serializers.SerializerMethodField()
+    attachment_purged_at = serializers.DateTimeField(read_only=True)
 
     class Meta:
         model = Message
         fields = [
             'id', 'sender', 'sender_id', 'content', 'message_type', 'media_id', 'reply_to',
             'attachment_name', 'attachment_mime_type', 'attachment_size',
+            'attachment_available', 'attachment_expires_at', 'attachment_purged_at',
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
             'reactions', 'is_starred', 'forwarded_from', 'scheduled_for', 'is_scheduled',
@@ -312,9 +319,22 @@ class MessageSerializer(serializers.ModelSerializer):
                 pass
         return None
 
+    def get_attachment_available(self, obj):
+        return obj.has_stored_attachment
+
+    def get_attachment_expires_at(self, obj):
+        from .media_retention import server_expires_at
+        if not obj.has_stored_attachment:
+            return None
+        when = server_expires_at(obj)
+        # Same format as the model's own date fields.
+        return serializers.DateTimeField().to_representation(when) if when else None
+
     def get_download_url(self, obj):
         request = self.context.get('request')
-        if obj.media_id and obj.media and obj.media.status == 'ready':
+        if obj.attachment_purged_at is not None:
+            return None
+        if obj.media_id and obj.media and obj.media.status == 'ready' and obj.media.file:
             path = reverse('media-download', kwargs={'media_id': obj.media_id})
             return request.build_absolute_uri(path) if request else path
         if not obj.attachment:
@@ -411,7 +431,7 @@ class MediaSerializer(serializers.ModelSerializer):
         model = Media
         fields = [
             'id', 'media_type', 'file_name', 'mime_type', 'file_size',
-            'status', 'download_url', 'created_at', 'completed_at',
+            'status', 'download_url', 'created_at', 'completed_at', 'purged_at',
         ]
         read_only_fields = fields
 
