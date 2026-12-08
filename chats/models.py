@@ -277,11 +277,18 @@ class Call(models.Model):
         on_delete=models.CASCADE,
         related_name='calls_made',
     )
+    # 1:1 calls only. A group call has no callee: its people are in
+    # `participants` (CallParticipant), and `caller` is whoever started it.
     callee = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name='calls_received',
+        null=True,
+        blank=True,
     )
+    # Group calls run their media through LiveKit (an SFU); 1:1 calls stay
+    # peer-to-peer over ws/calls/<id>/. See chats/group_calls.py.
+    is_group = models.BooleanField(default=False)
     call_type = models.CharField(max_length=10, choices=CALL_TYPES)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='ringing')
     started_at = models.DateTimeField(auto_now_add=True)
@@ -296,9 +303,24 @@ class Call(models.Model):
         indexes = [
             models.Index(fields=['status', 'started_at'], name='call_status_started_idx'),
         ]
+        constraints = [
+            # A group has at most one call going on: a second "start call"
+            # joins it (enforced under a lock in group_calls; this is the
+            # backstop for any path that skips the lock).
+            models.UniqueConstraint(
+                fields=['conversation'],
+                condition=models.Q(is_group=True, status__in=('ringing', 'active')),
+                name='one_live_group_call_per_chat',
+            ),
+        ]
 
     def __str__(self):
         return f"Call {self.id} ({self.call_type}) — {self.status}"
+
+    @property
+    def room_name(self):
+        """The LiveKit room a group call's media runs in."""
+        return f'call-{self.id}'
 
     @property
     def is_terminal(self):
@@ -326,6 +348,67 @@ class Call(models.Model):
 
         call_id = self.pk
         transaction.on_commit(lambda: log_call_in_chat(call_id))
+
+
+class CallParticipant(models.Model):
+    """One person's part in a group call.
+
+    ringing ──join──> joined ──leave / drop──> left ──join──> joined …
+       │                 └──removed from group──> removed
+       ├──decline──> declined ──(invited again)──> ringing
+       └──ring timeout / call over──> missed
+    """
+
+    STATES = (
+        ('ringing', 'Ringing'),
+        ('joined', 'Joined'),
+        ('left', 'Left'),
+        ('declined', 'Declined'),
+        ('missed', 'Missed'),
+        ('removed', 'Removed'),
+    )
+
+    call = models.ForeignKey(Call, on_delete=models.CASCADE, related_name='participants')
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='call_participations',
+    )
+    invited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+    )
+    state = models.CharField(max_length=10, choices=STATES, default='ringing')
+    invited_at = models.DateTimeField(auto_now_add=True)
+    # When the current ring started (an invite again restarts it).
+    ringing_since = models.DateTimeField(null=True, blank=True)
+    # First join ever: "did this person take part at all".
+    joined_at = models.DateTimeField(null=True, blank=True)
+    # Latest join: a LiveKit "left" older than this is from an earlier
+    # session (device switch, reconnect) and must not drop them.
+    last_joined_at = models.DateTimeField(null=True, blank=True)
+    left_at = models.DateTimeField(null=True, blank=True)
+    # Heartbeat from this person's app (or LiveKit) while joined.
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+    # Time actually spent in the call, summed over rejoins.
+    seconds_in_call = models.PositiveIntegerField(default=0)
+    # LiveKit's id for this person's current media session. A "left"
+    # webhook for any other session (an old device, a replaced connection)
+    # is ignored.
+    livekit_sid = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        unique_together = ('call', 'user')
+        indexes = [
+            models.Index(fields=['user', 'state'], name='callpart_user_state_idx'),
+            models.Index(fields=['state', 'last_seen_at'], name='callpart_state_seen_idx'),
+        ]
+
+    def __str__(self):
+        return f"{self.user_id} in call {self.call_id} — {self.state}"
 
 
 class Report(models.Model):

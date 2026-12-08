@@ -3030,30 +3030,86 @@ from .call_lifecycle import (
     supersede_own_calls,
     touch_heartbeat,
 )
+from . import group_calls
+from .group_calls import GroupCallError
 
 
 def _call_response(call, request, http_status=status.HTTP_200_OK):
     return Response(CallSerializer(call, context={'request': request}).data, status=http_status)
 
 
-def _get_participant_call(user, call_id):
+def _get_participant_call(user, call_id, *, allow_group_members=False):
+    """The call, if [user] is in it. Group calls: anyone who was rung or
+    joined; with [allow_group_members], any current member of the group
+    (joining from the chat's "ongoing call" banner)."""
     try:
         call = Call.objects.select_related(
             'conversation', 'caller', 'callee'
-        ).get(id=call_id)
+        ).prefetch_related('participants__user').get(id=call_id)
     except Call.DoesNotExist:
         return None, Response({'detail': 'Call not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    if user.id not in (call.caller_id, call.callee_id):
+    if call.is_group:
+        allowed = any(p.user_id == user.id for p in call.participants.all()) or (
+            allow_group_members and group_calls.is_group_member(call.conversation_id, user.id)
+        )
+    else:
+        allowed = user.id in (call.caller_id, call.callee_id)
+    if not allowed:
         return None, Response({'detail': 'Not a participant.'}, status=status.HTTP_403_FORBIDDEN)
 
     return call, None
+
+
+def _group_error(request, exc):
+    body = {'detail': exc.detail, 'code': exc.code}
+    if exc.call is not None:
+        body['call'] = CallSerializer(exc.call, context={'request': request}).data
+    return Response(body, status=exc.status)
+
+
+def _group_call_response(call, request, http_status=status.HTTP_200_OK):
+    """The call, plus this person's LiveKit room token."""
+    call = Call.objects.select_related('conversation', 'caller', 'callee').prefetch_related(
+        'participants__user'
+    ).get(id=call.id)
+    data = CallSerializer(call, context={'request': request}).data
+    try:
+        data = {**data, 'livekit': group_calls.token_for(call, request.user)}
+    except GroupCallError:
+        data = {**data, 'livekit': None}
+    return Response(data, status=http_status)
 
 
 class InitiateCallView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        try:
+            is_group = Conversation.objects.filter(
+                id=request.data.get('chat_id'), type='group'
+            ).exists()
+        except Exception:  # not a UUID: let the serializer say so
+            is_group = False
+        if is_group:
+            serializer = InitiateCallSerializer(data=request.data, context={'request': request})
+            serializer.is_valid(raise_exception=True)
+            return self._start_group_call(request, serializer.validated_data)
+        return self._start_direct_call(request)
+
+    def _start_group_call(self, request, data):
+        """Starts the group's call, or joins the one already going (200)."""
+        try:
+            call, created = group_calls.start_group_call(
+                request.user, data['conversation'], data['call_type']
+            )
+        except GroupCallError as exc:
+            return _group_error(request, exc)
+        return _group_call_response(
+            call, request, status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        )
+
+    def _start_direct_call(self, request):
         User = get_user_model()
         with transaction.atomic():
             # One call placement per user at a time: a double tap, or two
@@ -3124,6 +3180,9 @@ class CallRingingView(APIView):
         call, error = _get_participant_call(request.user, call_id)
         if error:
             return error
+        if call.is_group:
+            group_calls.report_ringing(call, request.user)
+            return _call_response(call, request)
         if call.callee_id != request.user.id:
             return Response(
                 {'detail': 'Only the callee can report ringing.'},
@@ -3133,13 +3192,54 @@ class CallRingingView(APIView):
         return _call_response(call, request)
 
 
+class CallPushActionView(APIView):
+    """`POST calls/<id>/push-action/` `{"token", "action": "ringing"|"decline"}`
+
+    Used by the phone's native push handler while the app is closed: it has
+    the wake-up push but no signed-in Dart side, so no JWT. The push carried
+    a signed token bound to this call and callee (utils.make_call_push_token).
+
+    * ringing -> the caller's screen goes "Calling…" -> "Ringing…"
+    * decline -> the call is rejected at once, instead of ringing out
+    """
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+    # Ring window plus slack for a slow tap on "Decline".
+    TOKEN_MAX_AGE = int(RING_TIMEOUT.total_seconds()) + 60
+
+    def post(self, request, call_id):
+        from .utils import read_call_push_token
+
+        user_id = read_call_push_token(
+            request.data.get('token'), call_id, self.TOKEN_MAX_AGE
+        )
+        if user_id is None:
+            return Response({'detail': 'Invalid or expired token.'}, status=status.HTTP_403_FORBIDDEN)
+        user = get_user_model().objects.filter(id=user_id, is_active=True).first()
+        if user is None:
+            return Response({'detail': 'Invalid or expired token.'}, status=status.HTTP_403_FORBIDDEN)
+
+        action = str(request.data.get('action') or '').strip().lower()
+        # The rest of the call code reads request.user.
+        request.user = user
+        if action == 'ringing':
+            return CallRingingView().post(request, call_id)
+        if action == 'decline':
+            return RejectCallView().post(request, call_id)
+        return Response({'detail': 'Unknown action.'}, status=status.HTTP_400_BAD_REQUEST)
+
+
 class AcceptCallView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, call_id):
-        call, error = _get_participant_call(request.user, call_id)
+        call, error = _get_participant_call(request.user, call_id, allow_group_members=True)
         if error:
             return error
+
+        if call.is_group:
+            return _join_group_call(request, call)
 
         if call.callee_id != request.user.id:
             return Response(
@@ -3177,6 +3277,9 @@ class RejectCallView(APIView):
         if error:
             return error
 
+        if call.is_group:
+            return _call_response(group_calls.decline_group_call(call, request.user), request)
+
         if call.callee_id != request.user.id:
             return Response(
                 {'detail': 'Only the callee can reject the call.'},
@@ -3192,6 +3295,9 @@ class CancelCallView(APIView):
         call, error = _get_participant_call(request.user, call_id)
         if error:
             return error
+
+        if call.is_group:
+            return _call_response(group_calls.leave_group_call(call, request.user), request)
 
         if call.caller_id != request.user.id:
             return Response(
@@ -3209,7 +3315,119 @@ class EndCallView(APIView):
         if error:
             return error
 
+        if call.is_group:
+            # Hanging up in a group call: the call goes on for the others.
+            return _call_response(group_calls.leave_group_call(call, request.user), request)
         return _leave_call(request, call)
+
+
+def _join_group_call(request, call):
+    try:
+        call = group_calls.join_group_call(call, request.user)
+    except GroupCallError as exc:
+        return _group_error(request, exc)
+    return _group_call_response(call, request)
+
+
+class JoinCallView(APIView):
+    """`POST calls/<id>/join/` — join a group call: answering the ring, or
+    from the chat's "ongoing call" banner. Returns the call and `livekit`
+    ({url, room, token, identity, expires_in}) to connect with."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id, allow_group_members=True)
+        if error:
+            return error
+        if not call.is_group:
+            return Response(
+                {'detail': 'Use accept/ for a 1:1 call.', 'code': 'not_group_call'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return _join_group_call(request, call)
+
+
+class CallTokenView(APIView):
+    """`POST calls/<id>/token/` — a fresh LiveKit token for someone already
+    in the group call (reconnecting after the old one expired)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        if not call.is_group:
+            return Response({'detail': 'Not a group call.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            return Response(group_calls.token_for(call, request.user))
+        except GroupCallError as exc:
+            return _group_error(request, exc)
+
+
+class CallInviteView(APIView):
+    """`POST calls/<id>/invite/` {"user_ids": [..]} — ring more group
+    members into the call. Only someone in the call can invite."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        if not call.is_group:
+            return Response({'detail': 'Not a group call.'}, status=status.HTTP_400_BAD_REQUEST)
+        raw = request.data.get('user_ids')
+        if not isinstance(raw, list) or not raw:
+            return Response({'detail': 'user_ids must be a non-empty list.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            user_ids = [int(u) for u in raw][:100]
+        except (TypeError, ValueError):
+            return Response({'detail': 'user_ids must be user ids.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rung = group_calls.invite_to_group_call(call, request.user, user_ids)
+        except GroupCallError as exc:
+            return _group_error(request, exc)
+        call.refresh_from_db()
+        data = CallSerializer(call, context={'request': request}).data
+        return Response({**data, 'invited_user_ids': rung})
+
+
+class ChatActiveCallView(APIView):
+    """`GET chats/<chat_id>/active-call/` — the group's ongoing call, for the
+    "Join" banner; `{"call": null}` when there is none."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, chat_id):
+        if not group_calls.is_group_member(chat_id, request.user.id):
+            return Response({'detail': 'Conversation not found.'}, status=status.HTTP_404_NOT_FOUND)
+        expire_stale_calls(user_ids=[request.user.id])
+        call = group_calls.live_group_call(chat_id)
+        if call is None:
+            return Response({'call': None})
+        return Response({'call': CallSerializer(call, context={'request': request}).data})
+
+
+class LiveKitWebhookView(APIView):
+    """`POST calls/livekit/webhook/` — LiveKit's participant / room events.
+    Authenticated by LiveKit's signature over the body, not by a user."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []  # LiveKit's signature is the auth
+
+    def post(self, request):
+        from . import livekit
+
+        body = request.body
+        event = livekit.verify_webhook(body, request.headers.get('Authorization', ''))
+        if event is None:
+            return Response({'detail': 'Bad signature.'}, status=status.HTTP_401_UNAUTHORIZED)
+        result = group_calls.handle_livekit_event(event)
+        return Response({'result': result})
 
 
 def _leave_call(request, call):
@@ -3290,9 +3508,13 @@ class CallHistoryView(generics.ListAPIView):
         user = self.request.user
         expire_stale_calls(user_ids=[user.id])
         call_type = self.request.query_params.get('call_type')
+        from .models import CallParticipant
+        in_group = CallParticipant.objects.filter(user=user).values('call_id')
         qs = Call.objects.filter(
-            models.Q(caller=user) | models.Q(callee=user)
-        ).select_related('conversation', 'caller', 'callee')
+            models.Q(caller=user) | models.Q(callee=user) | models.Q(id__in=in_group)
+        ).select_related('conversation', 'caller', 'callee').prefetch_related(
+            'participants__user'
+        )
 
         if call_type in ('voice', 'video'):
             qs = qs.filter(call_type=call_type)
@@ -3313,6 +3535,12 @@ class CallSignalView(APIView):
         call, error = _get_participant_call(request.user, call_id)
         if error:
             return error
+
+        if call.is_group:
+            return Response(
+                {'detail': 'Group calls connect through LiveKit.', 'code': 'group_call'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if call.status not in ('ringing', 'active'):
             return Response(

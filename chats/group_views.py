@@ -7,6 +7,7 @@ is stored in Django's cache layer (with a persistent fallback to disk via
 the user_preferences pattern) to avoid requiring new DB migrations.
 """
 import json
+import logging
 import os
 import secrets
 import string
@@ -14,6 +15,7 @@ import string
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.response import Response
@@ -22,6 +24,7 @@ from rest_framework.views import APIView
 from .models import Conversation, ConversationParticipant
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Group metadata helpers (cache + disk fallback)
@@ -69,10 +72,14 @@ def _save_group_meta(group_id, data):
     cache.set(_group_cache_key(gid), data, timeout=3600)
     try:
         fpath = _group_file_path(gid)
-        with open(fpath, "w", encoding="utf-8") as f:
+        tmp = f"{fpath}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
+        os.replace(tmp, fpath)  # atomic: never leave a half-written file
     except Exception:
-        pass
+        # The cache copy expires in an hour; without the file the group
+        # loses its name, owner and admins. Make that loud.
+        logger.exception("Could not persist group meta for %s", gid)
 
 
 def _default_group_meta(name, owner_id, description="", require_approval=False, admin_preset="admins", info_visibility="everyone"):
@@ -150,8 +157,15 @@ def _group_response(conversation, meta, request):
     current_uid = request.user.id if (request and hasattr(request, "user") and request.user.is_authenticated) else None
     is_admin = _is_admin(current_uid, meta) if current_uid else False
 
+    gid = str(conversation.id)
     return {
-        "group_id": str(conversation.id),
+        # `group_id` for existing clients; `id`/`conversation_id`/`type`/
+        # `is_group` so the answer reads like an entry of `GET chats/`.
+        "group_id": gid,
+        "id": gid,
+        "conversation_id": gid,
+        "type": "group",
+        "is_group": True,
         "name": meta.get("name", ""),
         "description": meta.get("description", ""),
         "icon": meta.get("icon", ""),
@@ -201,7 +215,35 @@ class CreateGroupView(APIView):
             create_group_invitation,
         )
 
-        valid_members = list(User.objects.filter(id__in=member_ids, is_active=True))
+        # Members may be given by user id (int / numeric string) or exi_id.
+        user_ids, exi_ids = set(), set()
+        for raw in member_ids:
+            if isinstance(raw, bool):
+                continue
+            if isinstance(raw, int):
+                user_ids.add(raw)
+            elif isinstance(raw, str) and raw.strip():
+                value = raw.strip()
+                if value.isdigit():
+                    user_ids.add(int(value))
+                else:
+                    exi_ids.add(value.upper())
+        member_exi_ids = request.data.get("member_exi_ids") or []
+        if isinstance(member_exi_ids, list):
+            exi_ids.update(str(e).strip().upper() for e in member_exi_ids if str(e).strip())
+
+        valid_members = list(
+            User.objects.filter(is_active=True).filter(
+                Q(id__in=user_ids) | Q(exi_id__in=exi_ids)
+            ).exclude(id=request.user.id)
+        ) if (user_ids or exi_ids) else []
+        if not valid_members:
+            # Never create a group that holds only its creator because the
+            # member list didn't resolve: the client would think it worked.
+            return Response(
+                {"detail": "None of the selected members could be found."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         all_candidate_ids = list({u.id for u in valid_members} | {request.user.id})
         if len(all_candidate_ids) > 256:
             return Response({"detail": "Group cannot exceed 256 members."}, status=status.HTTP_400_BAD_REQUEST)
@@ -462,6 +504,9 @@ class GroupMemberRemoveView(APIView):
 
         target.deleted_at = timezone.now()
         target.save(update_fields=["deleted_at"])
+        # Out of the group means out of its call too (and its LiveKit room).
+        from .group_calls import remove_member_from_live_call
+        remove_member_from_live_call(conversation.id, user_id)
         return Response({"detail": "Member removed from group."})
 
 

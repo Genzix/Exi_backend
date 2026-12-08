@@ -21,7 +21,9 @@ class ParticipantUserSerializer(PrivacyMaskedProfileMixin, serializers.ModelSeri
 
     class Meta:
         model = User
-        fields = ['exi_id', 'full_name', 'display_name', 'profile_photo', 'is_online', 'last_seen', 'live_note']
+        # `id` is the stable key clients need to act on a participant
+        # (e.g. `POST groups/` member_ids); `exi_id` may be privacy-masked.
+        fields = ['id', 'exi_id', 'full_name', 'display_name', 'profile_photo', 'is_online', 'last_seen', 'live_note']
 
     def get_live_note(self, obj):
         from accounts.live_notes import get_live_note
@@ -1013,8 +1015,20 @@ class InitiateCallSerializer(serializers.Serializer):
         except ConversationParticipant.DoesNotExist:
             raise serializers.ValidationError({'chat_id': 'Conversation not found.'})
 
+        if participant.conversation.type == 'group':
+            # Who gets rung is decided per member in group_calls; here only
+            # the starter's own permission to call in this chat.
+            from .chat_permissions import get_chat_permissions
+            perms = get_chat_permissions(participant.conversation_id, request.user.id)
+            if not perms.get('calls_enabled', True):
+                raise serializers.ValidationError({'chat_id': 'Calls are disabled for this chat.'})
+            data['conversation'] = participant.conversation
+            data['callee'] = None
+            data['is_group'] = True
+            return data
+
         if participant.conversation.type != 'direct':
-            raise serializers.ValidationError({'chat_id': 'Calls are only supported in direct chats.'})
+            raise serializers.ValidationError({'chat_id': 'Calls are not supported in this chat.'})
 
         callee = participant.conversation.participants.exclude(id=request.user.id).first()
         if not callee:
@@ -1032,11 +1046,12 @@ class InitiateCallSerializer(serializers.Serializer):
         callee_call_prefs = get_section_preferences(callee.id, "calls") or {}
         call_waiting_enabled = callee_call_prefs.get("call_waiting", True)
 
+        from .group_calls import user_busy_in_group_call
         callee_in_call = Call.objects.filter(
-            status__in=['ringing', 'active'],
+            is_group=False, status__in=['ringing', 'active'],
         ).filter(
             models.Q(caller=callee) | models.Q(callee=callee)
-        ).exists()
+        ).exists() or user_busy_in_group_call(callee.id)
 
         if callee_in_call and not call_waiting_enabled:
             raise serializers.ValidationError({'chat_id': 'User is currently on another call.'})
@@ -1058,6 +1073,7 @@ class InitiateCallSerializer(serializers.Serializer):
 
         data['conversation'] = participant.conversation
         data['callee'] = callee
+        data['is_group'] = False
         return data
 
 
@@ -1083,6 +1099,9 @@ class CallSerializer(serializers.ModelSerializer):
     is_silenced = serializers.SerializerMethodField()
     video_quality = serializers.SerializerMethodField()
     low_data_mode = serializers.SerializerMethodField()
+    participants = serializers.SerializerMethodField()
+    group_name = serializers.SerializerMethodField()
+    max_participants = serializers.SerializerMethodField()
 
     class Meta:
         model = Call
@@ -1091,11 +1110,57 @@ class CallSerializer(serializers.ModelSerializer):
             'caller', 'callee', 'started_at', 'answered_at',
             'ended_at', 'duration_seconds', 'signaling_url',
             'is_silenced', 'video_quality', 'low_data_mode',
+            'is_group', 'group_name', 'participants', 'max_participants',
         ]
         read_only_fields = fields
 
+    def _prefs_user_id(self, obj):
+        """Whose call settings apply: the callee's in a 1:1 call; in a group
+        call, the person looking (if known)."""
+        if obj.callee_id:
+            return obj.callee_id
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        return getattr(user, 'id', None)
+
+    def _call_prefs(self, obj):
+        from accounts.user_preferences import get_section_preferences
+        uid = self._prefs_user_id(obj)
+        if uid is None:
+            return {}
+        return get_section_preferences(uid, "calls") or {}
+
+    def get_participants(self, obj):
+        if not obj.is_group:
+            return None
+        rows = obj.participants.all()  # prefetched by callers that list many
+        return [
+            {
+                'user': PublicProfileSerializer(p.user, context=self.context).data,
+                'state': p.state,
+                'invited_by_id': p.invited_by_id,
+                'joined_at': p.joined_at,
+                'left_at': p.left_at,
+                'seconds_in_call': p.seconds_in_call,
+            }
+            for p in sorted(rows, key=lambda p: (p.state != 'joined', p.invited_at))
+        ]
+
+    def get_group_name(self, obj):
+        if not obj.is_group:
+            return None
+        from .group_calls import group_name
+        return group_name(obj.conversation_id)
+
+    def get_max_participants(self, obj):
+        if not obj.is_group:
+            return 2
+        from .group_calls import max_participants
+        return max_participants(obj.call_type)
+
     def get_signaling_url(self, obj):
-        if obj.is_terminal:
+        # Group calls signal through LiveKit, not ws/calls/<id>/.
+        if obj.is_terminal or obj.is_group:
             return None
         request = self.context.get('request')
         if not request:
@@ -1105,22 +1170,19 @@ class CallSerializer(serializers.ModelSerializer):
         return f'{ws_scheme}://{host}/ws/calls/{obj.id}/'
 
     def get_is_silenced(self, obj):
-        from accounts.user_preferences import get_section_preferences
+        # A group call is from a group you're in: never "unknown caller".
+        if obj.is_group:
+            return False
         from accounts.utils import are_contacts
-        callee_call_prefs = get_section_preferences(obj.callee_id, "calls") or {}
-        if callee_call_prefs.get("silence_unknown_callers", False):
+        if self._call_prefs(obj).get("silence_unknown_callers", False):
             return not are_contacts(obj.caller, obj.callee)
         return False
 
     def get_video_quality(self, obj):
-        from accounts.user_preferences import get_section_preferences
-        callee_call_prefs = get_section_preferences(obj.callee_id, "calls") or {}
-        return callee_call_prefs.get("video_quality", "auto")
+        return self._call_prefs(obj).get("video_quality", "auto")
 
     def get_low_data_mode(self, obj):
-        from accounts.user_preferences import get_section_preferences
-        callee_call_prefs = get_section_preferences(obj.callee_id, "calls") or {}
-        return bool(callee_call_prefs.get("low_data_mode", False))
+        return bool(self._call_prefs(obj).get("low_data_mode", False))
 
 
 class ReportSerializer(serializers.ModelSerializer):
