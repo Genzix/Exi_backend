@@ -103,7 +103,7 @@ def expire_stale_calls(user_ids=None, now=None):
     for call_id in list(qs.values_list('id', flat=True)[:500]):
         with transaction.atomic():
             call = (
-                Call.objects.select_for_update()
+                Call.objects.select_for_update(of=('self',))
                 .select_related('caller', 'callee', 'conversation')
                 .filter(id=call_id)
                 .filter(_stale_q(now))
@@ -140,7 +140,7 @@ def supersede_own_calls(user, now=None, exclude_call_id=None):
     now = now or timezone.now()
     fresh = now - timedelta(seconds=30)
     live = (
-        Call.objects.select_for_update()
+        Call.objects.select_for_update(of=('self',))
         .select_related('caller', 'callee', 'conversation')
         .filter(is_group=False, status__in=LIVE_STATUSES)
         .filter(_user_q([user.id]))

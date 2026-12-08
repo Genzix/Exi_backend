@@ -3318,7 +3318,7 @@ class AcceptCallView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
         with transaction.atomic():
-            call = Call.objects.select_for_update().select_related(
+            call = Call.objects.select_for_update(of=('self',)).select_related(
                 'conversation', 'caller', 'callee'
             ).get(id=call.id)
             if call.status == 'ringing' and call.started_at < timezone.now() - RING_TIMEOUT:
@@ -3514,7 +3514,7 @@ def _leave_call(request, call):
     * active                -> ended
     """
     with transaction.atomic():
-        call = Call.objects.select_for_update().select_related(
+        call = Call.objects.select_for_update(of=('self',)).select_related(
             'conversation', 'caller', 'callee'
         ).get(id=call.id)
         if call.is_terminal:

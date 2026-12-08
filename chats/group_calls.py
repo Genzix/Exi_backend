@@ -101,7 +101,7 @@ def participant(call, user_id):
 def _lock_call(call_id):
     from .models import Call
 
-    return Call.objects.select_for_update().select_related('conversation', 'caller').get(id=call_id)
+    return Call.objects.select_for_update(of=('self',)).select_related('conversation', 'caller').get(id=call_id)
 
 
 def _lock_participant(call, user_id):
