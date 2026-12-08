@@ -3133,6 +3133,44 @@ class CallRingingView(APIView):
         return _call_response(call, request)
 
 
+class CallPushActionView(APIView):
+    """`POST calls/<id>/push-action/` `{"token", "action": "ringing"|"decline"}`
+
+    Used by the phone's native push handler while the app is closed: it has
+    the wake-up push but no signed-in Dart side, so no JWT. The push carried
+    a signed token bound to this call and callee (utils.make_call_push_token).
+
+    * ringing -> the caller's screen goes "Calling…" -> "Ringing…"
+    * decline -> the call is rejected at once, instead of ringing out
+    """
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+    # Ring window plus slack for a slow tap on "Decline".
+    TOKEN_MAX_AGE = int(RING_TIMEOUT.total_seconds()) + 60
+
+    def post(self, request, call_id):
+        from .utils import read_call_push_token
+
+        user_id = read_call_push_token(
+            request.data.get('token'), call_id, self.TOKEN_MAX_AGE
+        )
+        if user_id is None:
+            return Response({'detail': 'Invalid or expired token.'}, status=status.HTTP_403_FORBIDDEN)
+        user = get_user_model().objects.filter(id=user_id, is_active=True).first()
+        if user is None:
+            return Response({'detail': 'Invalid or expired token.'}, status=status.HTTP_403_FORBIDDEN)
+
+        action = str(request.data.get('action') or '').strip().lower()
+        # The rest of the call code reads request.user.
+        request.user = user
+        if action == 'ringing':
+            return CallRingingView().post(request, call_id)
+        if action == 'decline':
+            return RejectCallView().post(request, call_id)
+        return Response({'detail': 'Unknown action.'}, status=status.HTTP_400_BAD_REQUEST)
+
+
 class AcceptCallView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 

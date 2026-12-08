@@ -624,3 +624,118 @@ class CallRingingEndpointTests(APITestCase):
         r = self.client.post(f"/api/calls/{call_id}/ringing/")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.data["status"], "ringing")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class ClosedAppCallPushTests(APITestCase):
+    """A callee whose app is closed must still ring: the wake-up push is
+    data-only on Android, and the phone can report ringing / decline from
+    the push itself, with no signed-in session."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from accounts.models import UserDevice
+        from chats.models import Call
+
+        self.Call = Call
+        self.me = _user("pcaller")
+        self.them = _user("pcallee")
+        self.chat = _chat(self.me, self.them)
+        UserDevice.objects.create(
+            user=self.them, device_id="phone-1", platform="android", push_token="fcm-tok"
+        )
+        self.sent = []
+        sa = {"project_id": "exi-test"}
+        patches = [
+            mock.patch("chats.utils._load_firebase_service_account", return_value=sa),
+            mock.patch("chats.utils._get_fcm_v1_access_token", return_value="at"),
+            mock.patch("chats.utils.urllib.request.urlopen", side_effect=self._capture),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+
+    def _capture(self, req, timeout=None):
+        from unittest import mock
+
+        self.sent.append(json.loads(req.data.decode())["message"])
+        return mock.MagicMock()
+
+    def _dial(self):
+        r = self.client.post(
+            "/api/calls/", {"chat_id": str(self.chat.id), "call_type": "voice"}, format="json"
+        )
+        self.assertEqual(r.status_code, 201, r.data)
+        return r.data
+
+    def _incoming(self):
+        return next(m for m in self.sent if m["data"]["type"] == "incoming_call")
+
+    def test_incoming_call_push_is_data_only_for_android(self):
+        call = self._dial()
+        self.assertEqual(call["callee_reachability"], "push")
+        msg = self._incoming()
+        self.assertNotIn("notification", msg)  # else Android never wakes the app
+        self.assertEqual(msg["android"]["priority"], "HIGH")
+        ttl = int(msg["android"]["ttl"].rstrip("s"))
+        self.assertTrue(0 < ttl <= 60)
+        self.assertTrue(msg["data"]["push_token"])
+        self.assertTrue(int(msg["data"]["expires_at"]) > 0)
+        # iOS still gets a visible, time-sensitive alert.
+        aps = msg["apns"]["payload"]["aps"]
+        self.assertEqual(aps["interruption-level"], "time-sensitive")
+        self.assertIn("alert", aps)
+
+    def test_push_action_ringing_needs_no_jwt(self):
+        call = self._dial()
+        token = self._incoming()["data"]["push_token"]
+        self.client.credentials()
+        r = self.client.post(
+            f"/api/calls/{call['id']}/push-action/",
+            {"token": token, "action": "ringing"}, format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["status"], "ringing")
+
+    def test_push_action_decline_rejects_the_call(self):
+        call = self._dial()
+        token = self._incoming()["data"]["push_token"]
+        self.client.credentials()
+        r = self.client.post(
+            f"/api/calls/{call['id']}/push-action/",
+            {"token": token, "action": "decline"}, format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(self.Call.objects.get(id=call["id"]).status, "rejected")
+
+    def test_push_action_rejects_forged_or_foreign_token(self):
+        from chats.utils import make_call_push_token
+
+        call = self._dial()
+        self.client.credentials()
+        url = f"/api/calls/{call['id']}/push-action/"
+        bad = self.client.post(url, {"token": "nope", "action": "decline"}, format="json")
+        self.assertEqual(bad.status_code, 403)
+        # A valid token for the caller can't reject on the callee's behalf
+        # through someone else's call id either.
+        other = self.Call.objects.create(
+            conversation=self.chat, caller=self.me, callee=self.them,
+            call_type="voice", status="ringing",
+        )
+        foreign = make_call_push_token(other, self.them.id)
+        r = self.client.post(url, {"token": foreign, "action": "decline"}, format="json")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.Call.objects.get(id=call["id"]).status, "ringing")
+
+    def test_register_without_token_keeps_existing_push_token(self):
+        from accounts.models import UserDevice
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.them)}")
+        r = self.client.post(
+            "/api/devices/register/",
+            {"device_id": "phone-1", "platform": "android"}, format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(UserDevice.objects.get(device_id="phone-1").push_token, "fcm-tok")

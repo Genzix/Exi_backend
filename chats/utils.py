@@ -645,6 +645,8 @@ def _send_fcm_v1(
     high_priority_call=False,
     collapse_key=None,
     send_notification=True,
+    incoming_call=False,
+    ttl_seconds=None,
 ):
     try:
         access_token = _get_fcm_v1_access_token(service_account)
@@ -657,15 +659,20 @@ def _send_fcm_v1(
     project_id = service_account['project_id']
     endpoint = f'https://fcm.googleapis.com/v1/projects/{project_id}/messages:send'
     sent_count = 0
+    ttl = int(ttl_seconds) if ttl_seconds else (30 if high_priority_call else None)
 
     for token in tokens:
         android_cfg = {'priority': 'HIGH' if high_priority_call else 'NORMAL'}
         if collapse_key:
             android_cfg['collapse_key'] = collapse_key
-        if high_priority_call:
-            android_cfg['ttl'] = '30s'
+        if ttl:
+            android_cfg['ttl'] = f'{max(ttl, 1)}s'
 
         apns_headers = {'apns-priority': '10' if high_priority_call else '5'}
+        if ttl:
+            apns_headers['apns-expiration'] = str(int(time.time()) + max(ttl, 1))
+        if collapse_key:
+            apns_headers['apns-collapse-id'] = collapse_key[:64]
         aps = {'badge': badge_count}
         if send_notification:
             apns_headers['apns-push-type'] = 'alert'
@@ -680,7 +687,17 @@ def _send_fcm_v1(
             'android': android_cfg,
             'apns': {'headers': apns_headers, 'payload': {'aps': aps}},
         }
-        if send_notification and (title or body):
+        if incoming_call:
+            # Android: DATA-ONLY. A `notification` block makes Android show a
+            # plain tray entry itself while the app is closed and never wake
+            # the app, so nothing rings and the caller is stuck on
+            # "Calling…". Data-only + HIGH priority runs the app's
+            # FirebaseMessagingService, which rings and raises the
+            # full-screen call UI. iOS still needs a visible alert here.
+            aps['alert'] = {'title': title, 'body': body}
+            aps['interruption-level'] = 'time-sensitive'
+            aps['category'] = 'INCOMING_CALL'
+        elif send_notification and (title or body):
             message['notification'] = {'title': title, 'body': body}
 
         req = urllib.request.Request(
@@ -724,6 +741,8 @@ def _send_fcm_legacy(
     high_priority_call=False,
     collapse_key=None,
     send_notification=True,
+    incoming_call=False,
+    ttl_seconds=None,
 ):
     payload = {
         'registration_ids': tokens,
@@ -731,7 +750,9 @@ def _send_fcm_legacy(
         'priority': 'high',
         'content_available': True,
     }
-    if send_notification and (title or body):
+    # Incoming calls are data-only so the app's messaging service rings
+    # (see _send_fcm_v1). Google has shut the legacy API down: use v1.
+    if send_notification and (title or body) and not incoming_call:
         payload['notification'] = {
             'title': title,
             'body': body,
@@ -740,8 +761,8 @@ def _send_fcm_legacy(
         }
     if collapse_key:
         payload['collapse_key'] = collapse_key
-    if high_priority_call:
-        payload['time_to_live'] = 30
+    if ttl_seconds or high_priority_call:
+        payload['time_to_live'] = max(int(ttl_seconds or 30), 1)
 
     request = urllib.request.Request(
         'https://fcm.googleapis.com/fcm/send',
@@ -775,12 +796,19 @@ def send_push_to_user(
     high_priority_call=False,
     collapse_key=None,
     send_notification=True,
+    incoming_call=False,
+    ttl_seconds=None,
 ):
     """Send FCM push (HTTP v1 if service account set, else legacy FCM_SERVER_KEY)."""
     service_account = _load_firebase_service_account()
     server_key = (getattr(settings, 'FCM_SERVER_KEY', '') or '').strip()
     if not service_account and not server_key:
-        logger.debug('Neither Firebase service account nor FCM_SERVER_KEY is set; skipping push for user %s', user.id)
+        # Loud (once per 10 min): without this no closed app can ever ring.
+        if cache.add('push_disabled_warned', 1, 600):
+            logger.warning(
+                'Push disabled: set FIREBASE_SERVICE_ACCOUNT_FILE (or _JSON). '
+                'Closed apps cannot ring or receive messages.'
+            )
         return 0
 
     tokens = list(
@@ -808,6 +836,8 @@ def send_push_to_user(
             high_priority_call=high_priority_call,
             collapse_key=collapse_key,
             send_notification=send_notification,
+            incoming_call=incoming_call,
+            ttl_seconds=ttl_seconds,
         )
 
     return _send_fcm_legacy(
@@ -820,6 +850,8 @@ def send_push_to_user(
         high_priority_call=high_priority_call,
         collapse_key=collapse_key,
         send_notification=send_notification,
+        incoming_call=incoming_call,
+        ttl_seconds=ttl_seconds,
     )
 
 
@@ -1009,6 +1041,45 @@ def get_call_audio_config():
     return {**defaults, **{k: v for k, v in configured.items() if k in defaults}}
 
 
+CALL_PUSH_TOKEN_SALT = 'exi.call.push-action'
+
+
+def make_call_push_token(call, user_id):
+    """A short-lived signed token that lets the callee's phone act on [call]
+    straight from the wake-up push ("ringing", "decline") before the app is
+    signed in or even running: the native messaging service has no JWT.
+    Bound to this call and this user; useless for anything else."""
+    from django.core import signing
+
+    return signing.dumps({'c': str(call.id), 'u': int(user_id)}, salt=CALL_PUSH_TOKEN_SALT)
+
+
+def read_call_push_token(token, call_id, max_age):
+    """The user id [token] was issued to for [call_id], or None."""
+    from django.core import signing
+
+    try:
+        data = signing.loads(token or '', salt=CALL_PUSH_TOKEN_SALT, max_age=max_age)
+    except signing.BadSignature:  # includes SignatureExpired
+        return None
+    if str(data.get('c')) != str(call_id):
+        return None
+    return data.get('u')
+
+
+def _ring_seconds_left(call):
+    """How long [call] can still ring: the push is useless after that, so
+    FCM/APNs drop it instead of delivering a dead call to a phone that
+    comes back online late."""
+    from django.utils import timezone
+
+    from .call_lifecycle import RING_TIMEOUT
+
+    started = getattr(call, 'started_at', None) or timezone.now()
+    expires = started + RING_TIMEOUT
+    return expires, max(int((expires - timezone.now()).total_seconds()), 1)
+
+
 def notify_incoming_call(call):
     """Send a high-priority push wakeup to the callee when a call starts ringing."""
     from accounts.user_preferences import is_notifications_muted, get_section_preferences
@@ -1027,12 +1098,17 @@ def notify_incoming_call(call):
     caller_name = _sender_display_name(call.caller)
     call_label = 'video' if call.call_type == 'video' else 'voice'
     badge = get_badge_count(call.callee)
+    expires_at, ttl = _ring_seconds_left(call)
     return send_push_to_user(
         call.callee,
         caller_name,
         f'Incoming {call_label} call',
         data={
             'type': 'incoming_call',
+            # Lets the phone report "ringing" / "decline" with no session.
+            'push_token': make_call_push_token(call, call.callee_id),
+            # Epoch ms: a push that arrives after this is a dead call.
+            'expires_at': str(int(expires_at.timestamp() * 1000)),
             'call_id': str(call.id),
             'call_type': call.call_type,
             'conversation_id': str(call.conversation_id),
@@ -1044,6 +1120,8 @@ def notify_incoming_call(call):
         high_priority_call=True,
         collapse_key=f'call_{call.id}',
         send_notification=True,
+        incoming_call=True,
+        ttl_seconds=ttl,
     )
 
 
