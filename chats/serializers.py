@@ -5,6 +5,7 @@ from django.urls import reverse
 from django.utils import timezone
 from accounts.serializers import PrivacyMaskedProfileMixin, PublicProfileSerializer
 from .models import Conversation, ConversationParticipant, Media, Message, Call, Report, Notification
+from .exi_pops import EXI_POP_INTENSITIES, POP_TYPE_CHOICES
 
 User = get_user_model()
 
@@ -874,20 +875,17 @@ class TimeCapsuleAttachmentSerializer(serializers.Serializer):
 
 class ExiPopAttachmentSerializer(serializers.Serializer):
     """Attachment: EXI Pop interactive ephemeral surprise."""
-    POP_TYPES = (
-        ("confetti", "Confetti Burst"),
-        ("buzz", "Nudge & Buzz"),
-        ("scratch_card", "Scratch Card Reveal"),
-        ("flash", "Flash Pop"),
-        ("fireworks", "Fireworks Display"),
-        ("heartbeat", "Heartbeat Pulse"),
-        ("gift_box", "Gift Box Open"),
-    )
+    POP_TYPES = POP_TYPE_CHOICES
     pop_type = serializers.ChoiceField(choices=POP_TYPES, default="confetti")
     content = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
     effect = serializers.CharField(max_length=50, required=False, default="burst")
     sound = serializers.CharField(max_length=50, required=False, default="pop")
     auto_dismiss_seconds = serializers.IntegerField(required=False, default=5, min_value=0, max_value=60)
+    # How hard it lands, its particle layout and its place in a back-to-back
+    # run — kept so the receiver replays the exact burst the sender saw.
+    intensity = serializers.ChoiceField(choices=EXI_POP_INTENSITIES, required=False, default="classic")
+    seed = serializers.IntegerField(required=False, default=0)
+    combo = serializers.IntegerField(required=False, default=1, min_value=1, max_value=999)
     interactive_data = serializers.DictField(required=False, default=dict)
 
 

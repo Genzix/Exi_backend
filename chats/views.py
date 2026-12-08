@@ -35,6 +35,13 @@ from .serializers import (
     PollVoteSerializer,
     UnifiedAttachmentSerializer,
 )
+from .exi_pops import (
+    EXI_POP_CATEGORIES,
+    EXI_POP_INTENSITIES,
+    POP_TYPE_IDS,
+    catalogue as exi_pop_catalogue,
+    pop_content,
+)
 from .utils import broadcast_attachment_update, broadcast_chat_message, broadcast_message_status
 
 User = get_user_model()
@@ -1387,7 +1394,10 @@ class ChatAttachmentMenuView(APIView):
                 "icon": "sparkles",
                 "category": "interactive",
                 "is_enabled": messages_allowed,
-                "pop_types": ["confetti", "buzz", "scratch_card", "flash", "fireworks", "heartbeat", "gift_box"],
+                "pop_types": list(POP_TYPE_IDS),
+                "pops": exi_pop_catalogue(),
+                "pop_categories": [{"id": c, "name": n} for c, n in EXI_POP_CATEGORIES],
+                "intensities": [{"id": i, "name": n} for i, n in EXI_POP_INTENSITIES],
                 "action_endpoint": f"/api/chats/{chat_id}/attachments/exi-pop/",
             },
             {
@@ -1667,17 +1677,7 @@ class ChatAttachmentSendView(APIView):
             msg = Message.objects.create(
                 conversation_id=chat_id,
                 sender=request.user,
-                content=json.dumps({
-                    "attachment_type": "exi_pop",
-                    "pop_type": pop_data.get("pop_type", "confetti"),
-                    "text": pop_data.get("content", ""),
-                    "effect": pop_data.get("effect", "burst"),
-                    "sound": pop_data.get("sound", "pop"),
-                    "auto_dismiss_seconds": pop_data.get("auto_dismiss_seconds", 5),
-                    "interactive_data": pop_data.get("interactive_data", {}),
-                    "is_opened": False,
-                    "created_at": timezone.now().isoformat(),
-                }),
+                content=json.dumps(pop_content(pop_data, timezone.now().isoformat())),
                 message_type="exi_pop",
                 status="sent",
             )
@@ -2254,6 +2254,9 @@ class ChatExiPopOpenView(APIView):
                     "pop_type": data.get("pop_type", "confetti"),
                     "effect": data.get("effect", "burst"),
                     "sound": data.get("sound", "pop"),
+                    "intensity": data.get("intensity", "classic"),
+                    "seed": data.get("seed", 0),
+                    "combo": data.get("combo", 1),
                     "opened_by": request.user.id,
                     "opened_by_name": getattr(request.user, "display_name", None) or request.user.username,
                 }
@@ -2266,6 +2269,9 @@ class ChatExiPopOpenView(APIView):
             "effect": data.get("effect", "burst"),
             "sound": data.get("sound", "pop"),
             "text": data.get("text", ""),
+            "intensity": data.get("intensity", "classic"),
+            "seed": data.get("seed", 0),
+            "combo": data.get("combo", 1),
             "is_opened": True,
         })
 

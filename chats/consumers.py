@@ -420,6 +420,9 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                     "pop_type": event.get("pop_type", "confetti"),
                     "effect": event.get("effect", "burst"),
                     "sound": event.get("sound", "pop"),
+                    "intensity": event.get("intensity", "classic"),
+                    "seed": event.get("seed", 0),
+                    "combo": event.get("combo", 1),
                 },
                 cls=DjangoJSONEncoder,
             )
@@ -674,20 +677,17 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 status="scheduled",
             )
         elif att_type in ("exi_pop", "pop"):
+            from .exi_pops import pop_content
+            from .serializers import ExiPopAttachmentSerializer
+
+            pop_ser = ExiPopAttachmentSerializer(data=att_payload.get("exi_pop") or att_payload)
+            if not pop_ser.is_valid():
+                logging.getLogger(__name__).warning("Rejected EXI Pop over WebSocket: %s", pop_ser.errors)
+                return None
             msg = Message.objects.create(
                 conversation_id=conversation_id,
                 sender_id=user_id,
-                content=json.dumps({
-                    "attachment_type": "exi_pop",
-                    "pop_type": att_payload.get("pop_type", "confetti"),
-                    "text": att_payload.get("content", ""),
-                    "effect": att_payload.get("effect", "burst"),
-                    "sound": att_payload.get("sound", "pop"),
-                    "auto_dismiss_seconds": int(att_payload.get("auto_dismiss_seconds", 5)),
-                    "interactive_data": att_payload.get("interactive_data", {}),
-                    "is_opened": False,
-                    "created_at": timezone.now().isoformat(),
-                }),
+                content=json.dumps(pop_content(pop_ser.validated_data, timezone.now().isoformat())),
                 message_type="exi_pop",
                 status="sent",
             )
@@ -799,6 +799,9 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 "pop_type": data.get("pop_type", "confetti"),
                 "effect": data.get("effect", "burst"),
                 "sound": data.get("sound", "pop"),
+                "intensity": data.get("intensity", "classic"),
+                "seed": data.get("seed", 0),
+                "combo": data.get("combo", 1),
             }
         except Exception:
             return None
