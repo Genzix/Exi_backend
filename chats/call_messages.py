@@ -18,6 +18,10 @@ choose it. It sends the facts in `call_log` (see `call_log_payload`) and
 each client words them. `content` holds a plain fallback line for clients
 that don't know `call` yet.
 
+Group calls: one log per call, sent by whoever started it. `call_log`
+also carries `participants` (who joined / missed / declined), so each member
+words their own bubble; only members who never answered get it as unread.
+
 Push: a missed call already gets its own "Missed call" notification
 (`notify_missed_call`), so writing the log sends no second push. It only
 updates the socket, the inbox and unread counts.
@@ -45,8 +49,27 @@ def call_outcome(call):
     return 'missed'
 
 
+def _group_rows(call):
+    from .models import CallParticipant
+
+    return list(
+        CallParticipant.objects.filter(call_id=call.id).values_list('user_id', 'state', 'joined_at')
+    )
+
+
 def call_log_payload(call):
     """The facts a client needs to draw the call's bubble and call back."""
+    group = None
+    if call.is_group:
+        rows = _group_rows(call)
+        group = {
+            'is_group': True,
+            'joined_count': sum(1 for _, _, joined_at in rows if joined_at),
+            'participants': [
+                {'user_id': uid, 'state': st, 'joined': joined_at is not None}
+                for uid, st, joined_at in rows
+            ],
+        }
     return {
         'call_id': str(call.id),
         'call_type': call.call_type,
@@ -58,12 +81,20 @@ def call_log_payload(call):
         'started_at': call.started_at.isoformat() if call.started_at else None,
         'answered_at': call.answered_at.isoformat() if call.answered_at else None,
         'ended_at': call.ended_at.isoformat() if call.ended_at else None,
+        'is_group': bool(call.is_group),
+        **(group or {}),
     }
 
 
 def _fallback_text(call):
     kind = 'video' if call.call_type == 'video' else 'voice'
     outcome = call_outcome(call)
+    if call.is_group:
+        if outcome == 'answered':
+            mins, secs = divmod(call.duration_seconds or 0, 60)
+            joined = sum(1 for _, _, joined_at in _group_rows(call) if joined_at)
+            return f'📞 Group {kind} call · {joined} joined · {mins}:{secs:02d}'
+        return f'📞 Missed group {kind} call'
     if outcome == 'answered':
         secs = call.duration_seconds or 0
         mins, secs = divmod(secs, 60)
@@ -99,8 +130,15 @@ def _log_call(call_id):
         return existing
 
     # A missed call is news for the callee: it counts as unread. Anything
-    # they took part in (answered, or declined themselves) is not.
-    missed = call_outcome(call) == 'missed'
+    # they took part in (answered, or declined themselves) is not. In a group
+    # call that is decided per member: unread for those who were rung and
+    # never answered.
+    if call.is_group:
+        missed_ids = [uid for uid, st, joined_at in _group_rows(call)
+                      if st == 'missed' and joined_at is None]
+    else:
+        missed_ids = [call.callee_id] if call_outcome(call) == 'missed' else []
+    missed = bool(missed_ids)
     try:
         with transaction.atomic():
             msg = Message.objects.create(
@@ -117,18 +155,25 @@ def _log_call(call_id):
 
     Conversation.objects.filter(id=call.conversation_id).update(updated_at=timezone.now())
     # The thread comes back for anyone who had deleted it, like any message.
-    ConversationParticipant.objects.filter(
-        conversation_id=call.conversation_id
-    ).exclude(user_id=call.caller_id).update(
-        deleted_at=None,
-        **({'unread_count': F('unread_count') + 1} if missed else {}),
-    )
+    if call.is_group:
+        # In a group, deleted_at means "no longer a member": leave it alone.
+        ConversationParticipant.objects.filter(
+            conversation_id=call.conversation_id, user_id__in=missed_ids,
+            deleted_at__isnull=True,
+        ).update(unread_count=F('unread_count') + 1)
+    else:
+        ConversationParticipant.objects.filter(
+            conversation_id=call.conversation_id
+        ).exclude(user_id=call.caller_id).update(
+            deleted_at=None,
+            **({'unread_count': F('unread_count') + 1} if missed else {}),
+        )
 
-    _announce(msg, call, missed)
+    _announce(msg, call, missed_ids)
     return msg
 
 
-def _announce(msg, call, missed):
+def _announce(msg, call, missed_ids):
     """Socket + inbox, no push (see module docstring)."""
     from asgiref.sync import async_to_sync
     from channels.layers import get_channel_layer
@@ -146,14 +191,25 @@ def _announce(msg, call, missed):
     except Exception:
         logger.exception('chat socket broadcast failed for call log %s', msg.pk)
 
-    for user_id in (call.caller_id, call.callee_id):
+    from django.contrib.auth import get_user_model
+    from .models import ConversationParticipant
+
+    if call.is_group:
+        inbox = list(
+            ConversationParticipant.objects.filter(
+                conversation_id=call.conversation_id, deleted_at__isnull=True
+            ).values_list('user_id', flat=True)
+        )
+    else:
+        inbox = [call.caller_id, call.callee_id]
+    for user_id in inbox:
         try:
             broadcast_chat_activity(user_id, call.conversation_id, msg)
         except Exception:
             logger.exception('inbox update failed for call log %s', msg.pk)
 
-    if missed:
+    for user in get_user_model().objects.filter(id__in=missed_ids):
         try:
-            broadcast_badge_update(call.callee_id, get_badge_count(call.callee))
+            broadcast_badge_update(user.id, get_badge_count(user))
         except Exception:
             logger.exception('badge update failed for call log %s', msg.pk)

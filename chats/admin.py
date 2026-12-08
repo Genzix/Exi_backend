@@ -3,6 +3,7 @@ from django.contrib import admin
 from .models import (
     AttachmentDownload,
     Call,
+    CallParticipant,
     Conversation,
     ConversationParticipant,
     Media,
@@ -49,11 +50,20 @@ class ReportAdmin(admin.ModelAdmin):
     readonly_fields = ('created_at',)
 
 
+class CallParticipantInline(admin.TabularInline):
+    model = CallParticipant
+    extra = 0
+    raw_id_fields = ('user', 'invited_by')
+    readonly_fields = ('invited_at', 'joined_at', 'last_joined_at', 'left_at',
+                       'last_seen_at', 'seconds_in_call', 'livekit_sid')
+
+
 @admin.register(Call)
 class CallAdmin(admin.ModelAdmin):
-    list_display = ('id', 'call_type', 'status', 'caller', 'callee', 'started_at', 'duration_seconds')
-    list_filter = ('call_type', 'status')
+    list_display = ('id', 'call_type', 'is_group', 'status', 'caller', 'callee', 'started_at', 'duration_seconds')
+    list_filter = ('call_type', 'is_group', 'status')
     raw_id_fields = ('conversation', 'caller', 'callee')
+    inlines = [CallParticipantInline]
 
 
 @admin.register(Message)

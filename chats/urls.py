@@ -71,6 +71,12 @@ from .views import (
     CallSignalView,
     CallHeartbeatView,
     CallRingingView,
+    CallPushActionView,
+    JoinCallView,
+    CallTokenView,
+    CallInviteView,
+    ChatActiveCallView,
+    LiveKitWebhookView,
     IceServersView,
     NotificationListView,
     NotificationBadgeView,
@@ -266,6 +272,7 @@ urlpatterns = [
     path("calls/ice-servers/", IceServersView.as_view()),
     path("calls/", InitiateCallView.as_view()),
     path("calls/history/", CallHistoryView.as_view()),
+    path("calls/livekit/webhook/", LiveKitWebhookView.as_view()),
     path("calls/<uuid:call_id>/", CallDetailView.as_view()),
     path("calls/<uuid:call_id>/accept/", AcceptCallView.as_view()),
     path("calls/<uuid:call_id>/reject/", RejectCallView.as_view()),
@@ -274,6 +281,12 @@ urlpatterns = [
     path("calls/<uuid:call_id>/signal/", CallSignalView.as_view()),
     path("calls/<uuid:call_id>/heartbeat/", CallHeartbeatView.as_view()),
     path("calls/<uuid:call_id>/ringing/", CallRingingView.as_view()),
+    path("calls/<uuid:call_id>/push-action/", CallPushActionView.as_view()),
+    # Group calls (LiveKit)
+    path("calls/<uuid:call_id>/join/", JoinCallView.as_view()),
+    path("calls/<uuid:call_id>/token/", CallTokenView.as_view()),
+    path("calls/<uuid:call_id>/invite/", CallInviteView.as_view()),
+    path("chats/<uuid:chat_id>/active-call/", ChatActiveCallView.as_view()),
 
     # Group Chat
     path("groups/", CreateGroupView.as_view()),

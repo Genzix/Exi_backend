@@ -46,7 +46,6 @@ def register_or_update_device(user, request, data=None):
     defaults = {
         'device_name': data.get('device_name', ''),
         'platform': data.get('platform', 'unknown'),
-        'push_token': data.get('push_token', ''),
         'app_version': data.get('app_version', ''),
         'ip_address': get_client_ip(request),
         'user_agent': request.META.get('HTTP_USER_AGENT', '')[:512],
@@ -54,11 +53,21 @@ def register_or_update_device(user, request, data=None):
         'last_active': timezone.now(),
     }
 
+    # Only touch the push token when the client sent one: a login or
+    # re-register that leaves it out must not silently stop calls ringing.
+    push_token = data.get('push_token')
+    if push_token is not None:
+        defaults['push_token'] = push_token
+
     device, _ = UserDevice.objects.update_or_create(
         user=user,
         device_id=device_id,
         defaults=defaults,
     )
+    if push_token:
+        # One phone, one account: after a log-out / log-in as someone else
+        # the old account must not keep ringing this phone.
+        UserDevice.objects.filter(push_token=push_token).exclude(pk=device.pk).update(push_token='')
     return device
 
 

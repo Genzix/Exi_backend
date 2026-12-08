@@ -371,6 +371,22 @@ CALL_AUDIO = {
     'max_average_bitrate': max(6000, min(510000, int(os.environ.get('CALL_AUDIO_MAX_BITRATE', '32000')))),
 }
 
+# Group calls: media runs through LiveKit (an SFU), self-hosted or LiveKit
+# Cloud. Django only decides who may join and hands out short-lived room
+# tokens; LiveKit reports joins/leaves back to POST /api/calls/livekit/webhook/
+# (point the LiveKit server's webhook at that URL, signed with this key).
+#   LIVEKIT_URL: what apps connect to, e.g. wss://exi-xxxx.livekit.cloud
+#   LIVEKIT_API_URL: the server API, if different (default: LIVEKIT_URL
+#   with wss:// -> https://).
+# Leave LIVEKIT_URL empty and group calls answer 503; 1:1 calls don't need it.
+LIVEKIT_URL = os.environ.get('LIVEKIT_URL', '').strip()
+LIVEKIT_API_URL = os.environ.get('LIVEKIT_API_URL', '').strip()
+LIVEKIT_API_KEY = os.environ.get('LIVEKIT_API_KEY', '').strip()
+LIVEKIT_API_SECRET = os.environ.get('LIVEKIT_API_SECRET', '').strip()
+LIVEKIT_TOKEN_TTL = int(os.environ.get('LIVEKIT_TOKEN_TTL', '600'))
+GROUP_CALL_MAX_VIDEO = int(os.environ.get('GROUP_CALL_MAX_VIDEO', '16'))
+GROUP_CALL_MAX_VOICE = int(os.environ.get('GROUP_CALL_MAX_VOICE', '32'))
+
 # FCM push configuration: supports FCM HTTP v1 (service account) and legacy FCM_SERVER_KEY
 FCM_SERVER_KEY = os.environ.get('FCM_SERVER_KEY', '').strip()
 FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '').strip()

@@ -945,6 +945,14 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         for call in calls:
             delivered.append(_serialize_call(call))
             mark_call_ringing(call)
+
+        from django.contrib.auth import get_user_model
+        from .group_calls import pending_rings, report_ringing
+
+        user = get_user_model().objects.get(id=user_id)
+        for call in pending_rings(user_id):
+            delivered.append(_serialize_call(call))
+            report_ringing(call, user)
         return delivered
 
     async def inbox_event(self, event):

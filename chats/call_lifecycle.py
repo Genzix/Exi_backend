@@ -18,6 +18,9 @@ This module decides when a live row is really dead and closes it:
 
 It runs lazily (before a call is placed, on call detail / history) and from
 `manage.py expire_stale_calls` for a cron, so no background worker is needed.
+
+Group calls are the same idea per person (chats/group_calls.py): the 1:1
+rules above only ever touch `is_group=False` rows.
 """
 from datetime import timedelta
 
@@ -89,8 +92,10 @@ def expire_stale_calls(user_ids=None, now=None):
     """
     from .models import Call
 
+    from .group_calls import expire_stale_group_calls
+
     now = now or timezone.now()
-    qs = Call.objects.filter(status__in=LIVE_STATUSES).filter(_stale_q(now))
+    qs = Call.objects.filter(is_group=False, status__in=LIVE_STATUSES).filter(_stale_q(now))
     if user_ids is not None:
         qs = qs.filter(_user_q(list(user_ids)))
 
@@ -108,10 +113,10 @@ def expire_stale_calls(user_ids=None, now=None):
                 continue
             close_call(call, 'missed' if call.status == 'ringing' else 'ended')
             closed += 1
-    return closed
+    return closed + expire_stale_group_calls(user_ids=user_ids, now=now)
 
 
-def supersede_own_calls(user, now=None):
+def supersede_own_calls(user, now=None, exclude_call_id=None):
     """[user] is placing a new call, so their own leftover calls are orphans.
 
     The app only lets you place a call when you are not in one, so a live
@@ -124,7 +129,12 @@ def supersede_own_calls(user, now=None):
 
     What is left is an active call with a fresh heartbeat: the person really
     is talking on another device. Returns that call, or None.
+
+    Group calls get the same treatment per person (they leave the call, it
+    goes on for the others); [exclude_call_id] is the group call they are
+    joining right now.
     """
+    from .group_calls import supersede_group_participation
     from .models import Call
 
     now = now or timezone.now()
@@ -132,7 +142,7 @@ def supersede_own_calls(user, now=None):
     live = (
         Call.objects.select_for_update()
         .select_related('caller', 'callee', 'conversation')
-        .filter(status__in=LIVE_STATUSES)
+        .filter(is_group=False, status__in=LIVE_STATUSES)
         .filter(_user_q([user.id]))
     )
     still_live = None
@@ -145,16 +155,20 @@ def supersede_own_calls(user, now=None):
             still_live = call
             continue
         close_call(call, 'ended')
-    return still_live
+    in_group = supersede_group_participation(user, now, exclude_call_id=exclude_call_id)
+    return still_live or in_group
 
 
 def touch_heartbeat(call_id, user_id=None, now=None):
     """Mark live call [call_id] as still in use. Cheap: at most one UPDATE
     every HEARTBEAT_WRITE_EVERY, and none for calls that aren't live."""
+    from .group_calls import touch_participant
     from .models import Call
 
     now = now or timezone.now()
-    qs = Call.objects.filter(id=call_id, status__in=LIVE_STATUSES).filter(
+    if user_id is not None and touch_participant(call_id, user_id, now):
+        return 1
+    qs = Call.objects.filter(id=call_id, is_group=False, status__in=LIVE_STATUSES).filter(
         models.Q(last_heartbeat_at__isnull=True)
         | models.Q(last_heartbeat_at__lt=now - HEARTBEAT_WRITE_EVERY)
     )
