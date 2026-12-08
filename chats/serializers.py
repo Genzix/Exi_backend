@@ -23,23 +23,38 @@ class ParticipantUserSerializer(PrivacyMaskedProfileMixin, serializers.ModelSeri
         model = User
         # `id` is the stable key clients need to act on a participant
         # (e.g. `POST groups/` member_ids); `exi_id` may be privacy-masked.
-        fields = ['id', 'exi_id', 'full_name', 'display_name', 'profile_photo', 'is_online', 'last_seen', 'live_note']
+        fields = ['id', 'exi_id', 'full_name', 'display_name', 'profile_photo', 'profile_photo_thumb', 'is_online', 'last_seen', 'live_note']
 
     def get_live_note(self, obj):
         from accounts.live_notes import get_live_note
         return get_live_note(obj.id)
 
 
+def sender_display_name(user):
+    if user is None:
+        return ''
+    return (
+        getattr(user, 'display_name', '')
+        or getattr(user, 'full_name', '')
+        or user.username
+    )
+
+
 class MessagePreviewSerializer(serializers.ModelSerializer):
     # A call as the chat list's last line: worded per side by the client.
     call_log = serializers.SerializerMethodField()
+    # Who said it, so a group's row can read "Priya: see you there".
+    sender_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
         fields = [
             'id', 'content', 'message_type', 'attachment_name',
-            'status', 'created_at', 'sender_id', 'call_log'
+            'status', 'created_at', 'sender_id', 'sender_name', 'call_log'
         ]
+
+    def get_sender_name(self, obj):
+        return sender_display_name(obj.sender)
 
     def get_call_log(self, obj):
         if obj.message_type != 'call' or not obj.call_id:
@@ -77,6 +92,8 @@ class RecentConversationSerializer(serializers.ModelSerializer):
     disappearing_duration = serializers.IntegerField(source='conversation.disappearing_duration', read_only=True, allow_null=True)
     
     participants = serializers.SerializerMethodField()
+    # Everyone in the conversation, you included (`participants` leaves you out).
+    member_count = serializers.SerializerMethodField()
     last_message = serializers.SerializerMethodField()
     permissions = serializers.SerializerMethodField()
     name = serializers.SerializerMethodField()
@@ -96,6 +113,7 @@ class RecentConversationSerializer(serializers.ModelSerializer):
             'updated_at', 
             'disappearing_duration',
             'participants', 
+            'member_count',
             'last_message',
             'permissions',
         ]
@@ -124,11 +142,24 @@ class RecentConversationSerializer(serializers.ModelSerializer):
         uid = getattr(obj, 'user_id', None)
         return get_chat_permissions_display(cid, uid)
 
+    def _active_users(self, obj):
+        # Members who left a group keep their participant row (deleted_at
+        # set); they are no longer in it. One query per conversation.
+        cache = self.context.setdefault('_active_users', {})
+        if obj.conversation_id not in cache:
+            rows = ConversationParticipant.objects.filter(
+                conversation_id=obj.conversation_id, deleted_at__isnull=True,
+            ).select_related('user').order_by('joined_at')
+            cache[obj.conversation_id] = [r.user for r in rows]
+        return cache[obj.conversation_id]
+
     def get_participants(self, obj):
-        # In a real app, you'd want to use prefetch_related and avoid queries in loop.
-        # This gets all participants EXCEPT the current user
-        users = obj.conversation.participants.exclude(id=obj.user_id)
+        # Everyone but the viewer.
+        users = [u for u in self._active_users(obj) if u.id != obj.user_id]
         return ParticipantUserSerializer(users, many=True, context=self.context).data
+
+    def get_member_count(self, obj):
+        return len(self._active_users(obj))
 
     def get_last_message(self, obj):
         from django.utils import timezone
@@ -145,7 +176,7 @@ class RecentConversationSerializer(serializers.ModelSerializer):
         qs = qs.exclude(Exists(MessageClearance.objects.filter(
             message_id=OuterRef('pk'), user_id=obj.user_id, message_hidden=True,
         )))
-        msg = qs.order_by('-created_at').first()
+        msg = qs.select_related('sender').order_by('-created_at').first()
         if msg:
             return MessagePreviewSerializer(msg).data
         return None
@@ -161,8 +192,19 @@ class MessageReactionSerializer(serializers.ModelSerializer):
         fields = ['user', 'username', 'reaction', 'created_at']
 
 
+class MessageSenderSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerializer):
+    """Who wrote a message: enough for a group bubble's name and face."""
+
+    class Meta:
+        model = User
+        fields = ['id', 'display_name', 'full_name', 'profile_photo', 'profile_photo_thumb']
+
+
 class MessageSerializer(serializers.ModelSerializer):
     download_url = serializers.SerializerMethodField()
+    # `sender` stays the bare id; these say who that is, for group threads.
+    sender_name = serializers.SerializerMethodField()
+    sender_profile = serializers.SerializerMethodField()
     media_id = serializers.UUIDField(source='media.id', read_only=True, allow_null=True)
     reactions = MessageReactionSerializer(many=True, read_only=True)
     is_starred = serializers.SerializerMethodField()
@@ -191,7 +233,8 @@ class MessageSerializer(serializers.ModelSerializer):
     class Meta:
         model = Message
         fields = [
-            'id', 'sender', 'sender_id', 'content', 'message_type', 'media_id', 'reply_to',
+            'id', 'sender', 'sender_id', 'sender_name', 'sender_profile',
+            'content', 'message_type', 'media_id', 'reply_to',
             'attachment_name', 'attachment_mime_type', 'attachment_size',
             'attachment_available', 'attachment_expires_at', 'attachment_purged_at',
             'attachment_cleared', 'attachment_thumbnail',
@@ -397,6 +440,20 @@ class MessageSerializer(serializers.ModelSerializer):
             return None
         path = reverse('message-attachment-download', kwargs={'message_id': obj.id})
         return request.build_absolute_uri(path) if request else path
+
+    def get_sender_name(self, obj):
+        return sender_display_name(obj.sender)
+
+    def get_sender_profile(self, obj):
+        if obj.sender_id is None:
+            return None
+        # One payload per sender for a whole page of messages.
+        cache = self.context.setdefault('_sender_profiles', {})
+        if obj.sender_id not in cache:
+            cache[obj.sender_id] = MessageSenderSerializer(
+                obj.sender, context=self.context
+            ).data
+        return cache[obj.sender_id]
 
     def get_is_starred(self, obj):
         request = self.context.get('request')
@@ -1034,7 +1091,7 @@ class ConversationDetailSerializer(RecentConversationSerializer):
 
         messages = (
             visible_messages(obj)
-            .select_related('media')
+            .select_related('media', 'sender')
             .prefetch_related('reactions')
             .order_by('-created_at', '-id')[:DEFAULT_PAGE_SIZE]
         )

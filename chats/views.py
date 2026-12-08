@@ -729,7 +729,7 @@ class MessageListView(generics.ListAPIView):
         participant = self._participant()
         if participant is None:
             return Message.objects.none()
-        return visible_messages(participant).select_related('media').prefetch_related(
+        return visible_messages(participant).select_related('media', 'sender').prefetch_related(
             'reactions'
         )
 

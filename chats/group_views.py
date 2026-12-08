@@ -385,12 +385,21 @@ class GroupMembersView(APIView):
             conversation=conversation, deleted_at__isnull=True
         ).select_related("user").order_by("joined_at")
 
+        from .serializers import MessageSenderSerializer
+
+        # Photos follow each member's privacy settings, as everywhere else.
+        ctx = {"request": request}
         members = []
         for p in participants:
+            face = MessageSenderSerializer(p.user, context=ctx).data
             members.append({
+                "id": p.user_id,
                 "user_id": p.user_id,
+                "is_me": p.user_id == request.user.id,
                 "exi_id": p.user.exi_id,
                 "display_name": p.user.display_name or p.user.full_name or p.user.username,
+                "profile_photo": face.get("profile_photo"),
+                "profile_photo_thumb": face.get("profile_photo_thumb"),
                 "is_online": p.user.is_online,
                 "is_admin": p.user_id in admin_ids or p.user_id == meta.get("owner_id"),
                 "is_owner": p.user_id == meta.get("owner_id"),
@@ -1177,7 +1186,9 @@ class FavoriteChatsView(APIView):
         from .serializers import RecentConversationSerializer
         return Response({
             "count": participants.count(),
-            "favorites": RecentConversationSerializer(participants, many=True).data,
+            "favorites": RecentConversationSerializer(
+                participants, many=True, context={"request": request}
+            ).data,
         })
 
 

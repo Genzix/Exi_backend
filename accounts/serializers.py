@@ -134,6 +134,9 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
     """Hides online status, last seen, photo, exi_id, and bio per the profile owner's settings."""
 
     profile_photo = serializers.SerializerMethodField()
+    # 256 px copy of the photo for lists (chat rows, group clusters); null
+    # exactly when profile_photo is.
+    profile_photo_thumb = serializers.SerializerMethodField()
     is_online = serializers.SerializerMethodField()
     last_seen = serializers.SerializerMethodField()
     exi_id = serializers.SerializerMethodField()
@@ -157,6 +160,13 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
         request = self.context.get("request")
         url = obj.profile_photo.url
         return request.build_absolute_uri(url) if request else url
+
+    def get_profile_photo_thumb(self, obj):
+        if not obj.profile_photo or not self._visible(obj)["profile_photo"]:
+            return None
+        from .avatar_thumbs import thumb_url
+
+        return thumb_url(obj.profile_photo, self.context.get("request"))
 
     def get_is_online(self, obj):
         return obj.is_online if self._visible(obj)["online_status"] else None
@@ -191,6 +201,7 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
             "display_name",
             "full_name",
             "profile_photo",
+            "profile_photo_thumb",
             "exi_id",
             "is_online",
             "last_seen",
