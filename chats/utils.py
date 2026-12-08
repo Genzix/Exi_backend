@@ -811,14 +811,11 @@ def send_push_to_user(
             )
         return 0
 
-    tokens = list(
-        UserDevice.objects.filter(
-            user=user,
-            is_active=True,
-        )
-        .exclude(push_token='')
-        .values_list('push_token', flat=True)
-    )
+    devices = UserDevice.objects.filter(user=user, is_active=True).exclude(push_token='')
+    if incoming_call:
+        # Rung by a VoIP push instead (see _send_voip_call).
+        devices = devices.exclude(platform='ios', voip_token__gt='')
+    tokens = list(devices.values_list('push_token', flat=True))
     if not tokens:
         return 0
 
@@ -1080,6 +1077,31 @@ def _ring_seconds_left(call):
     return expires, max(int((expires - timezone.now()).total_seconds()), 1)
 
 
+# VoIP pushes iPhones show as a call. Anything else would break Apple's
+# "every VoIP push is a CallKit call" rule (see chats/apns.py).
+VOIP_END_EVENTS = ('call_cancelled', 'call_missed')
+
+
+def _voip_devices(user):
+    return list(
+        UserDevice.objects.filter(user=user, is_active=True, platform='ios').exclude(voip_token='')
+    )
+
+
+def _send_voip_call(call, recipient, data, expires_at=None):
+    from . import apns
+
+    devices = _voip_devices(recipient)
+    if not devices:
+        return 0
+    return apns.send_voip(
+        devices,
+        {'aps': {}, **data},
+        expires_at=expires_at.timestamp() if expires_at else None,
+        collapse_id=f'call_{call.id}',
+    )
+
+
 def notify_incoming_call(call):
     """Send a high-priority push wakeup to the callee when a call starts ringing."""
     from accounts.user_preferences import is_notifications_muted, get_section_preferences
@@ -1099,23 +1121,24 @@ def notify_incoming_call(call):
     call_label = 'video' if call.call_type == 'video' else 'voice'
     badge = get_badge_count(call.callee)
     expires_at, ttl = _ring_seconds_left(call)
-    return send_push_to_user(
+    data = {
+        'type': 'incoming_call',
+        # Lets the phone report "ringing" / "decline" with no session.
+        'push_token': make_call_push_token(call, call.callee_id),
+        # Epoch ms: a push that arrives after this is a dead call.
+        'expires_at': str(int(expires_at.timestamp() * 1000)),
+        'call_id': str(call.id),
+        'call_type': call.call_type,
+        'conversation_id': str(call.conversation_id),
+        'caller_id': str(call.caller_id),
+        'caller_name': caller_name,
+        'status': call.status,
+    }
+    sent = send_push_to_user(
         call.callee,
         caller_name,
         f'Incoming {call_label} call',
-        data={
-            'type': 'incoming_call',
-            # Lets the phone report "ringing" / "decline" with no session.
-            'push_token': make_call_push_token(call, call.callee_id),
-            # Epoch ms: a push that arrives after this is a dead call.
-            'expires_at': str(int(expires_at.timestamp() * 1000)),
-            'call_id': str(call.id),
-            'call_type': call.call_type,
-            'conversation_id': str(call.conversation_id),
-            'caller_id': str(call.caller_id),
-            'caller_name': caller_name,
-            'status': call.status,
-        },
+        data=data,
         badge_count=badge,
         high_priority_call=True,
         collapse_key=f'call_{call.id}',
@@ -1123,6 +1146,11 @@ def notify_incoming_call(call):
         incoming_call=True,
         ttl_seconds=ttl,
     )
+    try:
+        sent += _send_voip_call(call, call.callee, data, expires_at)
+    except Exception:
+        logger.exception('VoIP push for call %s failed', call.id)
+    return sent
 
 
 def notify_call_status_push(call, event_type):
@@ -1131,17 +1159,25 @@ def notify_call_status_push(call, event_type):
     if not prefs.push_notifications_enabled:
         return 0
 
+    data = {
+        'type': event_type,
+        'call_id': str(call.id),
+        'call_type': call.call_type,
+        'conversation_id': str(call.conversation_id),
+        'status': call.status,
+    }
+    if event_type in VOIP_END_EVENTS:
+        # Stops CallKit ringing on a closed iPhone.
+        try:
+            _send_voip_call(call, call.callee, data)
+        except Exception:
+            logger.exception('VoIP end push for call %s failed', call.id)
+
     return send_push_to_user(
         call.callee,
         '',
         '',
-        data={
-            'type': event_type,
-            'call_id': str(call.id),
-            'call_type': call.call_type,
-            'conversation_id': str(call.conversation_id),
-            'status': call.status,
-        },
+        data=data,
         badge_count=get_badge_count(call.callee),
         high_priority_call=True,
         collapse_key=f'call_{call.id}',

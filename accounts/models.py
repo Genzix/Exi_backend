@@ -162,6 +162,10 @@ class UserDevice(models.Model):
     device_name = models.CharField(max_length=100, blank=True)
     platform = models.CharField(max_length=10, choices=PLATFORM_CHOICES, default='unknown')
     push_token = models.CharField(max_length=512, blank=True)
+    # iPhone PushKit token (APNs VoIP). Rings calls with the app closed.
+    voip_token = models.CharField(max_length=200, blank=True)
+    # Which APNs the token belongs to: Xcode/dev builds are 'sandbox'.
+    apns_environment = models.CharField(max_length=16, blank=True, default='production')
     app_version = models.CharField(max_length=32, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.CharField(max_length=512, blank=True)

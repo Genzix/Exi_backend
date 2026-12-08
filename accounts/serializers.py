@@ -897,6 +897,10 @@ class DeviceRegisterSerializer(serializers.Serializer):
         default='unknown',
     )
     push_token = serializers.CharField(max_length=512, required=False, allow_blank=True)
+    voip_token = serializers.CharField(max_length=200, required=False, allow_blank=True)
+    apns_environment = serializers.ChoiceField(
+        choices=['production', 'sandbox'], required=False,
+    )
     app_version = serializers.CharField(max_length=32, required=False, allow_blank=True)
 
 

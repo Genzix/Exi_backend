@@ -376,6 +376,13 @@ FCM_SERVER_KEY = os.environ.get('FCM_SERVER_KEY', '').strip()
 FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '').strip()
 FIREBASE_SERVICE_ACCOUNT_FILE = os.environ.get('FIREBASE_SERVICE_ACCOUNT_FILE', '').strip()
 
+# APNs VoIP (PushKit) for iPhone calls, sent directly to Apple (chats/apns.py).
+APNS_TEAM_ID = os.environ.get('APNS_TEAM_ID', '').strip()
+APNS_KEY_ID = os.environ.get('APNS_KEY_ID', '').strip()
+APNS_AUTH_KEY_FILE = os.environ.get('APNS_AUTH_KEY_FILE', '').strip()
+APNS_AUTH_KEY = os.environ.get('APNS_AUTH_KEY', '').strip()
+APNS_BUNDLE_ID = os.environ.get('APNS_BUNDLE_ID', 'com.example.exi').strip()
+
 # Google OAuth & Google Drive Chat Backup (optional login + optional Drive backup)
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get('GOOGLE_OAUTH_CLIENT_ID', '')
 GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get('GOOGLE_OAUTH_CLIENT_SECRET', '')

@@ -58,6 +58,11 @@ def register_or_update_device(user, request, data=None):
     push_token = data.get('push_token')
     if push_token is not None:
         defaults['push_token'] = push_token
+    voip_token = data.get('voip_token')
+    if voip_token is not None:
+        defaults['voip_token'] = voip_token
+    if data.get('apns_environment'):
+        defaults['apns_environment'] = data['apns_environment']
 
     device, _ = UserDevice.objects.update_or_create(
         user=user,
@@ -68,6 +73,8 @@ def register_or_update_device(user, request, data=None):
         # One phone, one account: after a log-out / log-in as someone else
         # the old account must not keep ringing this phone.
         UserDevice.objects.filter(push_token=push_token).exclude(pk=device.pk).update(push_token='')
+    if voip_token:
+        UserDevice.objects.filter(voip_token=voip_token).exclude(pk=device.pk).update(voip_token='')
     return device
 
 

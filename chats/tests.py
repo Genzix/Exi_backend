@@ -739,3 +739,111 @@ class ClosedAppCallPushTests(APITestCase):
         )
         self.assertEqual(r.status_code, 200, r.data)
         self.assertEqual(UserDevice.objects.get(device_id="phone-1").push_token, "fcm-tok")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class IphoneVoipCallPushTests(APITestCase):
+    """iPhones ring via APNs VoIP (PushKit -> CallKit), never via FCM, and
+    only get VoIP pushes CallKit can show (Apple kills apps that don't)."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from accounts.models import UserDevice
+        from chats.models import Call
+
+        self.Call = Call
+        self.me = _user("vcaller")
+        self.them = _user("vcallee")
+        self.chat = _chat(self.me, self.them)
+        self.device = UserDevice.objects.create(
+            user=self.them, device_id="iphone-1", platform="ios",
+            voip_token="ab" * 32, apns_environment="sandbox",
+        )
+        self.voip = []
+        p = mock.patch("chats.apns.send_voip", side_effect=self._voip)
+        p.start()
+        self.addCleanup(p.stop)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+
+    def _voip(self, devices, payload, **kw):
+        self.voip.append((devices, payload, kw))
+        return len(devices)
+
+    def _dial(self):
+        r = self.client.post(
+            "/api/calls/", {"chat_id": str(self.chat.id), "call_type": "video"}, format="json"
+        )
+        self.assertEqual(r.status_code, 201, r.data)
+        return r.data
+
+    def test_incoming_call_goes_out_as_voip(self):
+        call = self._dial()
+        self.assertEqual(call["callee_reachability"], "push")
+        devices, payload, kw = self.voip[0]
+        self.assertEqual([d.pk for d in devices], [self.device.pk])
+        self.assertEqual(payload["type"], "incoming_call")
+        self.assertEqual(payload["call_id"], call["id"])
+        self.assertEqual(payload["call_type"], "video")
+        self.assertTrue(payload["push_token"])
+        self.assertTrue(kw["expires_at"])
+
+    def test_cancel_sends_voip_but_reject_does_not(self):
+        call = self._dial()
+        self.client.post(f"/api/calls/{call['id']}/cancel/")
+        self.assertEqual([p["type"] for _, p, _ in self.voip], ["incoming_call", "call_cancelled"])
+
+        self.voip.clear()
+        call = self._dial()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.them)}")
+        self.client.post(f"/api/calls/{call['id']}/reject/")
+        # The phone that rejected already ended its CallKit call.
+        self.assertEqual([p["type"] for _, p, _ in self.voip], ["incoming_call"])
+
+    def test_register_voip_token(self):
+        from accounts.models import UserDevice
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.them)}")
+        r = self.client.post(
+            "/api/devices/register/",
+            {"device_id": "iphone-1", "platform": "ios", "voip_token": "cd" * 32,
+             "apns_environment": "production"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        d = UserDevice.objects.get(device_id="iphone-1")
+        self.assertEqual((d.voip_token, d.apns_environment), ("cd" * 32, "production"))
+
+
+class ApnsSenderTests(APITestCase):
+    def test_dead_token_is_forgotten(self):
+        from unittest import mock
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        from accounts.models import UserDevice
+        from chats import apns
+
+        key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode()
+        user = _user("apnsuser")
+        d = UserDevice.objects.create(user=user, device_id="i", platform="ios", voip_token="ef" * 32)
+        resp = mock.MagicMock(status_code=410)
+        resp.json.return_value = {"reason": "Unregistered"}
+        client = mock.MagicMock()
+        client.post.return_value = resp
+        with override_settings(APNS_TEAM_ID="T", APNS_KEY_ID="K", APNS_AUTH_KEY=key,
+                               APNS_BUNDLE_ID="com.example.exi"), \
+                mock.patch.object(apns, "_http", return_value=client):
+            self.assertEqual(apns.send_voip([d], {"aps": {}, "type": "incoming_call"}), 0)
+        url = client.post.call_args.args[0]
+        headers = client.post.call_args.kwargs["headers"]
+        self.assertTrue(url.startswith("https://api.push.apple.com/3/device/"))
+        self.assertEqual(headers["apns-topic"], "com.example.exi.voip")
+        self.assertEqual(headers["apns-push-type"], "voip")
+        self.assertTrue(headers["authorization"].startswith("bearer "))
+        d.refresh_from_db()
+        self.assertEqual(d.voip_token, "")
