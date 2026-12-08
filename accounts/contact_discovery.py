@@ -201,6 +201,9 @@ class ContactSyncView(APIView):
 
         partners = _direct_chat_partner_ids(me)
 
+        save_matches = bool(request.data.get("save_matches", False)) if isinstance(request.data, dict) else False
+        saved_count = 0
+
         matches = []
         for key, user in found.items():
             if user.id in blocked:
@@ -209,17 +212,37 @@ class ContactSyncView(APIView):
                 continue
             profile = PublicProfileSerializer(user, context={"request": request}).data
             conv = partners.get(user.id)
+            already_saved = _owner_saved_requester(me, key)
+            if save_matches and not already_saved:
+                from accounts.views import _upsert_user_contact
+
+                _upsert_user_contact(
+                    me,
+                    first_name=(user.display_name or user.full_name or user.username or "Contact"),
+                    last_name="",
+                    phone_number=by_key[key][0],
+                    matched_user=user,
+                    addition_method="phone",
+                    raw_permissions=None,
+                )
+                already_saved = True
+                saved_count += 1
             for raw in by_key[key]:
                 matches.append(
                     {
                         "phone": raw,
                         "user": profile,
                         "conversation_id": str(conv) if conv else None,
-                        "is_contact": conv is not None
-                        or _owner_saved_requester(me, key),
+                        "is_contact": conv is not None or already_saved,
+                        "addition_method": "phone",
                     }
                 )
 
         return Response(
-            {"checked": len(numbers), "count": len(matches), "matches": matches}
+            {
+                "checked": len(numbers),
+                "count": len(matches),
+                "saved_count": saved_count,
+                "matches": matches,
+            }
         )

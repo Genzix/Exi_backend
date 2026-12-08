@@ -96,15 +96,55 @@ class StartConversationView(APIView):
             participant.deleted_at = None
             participant.save(update_fields=["deleted_at"])
 
-        from .chat_permissions import normalize_permissions, update_chat_permissions
+        from .chat_permissions import (
+            apply_contact_connection_permissions,
+            get_chat_connection_flow_data,
+            get_chat_permissions_record,
+            get_saved_contact_connection,
+            normalize_permissions,
+            update_chat_permissions,
+        )
+
+        # Initialize permissions when first starting/joining a direct chat
+        existing_record = get_chat_permissions_record(conversation.id)
+        my_saved = get_saved_contact_connection(request.user.id, other)
+        other_saved = get_saved_contact_connection(other.id, request.user)
+        via_exi_id = bool(serializer.validated_data.get("via_exi_id"))
+
+        if not existing_record.get("participants"):
+            if my_saved:
+                source = my_saved.get("addition_method") or (
+                    "phone" if my_saved.get("phone_number") else "exi_id"
+                )
+            elif other_saved:
+                source = other_saved.get("addition_method") or (
+                    "phone" if other_saved.get("phone_number") else "exi_id"
+                )
+            elif via_exi_id:
+                source = "exi_id"
+            else:
+                source = "phone"
+
+            apply_contact_connection_permissions(
+                conversation.id,
+                request.user.id,
+                other.id,
+                source=source,
+                user_permissions=my_saved.get("permissions") if isinstance(my_saved, dict) else None,
+                other_permissions=other_saved.get("permissions") if isinstance(other_saved, dict) else None,
+            )
+
         norm_perms = normalize_permissions(request.data)
         if norm_perms:
             update_chat_permissions(conversation.id, request.user.id, request.data)
 
-        return Response(
-            RecentConversationSerializer(participant, context={"request": request}).data,
-            status=status.HTTP_200_OK,
-        )
+        payload = RecentConversationSerializer(participant, context={"request": request}).data
+        flow = get_chat_connection_flow_data(conversation.id, request.user, request=request)
+        payload["connection_source"] = flow.get("connection_source")
+        payload["banner_text"] = flow.get("banner_text")
+        payload["chips"] = flow.get("chips", [])
+
+        return Response(payload, status=status.HTTP_200_OK)
 
     def _get_or_create_direct(self, user, other):
         existing = (
@@ -186,10 +226,15 @@ class ChatDetailsView(generics.RetrieveAPIView):
 
     def patch(self, request, chat_id):
         participant = self.get_object()
-        from .chat_permissions import normalize_permissions, update_chat_permissions
+        from .chat_permissions import (
+            broadcast_chat_permissions_update,
+            normalize_permissions,
+            update_chat_permissions,
+        )
         norm_perms = normalize_permissions(request.data)
         if norm_perms:
             update_chat_permissions(participant.conversation_id, request.user.id, request.data)
+            broadcast_chat_permissions_update(participant.conversation_id, request.user.id)
         return Response(
             ConversationDetailSerializer(participant, context={"request": request}).data
         )
@@ -813,10 +858,15 @@ class ChatSettingsView(APIView):
         except ConversationParticipant.DoesNotExist:
             return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        from .chat_permissions import normalize_permissions, update_chat_permissions
+        from .chat_permissions import (
+            broadcast_chat_permissions_update,
+            normalize_permissions,
+            update_chat_permissions,
+        )
         norm_perms = normalize_permissions(request.data)
         if norm_perms:
             update_chat_permissions(participant.conversation_id, request.user.id, request.data)
+            broadcast_chat_permissions_update(participant.conversation_id, request.user.id)
 
         updated_fields = []
         if "is_muted" in request.data:
@@ -864,8 +914,13 @@ class ChatPermissionsView(APIView):
         if not participant:
             return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        from .chat_permissions import update_chat_permissions, get_chat_connection_flow_data
+        from .chat_permissions import (
+            broadcast_chat_permissions_update,
+            get_chat_connection_flow_data,
+            update_chat_permissions,
+        )
         update_chat_permissions(chat_id, request.user.id, request.data)
+        broadcast_chat_permissions_update(chat_id, request.user.id)
         flow_data = get_chat_connection_flow_data(chat_id, request.user, request=request)
         return Response({
             "detail": "Chat permissions updated successfully.",
@@ -945,11 +1000,21 @@ class ChatPermissionsSetupView(APIView):
 
         action = request.data.get("action")
         calls_enabled = request.data.get("calls_enabled") if "calls_enabled" in request.data else request.data.get("calls")
+        video_calls_enabled = (
+            request.data.get("video_calls_enabled")
+            if "video_calls_enabled" in request.data
+            else request.data.get("video_calls")
+        )
         media_enabled = request.data.get("media_enabled") if "media_enabled" in request.data else request.data.get("media")
 
         from .chat_permissions import complete_chat_permission_setup, get_chat_connection_flow_data
         complete_chat_permission_setup(
-            chat_id, request.user.id, action=action, calls_enabled=calls_enabled, media_enabled=media_enabled
+            chat_id,
+            request.user.id,
+            action=action,
+            calls_enabled=calls_enabled,
+            video_calls_enabled=video_calls_enabled,
+            media_enabled=media_enabled,
         )
 
         flow_data = get_chat_connection_flow_data(chat_id, request.user, request=request)

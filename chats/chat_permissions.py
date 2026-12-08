@@ -13,7 +13,15 @@ os.makedirs(CHAT_PERMS_DIR, exist_ok=True)
 DEFAULT_PERMISSIONS = {
     "messages_enabled": True,
     "calls_enabled": True,
+    "video_calls_enabled": True,
     "media_enabled": True,
+}
+
+EXI_ID_DEFAULT_PERMISSIONS = {
+    "messages_enabled": True,
+    "calls_enabled": False,
+    "video_calls_enabled": False,
+    "media_enabled": False,
 }
 
 
@@ -57,20 +65,54 @@ def normalize_permissions(raw_data):
 
     normalized = {}
 
-    # Messages
-    for key in ("messages_enabled", "enable_messages", "Messages Enabled", "messages"):
+    # Messages / Chat
+    for key in (
+        "messages_enabled",
+        "enable_messages",
+        "Messages Enabled",
+        "messages",
+        "allow_messages",
+        "can_message",
+        "chat_enabled",
+        "chat",
+    ):
         if key in raw_data:
             normalized["messages_enabled"] = _to_bool(raw_data[key], True)
             break
 
-    # Calls
-    for key in ("calls_enabled", "enable_calls", "Enable Calls", "calls", "allow_calls", "let_call_you"):
+    # Voice Calls
+    for key in (
+        "calls_enabled",
+        "enable_calls",
+        "Enable Calls",
+        "calls",
+        "allow_calls",
+        "let_call_you",
+        "voice_calls_enabled",
+        "enable_voice_calls",
+        "allow_voice_calls",
+        "voice_calls",
+        "can_call",
+    ):
         if key in raw_data:
             normalized["calls_enabled"] = _to_bool(raw_data[key], True)
             break
 
+    # Video Calls
+    for key in (
+        "video_calls_enabled",
+        "enable_video_calls",
+        "Enable Video Calls",
+        "video_calls",
+        "allow_video_calls",
+        "can_video_call",
+    ):
+        if key in raw_data:
+            normalized["video_calls_enabled"] = _to_bool(raw_data[key], True)
+            break
+
     # Media
-    for key in ("media_enabled", "enable_media", "Enable Media", "media", "allow_media"):
+    for key in ("media_enabled", "enable_media", "Enable Media", "media", "allow_media", "can_media"):
         if key in raw_data:
             normalized["media_enabled"] = _to_bool(raw_data[key], True)
             break
@@ -136,40 +178,79 @@ def save_chat_permissions_record(conversation_id, record):
         logger.error("Failed to save chat permissions for %s: %s", cid, e)
 
 
+def _record_base_defaults(record):
+    base = dict(record.get("default", DEFAULT_PERMISSIONS))
+    if "video_calls_enabled" not in base:
+        base["video_calls_enabled"] = base.get("calls_enabled", True)
+    return base
+
+
 def get_chat_permissions(conversation_id, user_id=None):
     """
     Returns effective permissions dictionary for a user in a conversation:
-    {'messages_enabled': bool, 'calls_enabled': bool, 'media_enabled': bool}
+    {'messages_enabled': bool, 'calls_enabled': bool, 'video_calls_enabled': bool, 'media_enabled': bool}
     """
     record = get_chat_permissions_record(conversation_id)
-    base = dict(record.get("default", DEFAULT_PERMISSIONS))
+    base = _record_base_defaults(record)
 
     if user_id is not None:
         uid = str(user_id)
         part_perms = record.get("participants", {}).get(uid)
         if part_perms and isinstance(part_perms, dict):
             base.update(part_perms)
+            if "video_calls_enabled" not in part_perms and "calls_enabled" in part_perms:
+                base["video_calls_enabled"] = part_perms["calls_enabled"]
 
     return {
         "messages_enabled": base.get("messages_enabled", True),
         "calls_enabled": base.get("calls_enabled", True),
+        "video_calls_enabled": base.get("video_calls_enabled", base.get("calls_enabled", True)),
         "media_enabled": base.get("media_enabled", True),
     }
 
 
 def get_chat_permissions_display(conversation_id, user_id=None):
     """
-    Returns both snake_case and enabled-prefixed versions so any frontend naming convention works.
+    Returns snake_case, enable_*, and can_* capability flags for frontends.
     """
     perms = get_chat_permissions(conversation_id, user_id)
+    record = get_chat_permissions_record(conversation_id)
     return {
         "messages_enabled": perms["messages_enabled"],
         "calls_enabled": perms["calls_enabled"],
+        "video_calls_enabled": perms["video_calls_enabled"],
         "media_enabled": perms["media_enabled"],
         "enable_messages": perms["messages_enabled"],
         "enable_calls": perms["calls_enabled"],
+        "enable_video_calls": perms["video_calls_enabled"],
         "enable_media": perms["media_enabled"],
+        "can_message": perms["messages_enabled"],
+        "can_call": perms["calls_enabled"],
+        "can_video_call": perms["video_calls_enabled"],
+        "can_media": perms["media_enabled"],
+        "connection_source": record.get("connection_source"),
     }
+
+
+def broadcast_chat_permissions_update(conversation_id, user_id):
+    """Broadcast updated chat permissions to live WebSocket participants."""
+    try:
+        from asgiref.sync import async_to_sync
+        from channels.layers import get_channel_layer
+
+        channel_layer = get_channel_layer()
+        if channel_layer is None:
+            return
+        async_to_sync(channel_layer.group_send)(
+            f"chat_{conversation_id}",
+            {
+                "type": "chat_permissions_broadcast",
+                "user_id": user_id,
+                "permissions": get_chat_permissions_display(conversation_id, user_id),
+            },
+        )
+    except Exception:
+        pass
 
 
 def update_chat_permissions(conversation_id, user_id, raw_perms, set_as_default=False):
@@ -202,8 +283,8 @@ def update_chat_permissions(conversation_id, user_id, raw_perms, set_as_default=
 
 def _get_initial_participant_permissions(conversation_id):
     """
-    In direct conversations (Image 1 & 2: 'You connected through an exi ID, so it starts with messages only'),
-    messages are enabled, while calls and media start as False unless permitted.
+    In direct conversations started via EXI ID, messages start enabled while voice calls,
+    video calls, and media start disabled unless explicitly allowed.
     """
     from chats.models import Conversation
     try:
@@ -212,8 +293,10 @@ def _get_initial_participant_permissions(conversation_id):
             return {
                 "messages_enabled": True,
                 "calls_enabled": False,
+                "video_calls_enabled": False,
                 "media_enabled": False,
                 "calls_requested": False,
+                "video_calls_requested": False,
                 "media_requested": False,
                 "setup_completed": False,
             }
@@ -222,15 +305,75 @@ def _get_initial_participant_permissions(conversation_id):
     return {
         "messages_enabled": True,
         "calls_enabled": True,
+        "video_calls_enabled": True,
         "media_enabled": True,
         "calls_requested": False,
+        "video_calls_requested": False,
         "media_requested": False,
         "setup_completed": False,
     }
 
 
+def apply_contact_connection_permissions(
+    conversation_id,
+    user_id,
+    other_user_id=None,
+    *,
+    source="exi_id",
+    user_permissions=None,
+    other_permissions=None,
+):
+    """
+    Initialize or sync direct-chat permissions from a contact-addition method:
+    - source='phone': full access by default (Chat, Voice Calls, Video Calls, Media enabled)
+    - source='exi_id': custom permissions per capability (defaults to Chat=True, Voice=False, Video=False, Media=False)
+    """
+    record = get_chat_permissions_record(conversation_id)
+    record.setdefault("participants", {})
+    record["connection_source"] = source
+
+    base_default = dict(DEFAULT_PERMISSIONS if source == "phone" else EXI_ID_DEFAULT_PERMISSIONS)
+    record["default"] = base_default
+
+    def _entry_for(raw_override):
+        merged = dict(base_default)
+        norm = normalize_permissions(raw_override or {})
+        for key in ("messages_enabled", "calls_enabled", "video_calls_enabled", "media_enabled"):
+            if key in norm:
+                merged[key] = norm[key]
+        merged.setdefault("calls_requested", False)
+        merged.setdefault("video_calls_requested", False)
+        merged.setdefault("media_requested", False)
+        merged["setup_completed"] = bool(raw_override) or (source == "phone")
+        return merged
+
+    if user_id is not None:
+        uid = str(user_id)
+        existing = record["participants"].get(uid, {})
+        updated = _entry_for(user_permissions)
+        if existing and not user_permissions:
+            updated = {**updated, **existing}
+        elif existing:
+            updated = {**existing, **updated}
+        record["participants"][uid] = updated
+
+    if other_user_id is not None:
+        oid = str(other_user_id)
+        existing_other = record["participants"].get(oid, {})
+        updated_other = _entry_for(other_permissions)
+        if existing_other and not other_permissions:
+            updated_other = {**updated_other, **existing_other}
+        elif existing_other:
+            updated_other = {**existing_other, **updated_other}
+        record["participants"][oid] = updated_other
+
+    save_chat_permissions_record(conversation_id, record)
+    broadcast_chat_permissions_update(conversation_id, user_id)
+    return record
+
+
 def record_permission_request(conversation_id, requester_id, permission_type):
-    """Records that requester_id has requested permission (calls or media) from the other party."""
+    """Records that requester_id has requested permission (calls, video_calls, or media) from the other party."""
     record = get_chat_permissions_record(conversation_id)
     if "participants" not in record:
         record["participants"] = {}
@@ -238,7 +381,9 @@ def record_permission_request(conversation_id, requester_id, permission_type):
     current = record["participants"].get(uid, _get_initial_participant_permissions(conversation_id))
 
     perm = str(permission_type).lower().strip()
-    if perm in ("calls", "call", "voice", "video"):
+    if perm in ("video", "video_call", "video_calls"):
+        current["video_calls_requested"] = True
+    elif perm in ("calls", "call", "voice", "voice_call", "voice_calls"):
         current["calls_requested"] = True
     elif perm in ("media", "photos", "files", "photo"):
         current["media_requested"] = True
@@ -248,11 +393,18 @@ def record_permission_request(conversation_id, requester_id, permission_type):
     return current
 
 
-def complete_chat_permission_setup(conversation_id, user_id, action=None, calls_enabled=None, media_enabled=None):
+def complete_chat_permission_setup(
+    conversation_id,
+    user_id,
+    action=None,
+    calls_enabled=None,
+    video_calls_enabled=None,
+    media_enabled=None,
+):
     """
     Handles the 'New chat with <Name>' choices:
-    - 'keep_messages_only': calls=False, media=False
-    - 'allow_selected': calls and media set to passed booleans
+    - 'keep_messages_only': voice calls=False, video calls=False, media=False
+    - 'allow_selected': voice calls, video calls, and media set to passed booleans
     - 'decide_later': leaves settings untouched, marks setup_completed=True
     """
     record = get_chat_permissions_record(conversation_id)
@@ -263,21 +415,22 @@ def complete_chat_permission_setup(conversation_id, user_id, action=None, calls_
 
     if action == "keep_messages_only":
         current["calls_enabled"] = False
+        current["video_calls_enabled"] = False
         current["media_enabled"] = False
-    elif action == "allow_selected":
+    else:
         if calls_enabled is not None:
             current["calls_enabled"] = _to_bool(calls_enabled, False)
-        if media_enabled is not None:
-            current["media_enabled"] = _to_bool(media_enabled, False)
-    else:  # decide_later or explicit values
-        if calls_enabled is not None:
-            current["calls_enabled"] = _to_bool(calls_enabled, False)
+        if video_calls_enabled is not None:
+            current["video_calls_enabled"] = _to_bool(video_calls_enabled, False)
+        elif calls_enabled is not None and "video_calls_enabled" not in current:
+            current["video_calls_enabled"] = current["calls_enabled"]
         if media_enabled is not None:
             current["media_enabled"] = _to_bool(media_enabled, False)
 
     current["setup_completed"] = True
     record["participants"][uid] = current
     save_chat_permissions_record(conversation_id, record)
+    broadcast_chat_permissions_update(conversation_id, user_id)
     return current
 
 
@@ -323,23 +476,33 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
     other_uid = str(other.id) if other else None
     other_part = part_records.get(other_uid, {}) if other_uid else {}
 
-    default_perms = record.get("default", DEFAULT_PERMISSIONS)
-    user_allows_calls = my_part.get("calls_enabled", False)
-    user_allows_media = my_part.get("media_enabled", False)
-    messages_enabled = bool(my_part.get("messages_enabled", default_perms.get("messages_enabled", True)))
+    connection_source = record.get("connection_source") or "exi_id"
+    default_perms = record.get("default", EXI_ID_DEFAULT_PERMISSIONS if connection_source == "exi_id" else DEFAULT_PERMISSIONS)
+    default_msg = bool(default_perms.get("messages_enabled", True))
+    default_call = bool(default_perms.get("calls_enabled", connection_source == "phone"))
+    default_video = bool(default_perms.get("video_calls_enabled", default_call))
+    default_media = bool(default_perms.get("media_enabled", connection_source == "phone"))
 
-    other_allows_calls = other_part.get("calls_enabled", False)
-    other_allows_media = other_part.get("media_enabled", False)
+    user_allows_calls = bool(my_part.get("calls_enabled", default_call))
+    user_allows_video_calls = bool(my_part.get("video_calls_enabled", my_part.get("calls_enabled", default_video)))
+    user_allows_media = bool(my_part.get("media_enabled", default_media))
+    messages_enabled = bool(my_part.get("messages_enabled", default_msg))
 
-    other_asked_calls = other_part.get("calls_requested", False)
-    other_asked_media = other_part.get("media_requested", False)
+    other_allows_calls = bool(other_part.get("calls_enabled", default_call))
+    other_allows_video_calls = bool(other_part.get("video_calls_enabled", other_part.get("calls_enabled", default_video)))
+    other_allows_media = bool(other_part.get("media_enabled", default_media))
 
-    user_asked_calls = my_part.get("calls_requested", False)
-    user_asked_media = my_part.get("media_requested", False)
+    other_asked_calls = bool(other_part.get("calls_requested", False))
+    other_asked_video_calls = bool(other_part.get("video_calls_requested", False))
+    other_asked_media = bool(other_part.get("media_requested", False))
 
-    setup_completed = my_part.get("setup_completed", False)
+    user_asked_calls = bool(my_part.get("calls_requested", False))
+    user_asked_video_calls = bool(my_part.get("video_calls_requested", False))
+    user_asked_media = bool(my_part.get("media_requested", False))
 
-    # Compute Calls Status Badge (Image 2)
+    setup_completed = my_part.get("setup_completed", connection_source == "phone")
+
+    # Compute Voice & Video Calls Status Badges
     if user_allows_calls and other_allows_calls:
         call_badge = "• Enabled"
         call_status = "enabled"
@@ -353,7 +516,20 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
         call_badge = "• Off"
         call_status = "off"
 
-    # Compute Media Status Badge (Image 2)
+    if user_allows_video_calls and other_allows_video_calls:
+        video_call_badge = "• Enabled"
+        video_call_status = "enabled"
+    elif user_allows_video_calls and not other_allows_video_calls:
+        video_call_badge = "• Incoming only"
+        video_call_status = "incoming_only"
+    elif not user_allows_video_calls and other_allows_video_calls:
+        video_call_badge = "• Outgoing only"
+        video_call_status = "outgoing_only"
+    else:
+        video_call_badge = "• Off"
+        video_call_status = "off"
+
+    # Compute Media Status Badge
     if user_allows_media and other_allows_media:
         media_badge = "• Enabled"
         media_status = "enabled"
@@ -364,7 +540,7 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
         media_badge = "• Off"
         media_status = "off"
 
-    # Header chips (Image 1 & Image 2 top bar)
+    # Header chips (top bar)
     banner_text = f"{name} can"
     chips = [
         {
@@ -376,24 +552,35 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
         },
         {
             "id": "call",
-            "label": "Call",
-            "enabled": bool(user_allows_calls),
+            "label": "Voice Call",
+            "enabled": user_allows_calls,
             "status": "active" if user_allows_calls else "off",
-            "is_active": bool(user_allows_calls),
+            "is_active": user_allows_calls,
+        },
+        {
+            "id": "video_call",
+            "label": "Video Call",
+            "enabled": user_allows_video_calls,
+            "status": "active" if user_allows_video_calls else "off",
+            "is_active": user_allows_video_calls,
         },
         {
             "id": "media",
             "label": "Media",
-            "enabled": bool(user_allows_media),
+            "enabled": user_allows_media,
             "status": "active" if user_allows_media else "off",
-            "is_active": bool(user_allows_media),
+            "is_active": user_allows_media,
         },
     ]
 
-    # Sheet 1: "New chat with <Name>" (Image 1)
+    # Sheet 1: "New chat with <Name>"
     new_chat_sheet = {
         "title": f"New chat with {name}",
-        "subtitle": f"You connected through an exi ID, so it starts with messages. What else can {name} do?",
+        "subtitle": (
+            f"Connected via phone number — Chat, Voice Calls, Video Calls, and Media are enabled."
+            if connection_source == "phone"
+            else f"You connected through an exi ID, so you can customize Chat, Voice Calls, Video Calls, and Media for {name}."
+        ),
         "avatar_initial": avatar_initial,
         "avatar_photo": photo_url,
         "hand_wave": True,
@@ -402,34 +589,43 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
             {
                 "id": "messages",
                 "icon": "message",
-                "title": "Messages",
-                "subtitle": "Always on, for both of you",
-                "badge": "Included",
-                "enabled": True,
-                "disabled": True,
+                "title": "Chat / Messages",
+                "subtitle": "Send and receive text messages",
+                "badge": "Included" if messages_enabled else "Off",
+                "enabled": messages_enabled,
+                "disabled": False,
             },
             {
                 "id": "calls",
                 "icon": "phone",
-                "title": "Calls",
+                "title": "Voice Calls",
                 "tag": f"{name} asked" if other_asked_calls else None,
-                "has_asked": bool(other_asked_calls),
-                "subtitle": f"{name} can voice and video call you",
-                "enabled": bool(user_allows_calls),
+                "has_asked": other_asked_calls,
+                "subtitle": f"{name} can voice call you",
+                "enabled": user_allows_calls,
+            },
+            {
+                "id": "video_calls",
+                "icon": "video",
+                "title": "Video Calls",
+                "tag": f"{name} asked" if other_asked_video_calls else None,
+                "has_asked": other_asked_video_calls,
+                "subtitle": f"{name} can video call you",
+                "enabled": user_allows_video_calls,
             },
             {
                 "id": "media",
                 "icon": "image",
                 "title": "Media",
                 "tag": f"{name} asked" if other_asked_media else None,
-                "has_asked": bool(other_asked_media),
+                "has_asked": other_asked_media,
                 "subtitle": "Photos, videos, files & voice notes",
-                "enabled": bool(user_allows_media),
+                "enabled": user_allows_media,
             },
         ],
         "primary_action": {
-            "label": "Allow selected" if (user_allows_calls or user_allows_media) else "Keep messages only",
-            "action": "allow_selected" if (user_allows_calls or user_allows_media) else "keep_messages_only",
+            "label": "Allow selected" if (user_allows_calls or user_allows_video_calls or user_allows_media) else "Keep messages only",
+            "action": "allow_selected" if (user_allows_calls or user_allows_video_calls or user_allows_media) else "keep_messages_only",
         },
         "secondary_action": {
             "label": "Decide later",
@@ -439,27 +635,47 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
         "action_url": f"/api/chats/{cid}/permissions/setup/",
     }
 
-    # Sheet 2: "Calls & media" (Image 2)
+    # Sheet 2: "Calls & media"
     calls_media_sheet = {
         "title": "Calls & media",
-        "subtitle": f"You met {name} through an exi ID, so you start with messages only. Each of you chooses what else to allow.",
+        "subtitle": f"You met {name} through an exi ID, so you choose what to allow.",
         "calls": {
-            "title": "Calls",
-            "subtitle": "Voice and video calls",
+            "title": "Voice Calls",
+            "subtitle": "Audio calls",
             "badge": call_badge,
             "badge_status": call_status,
             "let_call_you": {
-                "title": f"Let {name} call you",
-                "subtitle": "Incoming calls ring through",
-                "enabled": bool(user_allows_calls),
+                "title": f"Let {name} voice call you",
+                "subtitle": "Incoming voice calls ring through",
+                "enabled": user_allows_calls,
                 "action_url": f"/api/chats/{cid}/permissions/",
             },
             "other_call_status": {
-                "title": f"{name} allows calls" if other_allows_calls else f"{name} hasn't allowed calls",
-                "subtitle": f"You can call {name}" if other_allows_calls else "Ask — they decide",
+                "title": f"{name} allows voice calls" if other_allows_calls else f"{name} hasn't allowed voice calls",
+                "subtitle": f"You can voice call {name}" if other_allows_calls else "Ask — they decide",
                 "status": "allowed" if other_allows_calls else ("requested" if user_asked_calls else "not_allowed"),
                 "action_label": "Allowed" if other_allows_calls else ("Requested" if user_asked_calls else "Ask"),
                 "can_ask": not other_allows_calls and not user_asked_calls,
+                "ask_url": f"/api/chats/{cid}/permissions/ask/",
+            },
+        },
+        "video_calls": {
+            "title": "Video Calls",
+            "subtitle": "Face-to-face video calls",
+            "badge": video_call_badge,
+            "badge_status": video_call_status,
+            "let_video_call_you": {
+                "title": f"Let {name} video call you",
+                "subtitle": "Incoming video calls ring through",
+                "enabled": user_allows_video_calls,
+                "action_url": f"/api/chats/{cid}/permissions/",
+            },
+            "other_video_call_status": {
+                "title": f"{name} allows video calls" if other_allows_video_calls else f"{name} hasn't allowed video calls",
+                "subtitle": f"You can video call {name}" if other_allows_video_calls else "Ask — they decide",
+                "status": "allowed" if other_allows_video_calls else ("requested" if user_asked_video_calls else "not_allowed"),
+                "action_label": "Allowed" if other_allows_video_calls else ("Requested" if user_asked_video_calls else "Ask"),
+                "can_ask": not other_allows_video_calls and not user_asked_video_calls,
                 "ask_url": f"/api/chats/{cid}/permissions/ask/",
             },
         },
@@ -471,7 +687,7 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
             "allow_media": {
                 "title": "Allow media in this chat",
                 "subtitle": "Photos, videos, files & voice notes enabled" if user_allows_media else "Nothing is shared either way",
-                "enabled": bool(user_allows_media),
+                "enabled": user_allows_media,
                 "action_url": f"/api/chats/{cid}/permissions/",
             },
             "other_media_status": {
@@ -483,10 +699,10 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
                 "ask_url": f"/api/chats/{cid}/permissions/ask/",
             },
         },
-        "security_note": "Messages are always on. Your phone number stays private whatever you allow.",
+        "security_note": "Your phone number stays private whatever you allow.",
     }
 
-    # Profile Card info trigger (Image 3)
+    # Profile Card info trigger
     info_button = {
         "id": "info",
         "icon": "info",
@@ -495,6 +711,7 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
 
     return {
         "chat_id": cid,
+        "connection_source": connection_source,
         "banner_text": banner_text,
         "chips": chips,
         "info_button": info_button,
@@ -505,25 +722,37 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
             "display_name": display_name,
             "username": username,
             "handle": handle,
+            "exi_id": getattr(other, "exi_id", "") if other else "",
             "profile_photo": photo_url,
             "avatar_initial": avatar_initial,
             "banner_text": banner_text,
         } if other else None,
         "permissions": {
             "messages_enabled": messages_enabled,
-            "calls_enabled": bool(user_allows_calls),
-            "media_enabled": bool(user_allows_media),
+            "calls_enabled": user_allows_calls,
+            "video_calls_enabled": user_allows_video_calls,
+            "media_enabled": user_allows_media,
             "enable_messages": messages_enabled,
-            "enable_calls": bool(user_allows_calls),
-            "enable_media": bool(user_allows_media),
+            "enable_calls": user_allows_calls,
+            "enable_video_calls": user_allows_video_calls,
+            "enable_media": user_allows_media,
+            "can_message": messages_enabled,
+            "can_call": user_allows_calls,
+            "can_video_call": user_allows_video_calls,
+            "can_media": user_allows_media,
             "call_status": call_status,
+            "video_call_status": video_call_status,
             "media_status": media_status,
-            "other_allows_calls": bool(other_allows_calls),
-            "other_allows_media": bool(other_allows_media),
-            "other_asked_calls": bool(other_asked_calls),
-            "other_asked_media": bool(other_asked_media),
-            "user_asked_calls": bool(user_asked_calls),
-            "user_asked_media": bool(user_asked_media),
+            "other_allows_calls": other_allows_calls,
+            "other_allows_video_calls": other_allows_video_calls,
+            "other_allows_media": other_allows_media,
+            "other_asked_calls": other_asked_calls,
+            "other_asked_video_calls": other_asked_video_calls,
+            "other_asked_media": other_asked_media,
+            "user_asked_calls": user_asked_calls,
+            "user_asked_video_calls": user_asked_video_calls,
+            "user_asked_media": user_asked_media,
+            "connection_source": connection_source,
         },
         "new_chat_sheet": new_chat_sheet,
         "calls_media_sheet": calls_media_sheet,
@@ -659,16 +888,19 @@ def check_chat_message_permission(conversation_id, user_id):
     return True, None
 
 
-def check_chat_call_permission(conversation_id, caller_id, callee_id=None):
+def check_chat_call_permission(conversation_id, caller_id, callee_id=None, call_type="voice"):
     """
-    Checks if calling is permitted in this chat.
+    Checks if calling (voice or video) is permitted in this chat.
     Returns (allowed: bool, detail: str or None).
     """
     from chats.models import Conversation
 
+    perm_key = "video_calls_enabled" if str(call_type).lower() == "video" else "calls_enabled"
+    err_label = "Video calls" if perm_key == "video_calls_enabled" else "Voice calls"
+
     caller_perms = get_chat_permissions(conversation_id, caller_id)
-    if not caller_perms.get("calls_enabled", True):
-        return False, "Calls are disabled for this chat."
+    if not caller_perms.get(perm_key, True):
+        return False, f"{err_label} are disabled for this chat."
 
     if callee_id is None:
         try:
@@ -682,8 +914,8 @@ def check_chat_call_permission(conversation_id, caller_id, callee_id=None):
 
     if callee_id:
         callee_perms = get_chat_permissions(conversation_id, callee_id)
-        if not callee_perms.get("calls_enabled", True):
-            return False, "Calls are disabled for this chat."
+        if not callee_perms.get(perm_key, True):
+            return False, f"{err_label} are disabled for this chat."
 
     return True, None
 
@@ -711,3 +943,54 @@ def check_chat_media_permission(conversation_id, user_id):
         pass
 
     return True, None
+
+
+def get_saved_contact_connection(owner_id, target_user):
+    """Return saved contact dict for target_user from owner's contacts preference, if any."""
+    from accounts.models import normalize_phone
+    from accounts.user_preferences import get_section_preferences
+
+    prefs = get_section_preferences(owner_id, "contacts") or {}
+    contact_list = prefs.get("contact_list", []) or []
+    target_id = getattr(target_user, "id", None)
+    target_exi = (getattr(target_user, "exi_id", "") or "").strip().lower()
+    target_phone = normalize_phone(getattr(target_user, "phone", "") or "")
+
+    for item in contact_list:
+        if not isinstance(item, dict):
+            continue
+        if target_id and item.get("matched_user_id") == target_id:
+            return item
+        item_exi = (item.get("exi_id") or "").strip().lower()
+        if target_exi and item_exi and item_exi == target_exi:
+            return item
+        item_phone = normalize_phone(item.get("phone_number") or "")
+        if target_phone and item_phone and item_phone == target_phone:
+            return item
+    return None
+
+
+def sync_contact_permissions_to_direct_chat(user, other_user, *, source="exi_id", permissions=None):
+    """If a direct conversation already exists between user and other_user, apply permissions to it."""
+    from chats.models import Conversation
+
+    conv = (
+        Conversation.objects.filter(type="direct", participants=user)
+        .filter(participants=other_user)
+        .distinct()
+        .first()
+    )
+    if not conv:
+        return None
+
+    other_saved = get_saved_contact_connection(other_user.id, user)
+    other_perms = other_saved.get("permissions") if isinstance(other_saved, dict) else None
+    apply_contact_connection_permissions(
+        conv.id,
+        user.id,
+        other_user.id,
+        source=source,
+        user_permissions=permissions,
+        other_permissions=other_perms,
+    )
+    return conv.id

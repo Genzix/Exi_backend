@@ -217,14 +217,25 @@ def are_contacts(user_a, user_b):
     ):
         return True
 
-    # Also check saved address book / contacts in user_preferences
+    # Also check saved address book / contacts in user_preferences (by phone, exi_id, or user_id)
+    from accounts.models import normalize_phone
     from accounts.user_preferences import get_section_preferences
     for owner, other in [(user_a, user_b), (user_b, user_a)]:
-        other_phone = getattr(other, 'phone', None)
-        if other_phone:
-            c_prefs = get_section_preferences(owner.id, "contacts")
-            contact_list = c_prefs.get("contact_list", []) if c_prefs else []
-            if any(c.get("phone_number") == other_phone for c in contact_list if isinstance(c, dict)):
+        other_id = other.id
+        other_exi = (getattr(other, 'exi_id', '') or '').strip().lower()
+        other_phone = normalize_phone(getattr(other, 'phone', '') or '')
+        c_prefs = get_section_preferences(owner.id, "contacts")
+        contact_list = c_prefs.get("contact_list", []) if c_prefs else []
+        for c in contact_list:
+            if not isinstance(c, dict):
+                continue
+            if c.get("matched_user_id") == other_id:
+                return True
+            c_exi = (c.get("exi_id") or "").strip().lower()
+            if other_exi and c_exi and c_exi == other_exi:
+                return True
+            c_phone = normalize_phone(c.get("phone_number") or "")
+            if other_phone and c_phone and c_phone == other_phone:
                 return True
 
     return False

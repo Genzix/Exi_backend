@@ -296,10 +296,22 @@ def get_contacts_live_notes_feed(user):
 
     contact_user_ids = set()
 
-    # 1. Address book contacts
+    # 1. Address book contacts (by user_id, exi_id, or phone)
     contacts_pref = get_section_preferences(user.id, "contacts") or {}
     contact_list = contacts_pref.get("contact_list", [])
     for c in contact_list:
+        if not isinstance(c, dict):
+            continue
+        uid = c.get("matched_user_id")
+        if uid and uid != user.id:
+            contact_user_ids.add(uid)
+            continue
+        exi_val = (c.get("exi_id") or "").strip()
+        if exi_val:
+            matched = User.objects.filter(exi_id__iexact=exi_val, is_active=True).first()
+            if matched and matched.id != user.id:
+                contact_user_ids.add(matched.id)
+                continue
         p = (c.get("phone_number") or "").strip()
         if p:
             matched = User.find_by_login(p)

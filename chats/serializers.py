@@ -967,20 +967,63 @@ class StartConversationSerializer(serializers.Serializer):
 
         try:
             if user_id:
-                other = User.objects.get(id=user_id)
+                other = User.objects.get(id=user_id, is_active=True)
             else:
-                other = User.objects.get(exi_id=exi_id)
+                raw_exi = str(exi_id).strip()
+                clean_exi = raw_exi.lstrip("@").strip()
+                if clean_exi.endswith(".exi"):
+                    clean_exi = clean_exi[:-4]
+                other = User.objects.filter(
+                    models.Q(exi_id__iexact=raw_exi)
+                    | models.Q(exi_id__iexact=clean_exi)
+                    | models.Q(username__iexact=clean_exi),
+                    is_active=True,
+                ).first()
+                if not other:
+                    raise User.DoesNotExist()
         except User.DoesNotExist:
             raise serializers.ValidationError("User not found.")
 
         data["other_user"] = other
+        data["via_exi_id"] = bool(exi_id)
         return data
 
 class ConversationDetailSerializer(RecentConversationSerializer):
     messages = serializers.SerializerMethodField()
-    
+    connection_source = serializers.SerializerMethodField()
+    chips = serializers.SerializerMethodField()
+    banner_text = serializers.SerializerMethodField()
+
     class Meta(RecentConversationSerializer.Meta):
-        fields = RecentConversationSerializer.Meta.fields + ['messages']
+        fields = RecentConversationSerializer.Meta.fields + [
+            'connection_source',
+            'banner_text',
+            'chips',
+            'messages',
+        ]
+
+    def get_connection_source(self, obj):
+        from .chat_permissions import get_chat_permissions_record
+        record = get_chat_permissions_record(obj.conversation_id)
+        return record.get("connection_source")
+
+    def get_chips(self, obj):
+        if not obj.conversation or obj.conversation.type != "direct":
+            return []
+        from .chat_permissions import get_chat_connection_flow_data
+        flow = get_chat_connection_flow_data(
+            obj.conversation_id, obj.user, request=self.context.get("request")
+        )
+        return flow.get("chips", [])
+
+    def get_banner_text(self, obj):
+        if not obj.conversation or obj.conversation.type != "direct":
+            return ""
+        from .chat_permissions import get_chat_connection_flow_data
+        flow = get_chat_connection_flow_data(
+            obj.conversation_id, obj.user, request=self.context.get("request")
+        )
+        return flow.get("banner_text", "")
         
     def get_messages(self, obj):
         # Same rules as `GET chats/<id>/messages/`: nothing cleared, expired
@@ -1045,7 +1088,12 @@ class InitiateCallSerializer(serializers.Serializer):
         from .utils import is_blocked
         from .chat_permissions import check_chat_call_permission
 
-        call_allowed, call_err = check_chat_call_permission(participant.conversation_id, request.user.id, callee.id)
+        call_allowed, call_err = check_chat_call_permission(
+            participant.conversation_id,
+            request.user.id,
+            callee.id,
+            call_type=data['call_type'],
+        )
         if not call_allowed:
             raise serializers.ValidationError({'chat_id': call_err})
 

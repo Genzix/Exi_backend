@@ -232,6 +232,23 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 await self._send_error(detail)
                 return
 
+            if (att_type or "").lower() in (
+                "camera",
+                "photos",
+                "documents",
+                "image",
+                "video",
+                "document",
+                "audio",
+                "voice",
+            ):
+                media_allowed, media_err = await self._check_media_allowed(
+                    self.scope["user"].id, self.conversation_id
+                )
+                if not media_allowed:
+                    await self._send_error(media_err)
+                    return
+
             message_data = await self._create_attachment_message(
                 self.scope["user"].id,
                 self.conversation_id,
@@ -496,6 +513,12 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
 
         conversation = Conversation.objects.get(id=conversation_id)
         return check_send_permission(user, conversation)
+
+    @sync_to_async
+    def _check_media_allowed(self, user_id, conversation_id):
+        from .chat_permissions import check_chat_media_permission
+
+        return check_chat_media_permission(conversation_id, user_id)
 
     @sync_to_async
     def _is_participant(self, user_id, conversation_id):

@@ -5082,11 +5082,194 @@ def _find_user_by_exi_id(exi_id_input):
     return None
 
 
+def _contact_permission_metadata():
+    return [
+        {"id": "messages_enabled", "key": "can_message", "label": "Chat / Messages", "phone_default": True, "exi_id_default": True},
+        {"id": "calls_enabled", "key": "can_call", "label": "Voice Calls", "phone_default": True, "exi_id_default": False},
+        {"id": "video_calls_enabled", "key": "can_video_call", "label": "Video Calls", "phone_default": True, "exi_id_default": False},
+        {"id": "media_enabled", "key": "can_media", "label": "Media", "phone_default": True, "exi_id_default": False},
+    ]
+
+
+def _resolve_contact_permissions(addition_method, raw_permissions=None, existing_perms=None):
+    from chats.chat_permissions import DEFAULT_PERMISSIONS, EXI_ID_DEFAULT_PERMISSIONS, normalize_permissions
+
+    base = dict(DEFAULT_PERMISSIONS if addition_method == "phone" else EXI_ID_DEFAULT_PERMISSIONS)
+    if isinstance(existing_perms, dict):
+        for k in ("messages_enabled", "calls_enabled", "video_calls_enabled", "media_enabled"):
+            if k in existing_perms:
+                base[k] = bool(existing_perms[k])
+
+    norm = normalize_permissions(raw_permissions or {})
+    for k in ("messages_enabled", "calls_enabled", "video_calls_enabled", "media_enabled"):
+        if k in norm:
+            base[k] = norm[k]
+
+    return {
+        "messages_enabled": base["messages_enabled"],
+        "calls_enabled": base["calls_enabled"],
+        "video_calls_enabled": base["video_calls_enabled"],
+        "media_enabled": base["media_enabled"],
+        "enable_messages": base["messages_enabled"],
+        "enable_calls": base["calls_enabled"],
+        "enable_video_calls": base["video_calls_enabled"],
+        "enable_media": base["media_enabled"],
+        "can_message": base["messages_enabled"],
+        "can_call": base["calls_enabled"],
+        "can_video_call": base["video_calls_enabled"],
+        "can_media": base["media_enabled"],
+    }
+
+
+def _resolve_matched_user_for_contact(contact_obj):
+    uid = contact_obj.get("matched_user_id")
+    if uid:
+        user = User.objects.filter(id=uid, is_active=True).first()
+        if user:
+            return user
+    phone = (contact_obj.get("phone_number") or "").strip()
+    if phone:
+        user = _find_user_by_phone(phone)
+        if user:
+            return user
+    exi_val = (contact_obj.get("exi_id") or "").strip()
+    if exi_val:
+        return _find_user_by_exi_id(exi_val)
+    return None
+
+
+def _enrich_contact_entry(request, owner_user, contact_obj):
+    matched_user = _resolve_matched_user_for_contact(contact_obj)
+    phone = contact_obj.get("phone_number", "")
+    addition_method = contact_obj.get("addition_method") or ("phone" if phone else "exi_id")
+    exi_id = contact_obj.get("exi_id") or (matched_user.exi_id if matched_user else "")
+    perms = _resolve_contact_permissions(addition_method, existing_perms=contact_obj.get("permissions"))
+
+    item = {
+        "id": contact_obj.get("id"),
+        "first_name": contact_obj.get("first_name", ""),
+        "last_name": contact_obj.get("last_name", ""),
+        "name": f"{contact_obj.get('first_name', '')} {contact_obj.get('last_name', '')}".strip(),
+        "phone_number": phone,
+        "exi_id": exi_id,
+        "addition_method": addition_method,
+        "permissions": perms,
+        "is_registered": bool(matched_user),
+        "created_at": contact_obj.get("created_at"),
+    }
+
+    if matched_user:
+        item["user"] = PublicProfileSerializer(matched_user, context={"request": request}).data
+        conv_id = _get_direct_conversation_id(owner_user, matched_user)
+        item["conversation_id"] = str(conv_id) if conv_id else None
+    else:
+        item["user"] = None
+        item["conversation_id"] = None
+
+    return item
+
+
+def _upsert_user_contact(
+    owner_user,
+    *,
+    first_name="",
+    last_name="",
+    phone_number="",
+    matched_user=None,
+    addition_method="phone",
+    raw_permissions=None,
+):
+    from chats.chat_permissions import sync_contact_permissions_to_direct_chat
+
+    prefs = get_section_preferences(owner_user.id, "contacts") or {}
+    contacts = list(prefs.get("contact_list", []) or [])
+    norm_phone = normalize_phone(phone_number) if phone_number else ""
+    target_exi = (matched_user.exi_id if matched_user else "").strip().lower()
+    target_uid = matched_user.id if matched_user else None
+
+    existing = None
+    for c in contacts:
+        if not isinstance(c, dict):
+            continue
+        if target_uid and c.get("matched_user_id") == target_uid:
+            existing = c
+            break
+        c_exi = (c.get("exi_id") or "").strip().lower()
+        if target_exi and c_exi and c_exi == target_exi:
+            existing = c
+            break
+        c_phone = normalize_phone(c.get("phone_number") or "")
+        if norm_phone and c_phone and c_phone == norm_phone:
+            existing = c
+            break
+
+    now_iso = timezone.now().isoformat()
+    resolved_first = (first_name or "").strip()
+    if not resolved_first and matched_user:
+        resolved_first = (
+            getattr(matched_user, "display_name", "")
+            or getattr(matched_user, "full_name", "")
+            or matched_user.username
+            or "Contact"
+        )
+
+    perms = _resolve_contact_permissions(
+        addition_method,
+        raw_permissions=raw_permissions,
+        existing_perms=existing.get("permissions") if existing else None,
+    )
+
+    if existing:
+        if resolved_first:
+            existing["first_name"] = resolved_first
+        if last_name is not None:
+            existing["last_name"] = last_name
+        if addition_method == "phone" and phone_number:
+            existing["phone_number"] = phone_number
+        elif "phone_number" not in existing:
+            existing["phone_number"] = ""
+        if matched_user:
+            existing["matched_user_id"] = matched_user.id
+            existing["exi_id"] = matched_user.exi_id
+        existing["addition_method"] = addition_method
+        existing["permissions"] = perms
+        existing["updated_at"] = now_iso
+        contact_obj = existing
+        created = False
+    else:
+        contact_obj = {
+            "id": str(uuid.uuid4()),
+            "first_name": resolved_first,
+            "last_name": last_name or "",
+            "phone_number": phone_number if addition_method == "phone" else "",
+            "exi_id": matched_user.exi_id if matched_user else "",
+            "matched_user_id": matched_user.id if matched_user else None,
+            "addition_method": addition_method,
+            "permissions": perms,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        contacts.append(contact_obj)
+        created = True
+
+    update_section_preferences(owner_user.id, "contacts", {"contact_list": contacts})
+
+    if matched_user:
+        sync_contact_permissions_to_direct_chat(
+            owner_user,
+            matched_user,
+            source=addition_method,
+            permissions=perms,
+        )
+
+    return contact_obj, created
+
+
 class ContactsView(APIView):
     """
-    Manage user's address book / contacts:
-    - GET  /api/contacts/ — List All Contacts
-    - POST /api/contacts/ — Save New Contact (First name, Last name, Phone number)
+    Manage user's contacts using two addition methods:
+    - Method 1 (phone_number): full access by default (Chat, Voice Calls, Video Calls, Media enabled)
+    - Method 2 (exi_id): custom permissions chosen per capability (default Chat=True, Voice=False, Video=False)
     """
 
     permission_classes = [permissions.IsAuthenticated]
@@ -5095,39 +5278,9 @@ class ContactsView(APIView):
         prefs = get_section_preferences(user_id, "contacts")
         return prefs.get("contact_list", [])
 
-    def _save_contacts(self, user_id, contact_list):
-        update_section_preferences(user_id, "contacts", {"contact_list": contact_list})
-
     def get(self, request):
         contacts = self._get_contacts(request.user.id)
-        enriched = []
-
-        for c in contacts:
-            phone = c.get("phone_number", "")
-            matched_user = _find_user_by_phone(phone)
-
-            item = {
-                "id": c.get("id"),
-                "first_name": c.get("first_name", ""),
-                "last_name": c.get("last_name", ""),
-                "name": f"{c.get('first_name', '')} {c.get('last_name', '')}".strip(),
-                "phone_number": phone,
-                "is_registered": bool(matched_user),
-                "created_at": c.get("created_at"),
-            }
-
-            if matched_user:
-                serializer = PublicProfileSerializer(matched_user, context={"request": request})
-                item["user"] = serializer.data
-                conv_id = _get_direct_conversation_id(request.user, matched_user)
-                item["conversation_id"] = str(conv_id) if conv_id else None
-            else:
-                item["user"] = None
-                item["conversation_id"] = None
-
-            enriched.append(item)
-
-        # Sort alphabetically by name
+        enriched = [_enrich_contact_entry(request, request.user, c) for c in contacts]
         enriched.sort(key=lambda x: (x["first_name"].lower(), x["last_name"].lower()))
 
         return Response({
@@ -5136,70 +5289,67 @@ class ContactsView(APIView):
         })
 
     def post(self, request):
-        first_name = (request.data.get("first_name") or "").strip()
+        first_name = (request.data.get("first_name") or request.data.get("name") or "").strip()
         last_name = (request.data.get("last_name") or "").strip()
-        phone_number = (request.data.get("phone_number") or "").strip()
+        phone_number = (request.data.get("phone_number") or request.data.get("phone") or "").strip()
+        exi_id_input = (request.data.get("exi_id") or "").strip()
 
-        if not first_name:
+        if not phone_number and not exi_id_input:
             return Response(
-                {"detail": "First name is required."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if not phone_number:
-            return Response(
-                {"detail": "Phone number is required."},
+                {"detail": "Provide phone_number or exi_id."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        norm_phone = normalize_phone(phone_number)
-        contacts = self._get_contacts(request.user.id)
-
-        # Check if contact with same phone already exists; if so, update name
-        existing = next((c for c in contacts if normalize_phone(c.get("phone_number", "")) == norm_phone), None)
-        now_iso = timezone.now().isoformat()
-
-        if existing:
-            existing["first_name"] = first_name
-            existing["last_name"] = last_name
-            existing["phone_number"] = phone_number
-            existing["updated_at"] = now_iso
-            contact_obj = existing
+        if phone_number:
+            addition_method = "phone"
+            matched_user = _find_user_by_phone(phone_number)
+            if matched_user and matched_user.id == request.user.id:
+                return Response(
+                    {"detail": "Cannot add yourself as a contact."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not first_name and not matched_user:
+                return Response(
+                    {"detail": "First name is required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         else:
-            contact_obj = {
-                "id": str(uuid.uuid4()),
-                "first_name": first_name,
-                "last_name": last_name,
-                "phone_number": phone_number,
-                "created_at": now_iso,
-                "updated_at": now_iso,
-            }
-            contacts.append(contact_obj)
+            addition_method = "exi_id"
+            matched_user = _find_user_by_exi_id(exi_id_input)
+            if not matched_user:
+                return Response(
+                    {"detail": "No EXI user found with this EXI ID."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if matched_user.id == request.user.id:
+                return Response(
+                    {"detail": "Cannot add yourself as a contact."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        self._save_contacts(request.user.id, contacts)
+            target_prefs = get_section_preferences(matched_user.id, "privacy")
+            by_id_perm = target_prefs.get("find_by_exi_id", target_prefs.get("find_by_id", "everyone"))
+            if by_id_perm == "nobody" or (
+                by_id_perm == "contacts" and not are_contacts(matched_user, request.user)
+            ):
+                return Response(
+                    {"detail": "User not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
-        # Check live registered user
-        matched_user = _find_user_by_phone(phone_number)
-        user_data = None
-        conv_id = None
-        if matched_user:
-            user_data = PublicProfileSerializer(matched_user, context={"request": request}).data
-            cid = _get_direct_conversation_id(request.user, matched_user)
-            conv_id = str(cid) if cid else None
+        contact_obj, created = _upsert_user_contact(
+            request.user,
+            first_name=first_name,
+            last_name=last_name,
+            phone_number=phone_number,
+            matched_user=matched_user,
+            addition_method=addition_method,
+            raw_permissions=request.data,
+        )
 
-        response_data = {
-            "id": contact_obj["id"],
-            "first_name": first_name,
-            "last_name": last_name,
-            "name": f"{first_name} {last_name}".strip(),
-            "phone_number": phone_number,
-            "is_registered": bool(matched_user),
-            "user": user_data,
-            "conversation_id": conv_id,
-            "created_at": contact_obj["created_at"],
-            "detail": "Contact saved successfully.",
-        }
-
-        return Response(response_data, status=status.HTTP_201_CREATED if not existing else status.HTTP_200_OK)
+        response_data = _enrich_contact_entry(request, request.user, contact_obj)
+        response_data["detail"] = "Contact saved successfully."
+        return Response(response_data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
 class ContactDetailView(APIView):
@@ -5220,22 +5370,7 @@ class ContactDetailView(APIView):
         c = next((item for item in contacts if item.get("id") == contact_id), None)
         if not c:
             return Response({"detail": "Contact not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        matched_user = _find_user_by_phone(c.get("phone_number", ""))
-        user_data = PublicProfileSerializer(matched_user, context={"request": request}).data if matched_user else None
-        cid = _get_direct_conversation_id(request.user, matched_user) if matched_user else None
-
-        return Response({
-            "id": c["id"],
-            "first_name": c.get("first_name", ""),
-            "last_name": c.get("last_name", ""),
-            "name": f"{c.get('first_name', '')} {c.get('last_name', '')}".strip(),
-            "phone_number": c.get("phone_number", ""),
-            "is_registered": bool(matched_user),
-            "user": user_data,
-            "conversation_id": str(cid) if cid else None,
-            "created_at": c.get("created_at"),
-        })
+        return Response(_enrich_contact_entry(request, request.user, c))
 
     def patch(self, request, contact_id):
         contacts = self._get_contacts(request.user.id)
@@ -5254,14 +5389,34 @@ class ContactDetailView(APIView):
 
         if "phone_number" in request.data:
             phone_val = (request.data["phone_number"] or "").strip()
-            if not phone_val:
+            if not phone_val and c.get("addition_method", "phone") == "phone" and not c.get("exi_id"):
                 return Response({"detail": "Phone number cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
             c["phone_number"] = phone_val
 
+        addition_method = c.get("addition_method") or ("phone" if c.get("phone_number") else "exi_id")
+        updated_perms = _resolve_contact_permissions(
+            addition_method,
+            raw_permissions=request.data,
+            existing_perms=c.get("permissions"),
+        )
+        c["permissions"] = updated_perms
         c["updated_at"] = timezone.now().isoformat()
         self._save_contacts(request.user.id, contacts)
 
-        return Response({"detail": "Contact updated successfully.", "contact": c})
+        matched_user = _resolve_matched_user_for_contact(c)
+        if matched_user:
+            from chats.chat_permissions import sync_contact_permissions_to_direct_chat
+            sync_contact_permissions_to_direct_chat(
+                request.user,
+                matched_user,
+                source=addition_method,
+                permissions=updated_perms,
+            )
+
+        return Response({
+            "detail": "Contact updated successfully.",
+            "contact": _enrich_contact_entry(request, request.user, c),
+        })
 
     def delete(self, request, contact_id):
         contacts = self._get_contacts(request.user.id)
@@ -5351,13 +5506,19 @@ class FindOnExiView(APIView):
         serializer = PublicProfileSerializer(target_user, context={"request": request})
         conv_id = _get_direct_conversation_id(request.user, target_user)
         is_contact = are_contacts(request.user, target_user)
+        addition_method = "exi_id" if search_mode == "exi_id" else "phone"
+        default_permissions = _resolve_contact_permissions(addition_method)
 
         return Response({
             "found": True,
             "search_mode": search_mode,
+            "addition_method": addition_method,
             "user": serializer.data,
             "conversation_id": str(conv_id) if conv_id else None,
             "is_contact": is_contact,
+            "default_permissions": default_permissions,
+            "permission_options": _contact_permission_metadata(),
+            "add_contact_endpoint": "/api/contacts/",
         })
 
 
@@ -5492,25 +5653,58 @@ class UserQRCodeView(APIView):
                 "resolved": True,
                 "entity_type": "business",
                 "is_business": True,
+                "addition_method": "exi_id",
                 "business": biz_data,
                 "conversation_id": str(conv_id) if conv_id else None,
                 "is_contact": are_contacts(request.user, target),
-                "actions": actions,
+                "default_permissions": _resolve_contact_permissions("exi_id"),
+                "permission_options": _contact_permission_metadata(),
+                "actions": {
+                    **actions,
+                    "can_add_contact": target.id != request.user.id,
+                    "add_contact_endpoint": "/api/contacts/",
+                    "add_contact_payload": {
+                        "exi_id": target.exi_id,
+                        "first_name": target.business_name or target.display_name or target.username,
+                    },
+                },
             })
 
         # Step 2: Identified as Regular User
+        auto_add = bool(request.data.get("auto_add", False))
+        saved_contact = None
+        if auto_add and target.id != request.user.id:
+            c_obj, _ = _upsert_user_contact(
+                request.user,
+                first_name=(request.data.get("first_name") or target.display_name or target.full_name or target.username),
+                matched_user=target,
+                addition_method="exi_id",
+                raw_permissions=request.data,
+            )
+            saved_contact = _enrich_contact_entry(request, request.user, c_obj)
+
         serializer = PublicProfileSerializer(target, context={"request": request})
         return Response({
             "resolved": True,
             "entity_type": "user",
             "is_business": False,
+            "addition_method": "exi_id",
             "user": serializer.data,
             "conversation_id": str(conv_id) if conv_id else None,
             "is_contact": are_contacts(request.user, target),
+            "default_permissions": _resolve_contact_permissions("exi_id"),
+            "permission_options": _contact_permission_metadata(),
+            "saved_contact": saved_contact,
             "actions": {
                 "can_chat": True,
                 "chat_endpoint": "/api/chats/start/",
                 "can_say_hi": True,
+                "can_add_contact": target.id != request.user.id,
+                "add_contact_endpoint": "/api/contacts/",
+                "add_contact_payload": {
+                    "exi_id": target.exi_id,
+                    "first_name": target.display_name or target.full_name or target.username,
+                },
             }
         })
 
