@@ -106,6 +106,70 @@ def _default_group_meta(name, owner_id, description="", require_approval=False, 
     }
 
 
+MAX_GROUP_MEMBERS = 256
+
+
+def _parse_member_refs(member_ids, member_exi_ids=None):
+    """Members may be given by user id (int / numeric string) or exi_id.
+    Returns (user_ids, exi_ids) as sets; anything else is ignored."""
+    user_ids, exi_ids = set(), set()
+    for raw in member_ids or []:
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            user_ids.add(raw)
+        elif isinstance(raw, str) and raw.strip():
+            value = raw.strip()
+            if value.isdigit():
+                user_ids.add(int(value))
+            else:
+                exi_ids.add(value.upper())
+    if isinstance(member_exi_ids, list):
+        exi_ids.update(str(e).strip().upper() for e in member_exi_ids if str(e).strip())
+    return user_ids, exi_ids
+
+
+def _display_name(user):
+    return getattr(user, "display_name", None) or getattr(user, "full_name", None) or user.username
+
+
+def _announce_members_added(conversation, meta, actor, added_users):
+    """After an admin adds people: each of them hears they were added (an
+    in-app notification + push, and an inbox frame so the group shows up at
+    once), and everyone already in the group gets a frame to refresh its
+    roster. Best effort: a failed notification never undoes the add."""
+    from .utils import broadcast_inbox_event, create_notification
+
+    gid = str(conversation.id)
+    group_name = meta.get("name") or "a group"
+    actor_name = _display_name(actor)
+    added_ids = [u.id for u in added_users]
+
+    for u in added_users:
+        try:
+            broadcast_inbox_event(u.id, "group_added", gid, actor.id)
+            create_notification(
+                recipient=u,
+                sender=actor,
+                notification_type="system",
+                title=group_name,
+                body=f"{actor_name} added you",
+                conversation=conversation,
+                data={"kind": "group_added", "group_id": gid},
+            )
+        except Exception:
+            logger.exception("Could not tell user %s they joined group %s", u.id, gid)
+
+    others = ConversationParticipant.objects.filter(
+        conversation=conversation, deleted_at__isnull=True
+    ).exclude(user_id__in=added_ids).values_list("user_id", flat=True)
+    for uid in others:
+        try:
+            broadcast_inbox_event(uid, "group_members_changed", gid, actor.id)
+        except Exception:
+            logger.exception("Could not refresh group %s roster for %s", gid, uid)
+
+
 def _generate_invite_code():
     chars = string.ascii_letters + string.digits
     return "".join(secrets.choice(chars) for _ in range(16))
@@ -215,22 +279,7 @@ class CreateGroupView(APIView):
             create_group_invitation,
         )
 
-        # Members may be given by user id (int / numeric string) or exi_id.
-        user_ids, exi_ids = set(), set()
-        for raw in member_ids:
-            if isinstance(raw, bool):
-                continue
-            if isinstance(raw, int):
-                user_ids.add(raw)
-            elif isinstance(raw, str) and raw.strip():
-                value = raw.strip()
-                if value.isdigit():
-                    user_ids.add(int(value))
-                else:
-                    exi_ids.add(value.upper())
-        member_exi_ids = request.data.get("member_exi_ids") or []
-        if isinstance(member_exi_ids, list):
-            exi_ids.update(str(e).strip().upper() for e in member_exi_ids if str(e).strip())
+        user_ids, exi_ids = _parse_member_refs(member_ids, request.data.get("member_exi_ids"))
 
         valid_members = list(
             User.objects.filter(is_active=True).filter(
@@ -408,6 +457,21 @@ class GroupMembersView(APIView):
         return Response({"group_id": str(group_id), "member_count": len(members), "members": members})
 
     def post(self, request, group_id):
+        """Add people straight into the group.
+
+        Body: { member_ids: [user id | exi_id, ...], member_exi_ids?: [...] }
+
+        Each person lands in exactly one bucket of the answer:
+        - added_user_ids    now members (removed members come back too)
+        - invited_user_ids  their privacy settings don't allow being added,
+                            so they were sent an invitation instead
+        - already_member_ids  were in the group already
+        - blocked_user_ids  you and they have blocked one another
+        - not_found         ids / exi_ids that match no active account
+        The 256-member cap counts only the people actually being added, and
+        is checked under a row lock so two admins adding at once can't
+        overfill the group.
+        """
         participant = _get_participant(request.user, group_id)
         if not participant:
             return Response({"detail": "Group not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -416,68 +480,138 @@ class GroupMembersView(APIView):
             return Response({"detail": "Not a group."}, status=status.HTTP_400_BAD_REQUEST)
 
         meta = _get_group_meta(group_id) or {}
-        perms = meta.get("permissions", {})
-        add_members_perm = perms.get("add_members", "admins")
-        if add_members_perm == "admins" and not _is_admin(request.user.id, meta):
+        add_members_perm = (meta.get("permissions") or {}).get("add_members", "admins")
+        if add_members_perm != "everyone" and not _is_admin(request.user.id, meta):
             return Response({"detail": "Only admins can add members."}, status=status.HTTP_403_FORBIDDEN)
 
         member_ids = request.data.get("member_ids") or []
-        if not isinstance(member_ids, list) or not member_ids:
+        if not isinstance(member_ids, list):
+            return Response({"detail": "member_ids must be a list."}, status=status.HTTP_400_BAD_REQUEST)
+        user_ids, exi_ids = _parse_member_refs(member_ids, request.data.get("member_exi_ids"))
+        if not user_ids and not exi_ids:
             return Response({"detail": "member_ids list is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(user_ids) + len(exi_ids) > MAX_GROUP_MEMBERS:
+            return Response(
+                {"detail": f"You can add at most {MAX_GROUP_MEMBERS} people at once."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        current_count = ConversationParticipant.objects.filter(
-            conversation=conversation, deleted_at__isnull=True
-        ).count()
-        if current_count + len(member_ids) > 256:
-            return Response({"detail": "Group cannot exceed 256 members."}, status=status.HTTP_400_BAD_REQUEST)
-
-        added = []
-        invited = []
-        restrictions = []
+        candidates = list(
+            User.objects.filter(is_active=True)
+            .filter(Q(id__in=user_ids) | Q(exi_id__in=exi_ids))
+            .exclude(id=request.user.id)
+        )
+        found_ids = {u.id for u in candidates}
+        found_exi = {(u.exi_id or "").upper() for u in candidates}
+        not_found = [i for i in sorted(user_ids) if i not in found_ids and i != request.user.id]
+        not_found += [e for e in sorted(exi_ids) if e not in found_exi]
 
         from accounts.user_preferences import can_user_add_to_group, create_group_invitation
+        from .utils import blocked_user_ids
 
-        for uid in member_ids:
-            try:
-                target_user = User.objects.get(id=uid, is_active=True)
-            except User.DoesNotExist:
-                continue
+        blocked_ids = blocked_user_ids(request.user)
+        blocked, to_check = [], []
+        for u in candidates:
+            (blocked if u.id in blocked_ids else to_check).append(u)
 
-            allowed, reason = can_user_add_to_group(request.user, target_user)
-            if not allowed:
-                create_group_invitation(group_id, request.user, target_user)
-                invited.append(uid)
-                restrictions.append({
-                    "user_id": uid,
-                    "username": target_user.username,
-                    "reason": reason,
-                })
-                continue
+        with transaction.atomic():
+            # Serialises concurrent adds to this group (the count below).
+            Conversation.objects.select_for_update().filter(pk=conversation.pk).first()
+            rows = {
+                p.user_id: p
+                for p in ConversationParticipant.objects.filter(
+                    conversation=conversation, user__in=to_check
+                )
+            }
+            active_count = ConversationParticipant.objects.filter(
+                conversation=conversation, deleted_at__isnull=True
+            ).count()
 
-            p, created = ConversationParticipant.objects.get_or_create(
-                conversation=conversation,
-                user_id=uid,
-                defaults={"deleted_at": None},
+            already, invited_users, restrictions, to_add = [], [], [], []
+            for u in to_check:
+                row = rows.get(u.id)
+                if row is not None and row.deleted_at is None:
+                    already.append(u.id)
+                    continue
+                allowed, reason = can_user_add_to_group(request.user, u)
+                if not allowed:
+                    invited_users.append(u)
+                    restrictions.append({"user_id": u.id, "username": u.username, "reason": reason})
+                    continue
+                to_add.append(u)
+
+            free = MAX_GROUP_MEMBERS - active_count
+            if len(to_add) > free:
+                return Response(
+                    {
+                        "detail": (
+                            f"Group cannot exceed {MAX_GROUP_MEMBERS} members. "
+                            f"Only {max(free, 0)} more can join."
+                        ),
+                        "available_slots": max(free, 0),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            now = timezone.now()
+            for u in to_add:
+                row = rows.get(u.id)
+                if row is None:
+                    ConversationParticipant.objects.create(conversation=conversation, user=u)
+                else:
+                    # Back after being removed: a fresh start, so they don't
+                    # get the history from while they were away.
+                    row.deleted_at = None
+                    row.cleared_at = now
+                    row.joined_at = now
+                    row.unread_count = 0
+                    row.is_archived = False
+                    row.save(update_fields=[
+                        "deleted_at", "cleared_at", "joined_at", "unread_count", "is_archived",
+                    ])
+
+        added_ids = [u.id for u in to_add]
+        if added_ids:
+            # Added by an admin: any join request they had is settled.
+            pending = meta.get("pending_approvals") or []
+            kept = [p for p in pending if p.get("user_id") not in added_ids]
+            if len(kept) != len(pending):
+                meta["pending_approvals"] = kept
+                _save_group_meta(group_id, meta)
+            # Moves the group up the inbox for everyone, like a new message.
+            conversation.save(update_fields=["updated_at"])
+
+        for u in invited_users:
+            create_group_invitation(group_id, request.user, u)
+
+        if added_ids:
+            transaction.on_commit(
+                lambda: _announce_members_added(conversation, meta, request.user, to_add)
             )
-            if not created and p.deleted_at is not None:
-                p.deleted_at = None
-                p.save(update_fields=["deleted_at"])
-                added.append(uid)
-            elif created:
-                added.append(uid)
 
         msg_parts = []
-        if added:
-            msg_parts.append(f"{len(added)} member(s) added")
-        if invited:
-            msg_parts.append(f"{len(invited)} invitation(s) sent")
+        if added_ids:
+            msg_parts.append(f"{len(added_ids)} member(s) added")
+        if invited_users:
+            msg_parts.append(f"{len(invited_users)} invitation(s) sent")
+        if already:
+            msg_parts.append(f"{len(already)} already in the group")
+        if blocked:
+            msg_parts.append(f"{len(blocked)} blocked")
         detail_msg = ", ".join(msg_parts) + "." if msg_parts else "No members added."
 
         return Response({
             "detail": detail_msg,
-            "added_user_ids": added,
-            "invited_user_ids": invited,
+            "group_id": str(conversation.id),
+            "added_user_ids": added_ids,
+            "invited_user_ids": [u.id for u in invited_users],
+            "already_member_ids": already,
+            "blocked_user_ids": [u.id for u in blocked],
+            "not_found": not_found,
             "restrictions": restrictions,
+            "member_count": ConversationParticipant.objects.filter(
+                conversation=conversation, deleted_at__isnull=True
+            ).count(),
         })
 
 

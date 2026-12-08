@@ -1,0 +1,123 @@
+"""POST groups/<id>/members/ — admins adding people straight into a group."""
+from unittest import mock
+
+from django.core.cache import cache
+from django.test import override_settings
+from rest_framework.test import APITestCase
+
+from accounts.models import BlockedUser
+from accounts.user_preferences import update_section_preferences
+from chats.models import ConversationParticipant
+from chats.tests import IN_MEMORY_LAYER, _token, _user
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class GroupAddMembersTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.admin = _user("admin")
+        self.member = _user("member")
+        self.newbie = _user("newbie")
+        self._as(self.admin)
+        res = self.client.post(
+            "/api/groups/", {"name": "Trip", "member_ids": [self.member.id]}, format="json"
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.gid = res.json()["group_id"]
+        self.url = f"/api/groups/{self.gid}/members/"
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _active(self, user):
+        return ConversationParticipant.objects.filter(
+            conversation_id=self.gid, user=user, deleted_at__isnull=True
+        ).exists()
+
+    def test_admin_adds_directly_and_people_are_told(self):
+        with mock.patch("chats.group_views._announce_members_added") as announce, \
+                self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["added_user_ids"], [self.newbie.id])
+        self.assertEqual(body["member_count"], 3)
+        self.assertTrue(self._active(self.newbie))
+        announce.assert_called_once()
+        self.assertEqual([u.id for u in announce.call_args.args[3]], [self.newbie.id])
+
+    def test_announcement_notifies_the_added_person(self):
+        from chats.models import Notification
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
+        n = Notification.objects.get(recipient=self.newbie)
+        self.assertEqual(n.notification_type, "system")
+        self.assertIn("added you", n.body)
+
+    def test_by_exi_id_with_duplicates_and_unknowns(self):
+        res = self.client.post(
+            self.url,
+            {"member_ids": [self.newbie.exi_id.lower(), str(self.newbie.id), 999999, "NOPE123"]},
+            format="json",
+        )
+        body = res.json()
+        self.assertEqual(body["added_user_ids"], [self.newbie.id])
+        self.assertIn(999999, body["not_found"])
+        self.assertIn("NOPE123", body["not_found"])
+
+    def test_existing_member_is_reported_not_re_added(self):
+        res = self.client.post(self.url, {"member_ids": [self.member.id]}, format="json")
+        body = res.json()
+        self.assertEqual(body["added_user_ids"], [])
+        self.assertEqual(body["already_member_ids"], [self.member.id])
+
+    def test_non_admin_is_refused_unless_group_lets_everyone_add(self):
+        self._as(self.member)
+        res = self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
+        self.assertEqual(res.status_code, 403)
+        self._as(self.admin)
+        self.client.patch(
+            f"/api/groups/{self.gid}/permissions/", {"add_members": "everyone"}, format="json"
+        )
+        self._as(self.member)
+        res = self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(self._active(self.newbie))
+
+    def test_privacy_nobody_gets_an_invitation_instead(self):
+        update_section_preferences(self.newbie.id, "group_settings", {"who_can_add_to_groups": "nobody"})
+        res = self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
+        body = res.json()
+        self.assertEqual(body["invited_user_ids"], [self.newbie.id])
+        self.assertFalse(self._active(self.newbie))
+
+    def test_blocked_people_are_not_added(self):
+        BlockedUser.objects.create(blocker=self.newbie, blocked=self.admin)
+        res = self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
+        self.assertEqual(res.json()["blocked_user_ids"], [self.newbie.id])
+        self.assertFalse(self._active(self.newbie))
+
+    def test_removed_member_comes_back_without_old_history(self):
+        self.client.delete(f"{self.url}{self.member.id}/")
+        self.assertFalse(self._active(self.member))
+        res = self.client.post(self.url, {"member_ids": [self.member.id]}, format="json")
+        self.assertEqual(res.json()["added_user_ids"], [self.member.id])
+        row = ConversationParticipant.objects.get(conversation_id=self.gid, user=self.member)
+        self.assertIsNone(row.deleted_at)
+        self.assertIsNotNone(row.cleared_at)
+
+    def test_cap_counts_only_new_people(self):
+        with mock.patch("chats.group_views.MAX_GROUP_MEMBERS", 3):
+            res = self.client.post(
+                self.url, {"member_ids": [self.member.id, self.newbie.id]}, format="json"
+            )
+            self.assertEqual(res.status_code, 200, res.content)
+            extra = _user("extra")
+            res = self.client.post(self.url, {"member_ids": [extra.id]}, format="json")
+            self.assertEqual(res.status_code, 400)
+            self.assertEqual(res.json()["available_slots"], 0)
+
+    def test_empty_or_bad_body(self):
+        self.assertEqual(self.client.post(self.url, {"member_ids": []}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(self.url, {"member_ids": "1"}, format="json").status_code, 400)

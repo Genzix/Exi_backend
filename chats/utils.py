@@ -904,6 +904,24 @@ def create_notification(
     return notification
 
 
+def broadcast_inbox_event(user_id, event_type, conversation_id, sender_id=None):
+    """A chat-level change that isn't a message (e.g. `group_added`,
+    `group_members_changed`), on the user's own `ws/calls/` socket so the
+    inbox and rosters refresh without polling."""
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    async_to_sync(channel_layer.group_send)(
+        f'user_calls_{user_id}',
+        {
+            'type': 'inbox_event',
+            'event_type': event_type,
+            'chat_id': str(conversation_id),
+            'sender_id': sender_id,
+        },
+    )
+
+
 def broadcast_chat_activity(user_id, conversation_id, message):
     """Tell a user's app (on `ws/calls/`) that a chat got a new message, so
     the inbox can move it up without polling. Rides the user's own group."""
