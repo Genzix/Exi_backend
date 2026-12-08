@@ -170,6 +170,47 @@ def _announce_members_added(conversation, meta, actor, added_users):
             logger.exception("Could not refresh group %s roster for %s", gid, uid)
 
 
+def _drop_admin(group_id, meta, user_id):
+    """Out of the group means out of its admins: coming back later (added
+    again, or by link) starts as a plain member."""
+    admin_ids = meta.get("admin_ids") or []
+    if user_id in admin_ids and user_id != meta.get("owner_id"):
+        meta["admin_ids"] = [uid for uid in admin_ids if uid != user_id]
+        _save_group_meta(group_id, meta)
+
+
+def _announce_roles_changed(conversation, meta, actor, promoted_id=None, extra_ids=()):
+    """Roles or the roster changed: every member's app refreshes the group
+    (and so do [extra_ids], e.g. who was just removed); a newly promoted
+    admin is also told. Best effort, never undoes the change."""
+    from .utils import broadcast_inbox_event, create_notification
+
+    gid = str(conversation.id)
+    ids = set(
+        ConversationParticipant.objects.filter(
+            conversation=conversation, deleted_at__isnull=True
+        ).values_list("user_id", flat=True)
+    ) | set(extra_ids)
+    for uid in ids:
+        try:
+            broadcast_inbox_event(uid, "group_members_changed", gid, actor.id)
+        except Exception:
+            logger.exception("Could not refresh group %s for %s", gid, uid)
+    if promoted_id and promoted_id != actor.id:
+        try:
+            create_notification(
+                recipient=User.objects.get(id=promoted_id),
+                sender=actor,
+                notification_type="system",
+                title=meta.get("name") or "Group",
+                body=f"{_display_name(actor)} made you a group admin",
+                conversation=conversation,
+                data={"kind": "group_admin", "group_id": gid},
+            )
+        except Exception:
+            logger.exception("Could not tell %s they are admin of %s", promoted_id, gid)
+
+
 def _generate_invite_code():
     chars = string.ascii_letters + string.digits
     return "".join(secrets.choice(chars) for _ in range(16))
@@ -637,6 +678,15 @@ class GroupMemberRemoveView(APIView):
 
         if meta.get("owner_id") == user_id and not is_self:
             return Response({"detail": "Cannot remove the group owner."}, status=status.HTTP_403_FORBIDDEN)
+        if (
+            not is_self
+            and _is_admin(user_id, meta)
+            and request.user.id != meta.get("owner_id")
+        ):
+            return Response(
+                {"detail": "Only the group owner can remove an admin."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         try:
             target = ConversationParticipant.objects.get(
@@ -647,9 +697,11 @@ class GroupMemberRemoveView(APIView):
 
         target.deleted_at = timezone.now()
         target.save(update_fields=["deleted_at"])
+        _drop_admin(group_id, meta, user_id)
         # Out of the group means out of its call too (and its LiveKit room).
         from .group_calls import remove_member_from_live_call
         remove_member_from_live_call(conversation.id, user_id)
+        _announce_roles_changed(conversation, meta, request.user, extra_ids=[user_id])
         return Response({"detail": "Member removed from group."})
 
 
@@ -955,6 +1007,8 @@ class GroupAdminControlsView(APIView):
             return Response({"detail": "Only admins can manage admin roles."}, status=status.HTTP_403_FORBIDDEN)
 
         action = request.data.get("action")
+        if action == "transfer":  # the app's name for it
+            action = "transfer_ownership"
         target_user_id = request.data.get("user_id")
 
         if action not in ("promote", "demote", "transfer_ownership"):
@@ -981,6 +1035,13 @@ class GroupAdminControlsView(APIView):
         elif action == "demote":
             if meta.get("owner_id") == target_user_id:
                 return Response({"detail": "Cannot demote the group owner."}, status=status.HTTP_400_BAD_REQUEST)
+            # Admins can't strip each other: only the owner dismisses an
+            # admin, though anyone may step down themself.
+            if request.user.id not in (meta.get("owner_id"), target_user_id):
+                return Response(
+                    {"detail": "Only the group owner can dismiss an admin."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
             admin_ids = [uid for uid in admin_ids if uid != target_user_id]
             detail = "User demoted from admin."
         elif action == "transfer_ownership":
@@ -993,8 +1054,13 @@ class GroupAdminControlsView(APIView):
                 admin_ids.append(request.user.id)
             detail = f"Ownership transferred to user {target_user_id}."
 
+        was_admin = _is_admin(target_user_id, meta)
         meta["admin_ids"] = admin_ids
         _save_group_meta(group_id, meta)
+        _announce_roles_changed(
+            conversation, meta, request.user,
+            promoted_id=target_user_id if (action != "demote" and not was_admin) else None,
+        )
         return Response({
             "detail": detail,
             "owner_id": meta.get("owner_id"),
@@ -1261,6 +1327,8 @@ class GroupLeaveView(APIView):
 
         participant.deleted_at = timezone.now()
         participant.save(update_fields=["deleted_at"])
+        _drop_admin(group_id, meta, request.user.id)
+        _announce_roles_changed(conversation, meta, request.user)
         return Response({"detail": "You have left the group."})
 
 

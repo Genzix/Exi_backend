@@ -87,6 +87,11 @@ class GroupAddMembersTests(APITestCase):
 
     def test_privacy_nobody_gets_an_invitation_instead(self):
         update_section_preferences(self.newbie.id, "group_settings", {"who_can_add_to_groups": "nobody"})
+        # Preferences outlive the test's DB rollback: don't leak into others.
+        self.addCleanup(
+            update_section_preferences, self.newbie.id, "group_settings",
+            {"who_can_add_to_groups": "everyone"},
+        )
         res = self.client.post(self.url, {"member_ids": [self.newbie.id]}, format="json")
         body = res.json()
         self.assertEqual(body["invited_user_ids"], [self.newbie.id])
@@ -121,3 +126,67 @@ class GroupAddMembersTests(APITestCase):
     def test_empty_or_bad_body(self):
         self.assertEqual(self.client.post(self.url, {"member_ids": []}, format="json").status_code, 400)
         self.assertEqual(self.client.post(self.url, {"member_ids": "1"}, format="json").status_code, 400)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class GroupAdminRoleTests(APITestCase):
+    """POST groups/<id>/admins/ and removing admins."""
+
+    def setUp(self):
+        cache.clear()
+        self.owner, self.a, self.b = _user("owner"), _user("alice"), _user("bob")
+        self._as(self.owner)
+        res = self.client.post(
+            "/api/groups/", {"name": "Team", "member_ids": [self.a.id, self.b.id]}, format="json"
+        )
+        self.gid = res.json()["group_id"]
+        self.admins = f"/api/groups/{self.gid}/admins/"
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _role(self, user, action):
+        return self.client.post(self.admins, {"action": action, "user_id": user.id}, format="json")
+
+    def _admin_ids(self):
+        return self.client.get(f"/api/groups/{self.gid}/").json()["admin_ids"]
+
+    def test_owner_promotes_and_member_is_notified(self):
+        from chats.models import Notification
+
+        res = self._role(self.a, "promote")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertIn(self.a.id, res.json()["admin_ids"])
+        self.assertTrue(
+            Notification.objects.filter(recipient=self.a, body__contains="admin").exists()
+        )
+
+    def test_non_admin_cannot_promote(self):
+        self._as(self.a)
+        self.assertEqual(self._role(self.b, "promote").status_code, 403)
+
+    def test_admin_cannot_dismiss_another_admin_but_can_step_down(self):
+        self._role(self.a, "promote")
+        self._role(self.b, "promote")
+        self._as(self.a)
+        self.assertEqual(self._role(self.b, "demote").status_code, 403)
+        self.assertEqual(self._role(self.a, "demote").status_code, 200)
+        self.assertNotIn(self.a.id, self._admin_ids())
+
+    def test_only_owner_removes_an_admin(self):
+        self._role(self.a, "promote")
+        self._role(self.b, "promote")
+        self._as(self.a)
+        res = self.client.delete(f"/api/groups/{self.gid}/members/{self.b.id}/")
+        self.assertEqual(res.status_code, 403)
+
+    def test_removed_admin_comes_back_as_plain_member(self):
+        self._role(self.a, "promote")
+        self.client.delete(f"/api/groups/{self.gid}/members/{self.a.id}/")
+        self.client.post(f"/api/groups/{self.gid}/members/", {"member_ids": [self.a.id]}, format="json")
+        self.assertNotIn(self.a.id, self._admin_ids())
+
+    def test_transfer_alias(self):
+        res = self._role(self.a, "transfer")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["owner_id"], self.a.id)
