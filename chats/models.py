@@ -111,6 +111,12 @@ class Message(models.Model):
     # e.g. a video's first frame. Kept after the file itself is purged, so the
     # bubble still shows what it was. Capped by media_retention.clean_thumbnail.
     attachment_thumbnail = models.TextField(blank=True, default='')
+    # Voice notes and audio: the length and the waveform (bar heights, 0..1)
+    # the sender's phone measured while recording. They let the other side
+    # draw the bubble, with its real length and shape, before downloading the
+    # file, and keep drawing it after the file is purged. Null when unknown.
+    attachment_duration_seconds = models.PositiveIntegerField(null=True, blank=True)
+    attachment_waveform = models.JSONField(null=True, blank=True)
 
     # Albums. Several photos/videos picked together are still one message
     # each (own file, own retention clock, own delete), but they share an

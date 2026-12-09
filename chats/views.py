@@ -1274,6 +1274,9 @@ class SendMediaMessageView(APIView):
             attachment_mime_type=uploaded_file.content_type or "",
             attachment_size=uploaded_file.size,
             attachment_thumbnail=serializer.validated_data.get("thumbnail", ""),
+            **MediaMessageUploadSerializer.audio_fields(
+                serializer.validated_data, serializer.validated_data["media_type"]
+            ),
             **album,
         )
         Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
@@ -3871,6 +3874,9 @@ class MediaCompleteView(APIView):
                 attachment_size=media.file_size,
                 attachment_thumbnail=serializer.validated_data.get('thumbnail', ''),
                 media=media,
+                **MediaCompleteSerializer.audio_fields(
+                    serializer.validated_data, media.media_type
+                ),
                 **album,
             )
             Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())

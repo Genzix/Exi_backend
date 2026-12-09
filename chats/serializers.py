@@ -255,6 +255,12 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
     # Small base64 JPEG preview from the sender (a video's first frame); stays
     # after the file is purged.
     attachment_thumbnail = serializers.CharField(read_only=True)
+    # Voice notes and audio: length in whole seconds and the waveform (bar
+    # heights 0..1) from the sender's phone. Null when not known.
+    duration_seconds = serializers.IntegerField(
+        source='attachment_duration_seconds', read_only=True, allow_null=True
+    )
+    waveform = serializers.JSONField(source='attachment_waveform', read_only=True)
     # For message_type='call': what happened, for the client to word from
     # its own side ("Missed voice call" vs "No answer"). Null otherwise.
     call_log = serializers.SerializerMethodField()
@@ -267,6 +273,7 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
             'attachment_name', 'attachment_mime_type', 'attachment_size',
             'attachment_available', 'attachment_expires_at', 'attachment_purged_at',
             'attachment_cleared', 'attachment_thumbnail',
+            'duration_seconds', 'waveform',
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
             'reactions', 'is_starred', 'forwarded_from', 'scheduled_for', 'is_scheduled',
@@ -626,7 +633,87 @@ def _validated_thumbnail(value):
         raise serializers.ValidationError(str(e))
 
 
-class MediaCompleteSerializer(serializers.Serializer):
+# A voice note's waveform is a handful of bar heights for drawing a bubble,
+# not a recording: more than this many bars is refused.
+AUDIO_WAVEFORM_MAX_BARS = 128
+# Longest audio a sender can describe, in seconds (a day).
+AUDIO_MAX_DURATION_SECONDS = 24 * 60 * 60
+
+
+class AudioWaveformField(serializers.Field):
+    """Bar heights, 0..1, for a voice note's bubble.
+
+    Takes a JSON list, or, from a multipart form, that list as a JSON string
+    or comma-separated numbers. Each value is clamped to 0..1 and rounded to
+    two places, which is all a bubble can draw.
+    """
+
+    default_error_messages = {
+        'invalid': 'Waveform must be a list of numbers between 0 and 1.',
+        'too_long': f'Waveform can have at most {AUDIO_WAVEFORM_MAX_BARS} bars.',
+    }
+
+    def to_internal_value(self, data):
+        import json
+
+        if isinstance(data, str):
+            text = data.strip()
+            if not text:
+                return None
+            if text.startswith('['):
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    self.fail('invalid')
+            else:
+                data = text.split(',')
+        if not isinstance(data, (list, tuple)):
+            self.fail('invalid')
+        if len(data) > AUDIO_WAVEFORM_MAX_BARS:
+            self.fail('too_long')
+        bars = []
+        for value in data:
+            if isinstance(value, bool):
+                self.fail('invalid')
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                self.fail('invalid')
+            if number != number:  # NaN
+                self.fail('invalid')
+            bars.append(round(min(max(number, 0.0), 1.0), 2))
+        return bars or None
+
+    def to_representation(self, value):
+        return value
+
+
+class AudioDetailsMixin(serializers.Serializer):
+    """The optional length and waveform a voice note or audio file is sent
+    with. Ignored for every other kind of media."""
+
+    duration_seconds = serializers.FloatField(
+        required=False, min_value=0, max_value=AUDIO_MAX_DURATION_SECONDS
+    )
+    waveform = AudioWaveformField(required=False, allow_null=True)
+
+    @staticmethod
+    def audio_fields(validated_data, media_type):
+        """The Message fields to save for [media_type]: empty unless it is
+        audio or a voice note."""
+        if media_type not in ('audio', 'voice'):
+            return {}
+        fields = {}
+        duration = validated_data.get('duration_seconds')
+        if duration is not None:
+            fields['attachment_duration_seconds'] = int(round(duration))
+        waveform = validated_data.get('waveform')
+        if waveform:
+            fields['attachment_waveform'] = waveform
+        return fields
+
+
+class MediaCompleteSerializer(AudioDetailsMixin, serializers.Serializer):
     media_id = serializers.UUIDField()
     chat_id = serializers.UUIDField(required=False)
     caption = serializers.CharField(required=False, allow_blank=True, max_length=2000)
@@ -665,7 +752,7 @@ class MediaCompleteSerializer(serializers.Serializer):
         return data
 
 
-class MediaMessageUploadSerializer(serializers.Serializer):
+class MediaMessageUploadSerializer(AudioDetailsMixin, serializers.Serializer):
     ALLOWED_MIME_PREFIXES = {
         'image': ('image/',),
         'video': ('video/',),
