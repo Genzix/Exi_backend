@@ -76,6 +76,7 @@ class Message(models.Model):
     reply_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='replies')
     scheduled_for = models.DateTimeField(null=True, blank=True)
     is_scheduled = models.BooleanField(default=False)
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
 
     # For message_type='call': the call this entry logs in the thread
     # (see chats/call_messages.py). One-to-one, so a call is logged once no
@@ -138,13 +139,25 @@ class Message(models.Model):
     def save(self, *args, **kwargs):
         # Every way a message is made (REST, socket, admin) gets its
         # retention clock here, so no create site can forget it.
-        if (
-            self._state.adding
-            and self.attachment_expires_at is None
-            and (self.attachment or self.media_id)
-        ):
-            from .media_retention import initial_expiry
-            self.attachment_expires_at = initial_expiry(self.scheduled_for)
+        if self._state.adding:
+            if (
+                self.attachment_expires_at is None
+                and (self.attachment or self.media_id)
+            ):
+                from .media_retention import initial_expiry
+                self.attachment_expires_at = initial_expiry(self.scheduled_for)
+
+            if self.expires_at is None and self.conversation_id:
+                dur = (
+                    Conversation.objects.filter(id=self.conversation_id)
+                    .values_list('disappearing_duration', flat=True)
+                    .first()
+                )
+                if dur and dur > 0:
+                    from datetime import timedelta
+                    from django.utils import timezone
+
+                    self.expires_at = timezone.now() + timedelta(seconds=dur)
         super().save(*args, **kwargs)
 
 

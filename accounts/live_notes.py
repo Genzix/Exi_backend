@@ -192,7 +192,32 @@ def clear_live_note(user):
         user.save(update_fields=["status_message"])
     except Exception:
         pass
+    broadcast_live_note_update(user, None, action="cleared")
     return {"detail": "Live note cleared successfully."}
+
+
+def broadcast_live_note_update(user, note_record, action="set"):
+    """Broadcast a user's live note update to their own socket and all contacts/chat partners."""
+    try:
+        from asgiref.sync import async_to_sync
+        from channels.layers import get_channel_layer
+
+        channel_layer = get_channel_layer()
+        if channel_layer is None:
+            return
+
+        recipient_ids = set(_get_live_note_audience_user_ids(user))
+        recipient_ids.add(user.id)
+        payload = {
+            "type": "live_note_updated",
+            "user_id": user.id,
+            "action": action,
+            "live_note": note_record,
+        }
+        for uid in recipient_ids:
+            async_to_sync(channel_layer.group_send)(f"user_notes_{uid}", payload)
+    except Exception:
+        pass
 
 
 def set_live_note(user, data):
@@ -283,13 +308,12 @@ def set_live_note(user, data):
     except Exception:
         pass
 
+    broadcast_live_note_update(user, note_record, action="set")
     return note_record, None
 
 
-def get_contacts_live_notes_feed(user):
-    """
-    Collects active live notes from user's contacts and recent direct chat partners.
-    """
+def _get_live_note_audience_user_ids(user):
+    """Return user IDs of contacts and recent direct chat partners for `user`."""
     from accounts.user_preferences import get_section_preferences
     from chats.models import ConversationParticipant
     User = get_user_model()
@@ -330,6 +354,16 @@ def get_contacts_live_notes_feed(user):
     )
     for uid in conv_partner_ids:
         contact_user_ids.add(uid)
+
+    return contact_user_ids
+
+
+def get_contacts_live_notes_feed(user):
+    """
+    Collects active live notes from user's contacts and recent direct chat partners.
+    """
+    User = get_user_model()
+    contact_user_ids = _get_live_note_audience_user_ids(user)
 
     feed = []
     if contact_user_ids:

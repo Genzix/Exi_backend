@@ -1130,3 +1130,96 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         return Call.objects.filter(id=call_id).filter(
             models.Q(caller_id=user_id) | models.Q(callee_id=user_id)
         ).exists()
+
+
+class LiveNotesConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
+    """Real-time WebSocket for Live Notes updates, setting, clearing, and feed."""
+
+    async def connect(self):
+        user = self.scope["user"]
+        if user.is_anonymous:
+            await self.close()
+            return
+
+        self.notes_group = f"user_notes_{user.id}"
+        await self.channel_layer.group_add(self.notes_group, self.channel_name)
+        await self._join_session_group()
+        await self.accept()
+
+    async def disconnect(self, close_code):
+        if hasattr(self, "notes_group"):
+            await self.channel_layer.group_discard(self.notes_group, self.channel_name)
+        await self._leave_session_group()
+
+    async def receive(self, text_data):
+        try:
+            data = json.loads(text_data or "")
+        except (TypeError, ValueError):
+            await self.send(text_data=json.dumps({"type": "error", "detail": "Invalid JSON."}))
+            return
+        if not isinstance(data, dict):
+            return
+
+        action = data.get("action")
+        user = self.scope["user"]
+
+        if action == "ping":
+            await self.send(text_data=json.dumps({"type": "pong"}))
+        elif action == "get_feed":
+            from accounts.live_notes import get_contacts_live_notes_feed, get_live_note
+
+            my_note = await sync_to_async(get_live_note)(user.id)
+            feed = await sync_to_async(get_contacts_live_notes_feed)(user)
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        "type": "live_notes_feed",
+                        "my_note": my_note,
+                        "count": len(feed),
+                        "feed": feed,
+                    },
+                    cls=DjangoJSONEncoder,
+                )
+            )
+        elif action == "set_note":
+            from accounts.live_notes import set_live_note
+
+            note, err = await sync_to_async(set_live_note)(user, data)
+            if err:
+                await self.send(text_data=json.dumps({"type": "error", "detail": err}))
+                return
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        "type": "live_note_set",
+                        "live_note": note,
+                    },
+                    cls=DjangoJSONEncoder,
+                )
+            )
+        elif action == "clear_note":
+            from accounts.live_notes import clear_live_note
+
+            res = await sync_to_async(clear_live_note)(user)
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        "type": "live_note_cleared",
+                        **res,
+                    },
+                    cls=DjangoJSONEncoder,
+                )
+            )
+
+    async def live_note_updated(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "live_note_updated",
+                    "user_id": event.get("user_id"),
+                    "action": event.get("action", "set"),
+                    "live_note": event.get("live_note"),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )

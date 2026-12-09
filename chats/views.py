@@ -53,15 +53,21 @@ class RecentConversationsView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
+        from .chat_lock import get_chat_lock_state
+
         user = self.request.user
         archived = self.request.query_params.get("archived", "false").lower() == "true"
-        return ConversationParticipant.objects.filter(
+        qs = ConversationParticipant.objects.filter(
             user=user,
             deleted_at__isnull=True,
             is_archived=archived,
-        ).select_related("conversation").order_by(
-            "-is_pinned", "-conversation__updated_at"
-        )
+        ).select_related("conversation")
+
+        lock_state = get_chat_lock_state(user.id)
+        if lock_state["hide_locked_chats"] and lock_state["locked_chat_ids"]:
+            qs = qs.exclude(conversation_id__in=lock_state["locked_chat_ids"])
+
+        return qs.order_by("-is_pinned", "-conversation__updated_at")
 
 
 # 1b. /api/chats/start/
@@ -812,10 +818,7 @@ class SharedMediaView(generics.ListAPIView):
         if participant.cleared_at:
             qs = qs.filter(created_at__gt=participant.cleared_at)
             
-        if participant.conversation.disappearing_duration:
-            from datetime import timedelta
-            expired_time = timezone.now() - timedelta(seconds=participant.conversation.disappearing_duration)
-            qs = qs.filter(created_at__gte=expired_time)
+        qs = qs.filter(models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=timezone.now()))
             
         return qs
 
@@ -4041,17 +4044,11 @@ def search_messages_queryset(user, query="", filter_type="all", chat_id=None):
 
     q_filter = models.Q()
     for p in participants:
-        conv_q = models.Q(conversation_id=p.conversation_id)
-        min_created = p.cleared_at
-        if p.conversation.disappearing_duration:
-            expired_threshold = now - timedelta(seconds=p.conversation.disappearing_duration)
-            if min_created:
-                min_created = max(min_created, expired_threshold)
-            else:
-                min_created = expired_threshold
-
-        if min_created:
-            conv_q &= models.Q(created_at__gte=min_created)
+        conv_q = models.Q(conversation_id=p.conversation_id) & (
+            models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=now)
+        )
+        if p.cleared_at:
+            conv_q &= models.Q(created_at__gt=p.cleared_at)
         q_filter |= conv_q
 
     type_filter = models.Q()
@@ -4109,16 +4106,11 @@ def search_files_queryset(user, query="", filter_type="all", chat_id=None):
 
     q_filter = models.Q()
     for p in participants:
-        conv_q = models.Q(conversation_id=p.conversation_id)
-        min_created = p.cleared_at
-        if p.conversation.disappearing_duration:
-            expired_threshold = now - timedelta(seconds=p.conversation.disappearing_duration)
-            if min_created:
-                min_created = max(min_created, expired_threshold)
-            else:
-                min_created = expired_threshold
-        if min_created:
-            conv_q &= models.Q(created_at__gte=min_created)
+        conv_q = models.Q(conversation_id=p.conversation_id) & (
+            models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=now)
+        )
+        if p.cleared_at:
+            conv_q &= models.Q(created_at__gt=p.cleared_at)
         q_filter |= conv_q
 
     media_filter = (
@@ -4787,3 +4779,133 @@ class ScheduledMessageListView(generics.ListAPIView):
 
     def get_queryset(self):
         return Message.objects.filter(sender=self.request.user, is_scheduled=True, status='scheduled')
+
+
+class ChatLockToggleView(APIView):
+    """
+    POST /api/chats/<chat_id>/lock/   - Lock conversation for current user
+    POST/DELETE /api/chats/<chat_id>/unlock/ - Unlock conversation for current user
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, chat_id, action="lock"):
+        from .chat_lock import lock_chat, unlock_chat
+
+        if not ConversationParticipant.objects.filter(
+            user=request.user, conversation_id=chat_id, deleted_at__isnull=True
+        ).exists():
+            return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if action == "unlock":
+            state = unlock_chat(request.user.id, chat_id)
+            return Response({"detail": "Chat unlocked.", "chat_id": str(chat_id), "is_locked": False, **state})
+
+        state = lock_chat(request.user.id, chat_id)
+        return Response({"detail": "Chat locked.", "chat_id": str(chat_id), "is_locked": True, **state})
+
+    def delete(self, request, chat_id, action="unlock"):
+        return self.post(request, chat_id, action="unlock")
+
+
+class LockedChatsListView(APIView):
+    """
+    GET /api/chats/locked/ - List locked conversations (requires secret code if hide_locked_chats is active)
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .chat_lock import get_chat_lock_state, verify_secret_code
+
+        state = get_chat_lock_state(request.user.id)
+        if state["hide_locked_chats"] and state["has_secret_code"]:
+            code = request.query_params.get("secret_code") or request.headers.get("X-Secret-Code")
+            if not verify_secret_code(request.user.id, code):
+                return Response(
+                    {"detail": "Secret code required.", "secret_code_required": True},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        locked_ids = state["locked_chat_ids"]
+        participants = (
+            ConversationParticipant.objects.filter(
+                user=request.user,
+                deleted_at__isnull=True,
+                conversation_id__in=locked_ids,
+            )
+            .select_related("conversation")
+            .order_by("-conversation__updated_at")
+            if locked_ids
+            else ConversationParticipant.objects.none()
+        )
+        data = RecentConversationSerializer(participants, many=True, context={"request": request}).data
+        return Response({"count": len(data), "locked_chats": data, **state})
+
+
+class ChatLockSecretCodeView(APIView):
+    """
+    GET/POST/PATCH/DELETE /api/chats/lock/secret-code/
+    Configure Secret Code and 'hide locked conversations' toggle.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .chat_lock import get_chat_lock_state
+
+        state = get_chat_lock_state(request.user.id)
+        return Response({
+            "has_secret_code": state["has_secret_code"],
+            "hide_locked_chats": state["hide_locked_chats"],
+            "locked_count": len(state["locked_chat_ids"]),
+        })
+
+    def post(self, request):
+        from .chat_lock import set_secret_code
+
+        code = request.data.get("secret_code")
+        hide = request.data.get("hide_locked_chats")
+        state, err = set_secret_code(request.user.id, secret_code=code, hide_locked_chats=hide)
+        if err:
+            return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"detail": "Secret code updated.", **state})
+
+    patch = post
+
+    def delete(self, request):
+        from .chat_lock import clear_secret_code
+
+        code = request.data.get("secret_code") if isinstance(request.data, dict) else None
+        state, err = clear_secret_code(request.user.id, secret_code=code)
+        if err:
+            return Response({"detail": err}, status=status.HTTP_403_FORBIDDEN)
+        return Response({"detail": "Secret code removed.", **state})
+
+
+class ChatLockSecretCodeVerifyView(APIView):
+    """
+    POST /api/chats/lock/secret-code/verify/
+    Verify secret code (e.g. from search bar) and return hidden locked conversations.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .chat_lock import get_chat_lock_state, verify_secret_code
+
+        code = request.data.get("secret_code") or request.data.get("code") or ""
+        if not verify_secret_code(request.user.id, code):
+            return Response({"valid": False, "detail": "Incorrect secret code."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        state = get_chat_lock_state(request.user.id)
+        locked_ids = state["locked_chat_ids"]
+        participants = (
+            ConversationParticipant.objects.filter(
+                user=request.user,
+                deleted_at__isnull=True,
+                conversation_id__in=locked_ids,
+            )
+            .select_related("conversation")
+            .order_by("-conversation__updated_at")
+            if locked_ids
+            else ConversationParticipant.objects.none()
+        )
+        data = RecentConversationSerializer(participants, many=True, context={"request": request}).data
+        return Response({"valid": True, "count": len(data), "locked_chats": data})

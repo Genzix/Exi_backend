@@ -29,9 +29,7 @@ def visible_messages(participant):
     if participant.cleared_at:
         qs = qs.filter(created_at__gt=participant.cleared_at)
 
-    if conversation.disappearing_duration:
-        cutoff = timezone.now() - timedelta(seconds=conversation.disappearing_duration)
-        qs = qs.filter(created_at__gte=cutoff)
+    qs = qs.filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
 
     hidden_scheduled = (
         Q(is_scheduled=True, status='scheduled')

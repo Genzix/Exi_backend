@@ -99,6 +99,7 @@ class RecentConversationSerializer(serializers.ModelSerializer):
     permissions = serializers.SerializerMethodField()
     name = serializers.SerializerMethodField()
     is_group = serializers.SerializerMethodField()
+    is_locked = serializers.SerializerMethodField()
 
     class Meta:
         model = ConversationParticipant
@@ -110,6 +111,7 @@ class RecentConversationSerializer(serializers.ModelSerializer):
             'is_pinned', 
             'is_archived', 
             'is_muted',
+            'is_locked',
             'unread_count', 
             'updated_at', 
             'disappearing_duration',
@@ -122,6 +124,10 @@ class RecentConversationSerializer(serializers.ModelSerializer):
     def get_is_group(self, obj):
         conv = getattr(obj, 'conversation', None)
         return bool(conv and conv.type == 'group')
+
+    def get_is_locked(self, obj):
+        from .chat_lock import is_chat_locked
+        return is_chat_locked(obj.user_id, obj.conversation_id)
 
     def get_name(self, obj):
         conv = getattr(obj, 'conversation', None)
@@ -463,18 +469,14 @@ class MessageSerializer(serializers.ModelSerializer):
         return False
 
     def get_expires_at(self, obj):
-        conv = getattr(obj, 'conversation', None)
-        if conv and conv.disappearing_duration and obj.created_at:
-            from datetime import timedelta
-            when = obj.created_at + timedelta(seconds=conv.disappearing_duration)
+        if obj.expires_at:
             # A string, not a datetime: message data is also sent over the
             # Redis channel layer (msgpack), which can't encode a datetime.
-            return serializers.DateTimeField().to_representation(when)
+            return serializers.DateTimeField().to_representation(obj.expires_at)
         return None
 
     def get_is_disappearing(self, obj):
-        conv = getattr(obj, 'conversation', None)
-        return bool(conv and conv.disappearing_duration)
+        return bool(obj.expires_at)
 
 
 class SendMessageSerializer(serializers.Serializer):

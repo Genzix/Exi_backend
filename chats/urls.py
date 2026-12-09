@@ -8,6 +8,10 @@ from .views import (
     ChatDetailsView,
     PinChatView,
     ArchiveChatView,
+    ChatLockToggleView,
+    LockedChatsListView,
+    ChatLockSecretCodeView,
+    ChatLockSecretCodeVerifyView,
     MuteChatView,
     UnmuteChatView,
     DeleteChatView,
@@ -127,6 +131,9 @@ urlpatterns = [
     path("chats/search/", SearchChatsView.as_view()),
     path("chats/users/search/", SearchUsersView.as_view()),
     path("chats/unread-count/", TotalUnreadCountView.as_view()),
+    path("chats/locked/", LockedChatsListView.as_view()),
+    path("chats/lock/secret-code/", ChatLockSecretCodeView.as_view()),
+    path("chats/lock/secret-code/verify/", ChatLockSecretCodeVerifyView.as_view()),
 
     # Favorites & Chat Lists
     path("chats/favorites/", FavoriteChatsView.as_view()),
@@ -136,6 +143,8 @@ urlpatterns = [
 
     path("chats/<uuid:chat_id>/", ChatDetailsView.as_view()),
     path("chats/<uuid:chat_id>/pin/", PinChatView.as_view()),
+    path("chats/<uuid:chat_id>/lock/", ChatLockToggleView.as_view(), kwargs={"action": "lock"}),
+    path("chats/<uuid:chat_id>/unlock/", ChatLockToggleView.as_view(), kwargs={"action": "unlock"}),
     path("chats/<uuid:chat_id>/archive/", ArchiveChatView.as_view()),
     path("chats/<uuid:chat_id>/mute/", MuteChatView.as_view()),
     path("chats/<uuid:chat_id>/unmute/", UnmuteChatView.as_view()),
