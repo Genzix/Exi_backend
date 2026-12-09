@@ -104,52 +104,17 @@ class StartConversationView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        conversation = self._get_or_create_direct(request.user, other)
-        participant = ConversationParticipant.objects.get(
-            user=request.user, conversation=conversation
+        conversation, participant = open_direct_conversation(
+            request.user,
+            other,
+            via_exi_id=bool(serializer.validated_data.get("via_exi_id")),
         )
-        # If previously soft-deleted, restore for this user
-        if participant.deleted_at is not None:
-            participant.deleted_at = None
-            participant.save(update_fields=["deleted_at"])
 
         from .chat_permissions import (
-            apply_contact_connection_permissions,
             get_chat_connection_flow_data,
-            get_chat_permissions_record,
-            get_saved_contact_connection,
             normalize_permissions,
             update_chat_permissions,
         )
-
-        # Initialize permissions when first starting/joining a direct chat
-        existing_record = get_chat_permissions_record(conversation.id)
-        my_saved = get_saved_contact_connection(request.user.id, other)
-        other_saved = get_saved_contact_connection(other.id, request.user)
-        via_exi_id = bool(serializer.validated_data.get("via_exi_id"))
-
-        if not existing_record.get("participants"):
-            if my_saved:
-                source = my_saved.get("addition_method") or (
-                    "phone" if my_saved.get("phone_number") else "exi_id"
-                )
-            elif other_saved:
-                source = other_saved.get("addition_method") or (
-                    "phone" if other_saved.get("phone_number") else "exi_id"
-                )
-            elif via_exi_id:
-                source = "exi_id"
-            else:
-                source = "phone"
-
-            apply_contact_connection_permissions(
-                conversation.id,
-                request.user.id,
-                other.id,
-                source=source,
-                user_permissions=my_saved.get("permissions") if isinstance(my_saved, dict) else None,
-                other_permissions=other_saved.get("permissions") if isinstance(other_saved, dict) else None,
-            )
 
         norm_perms = normalize_permissions(request.data)
         if norm_perms:
@@ -163,33 +128,81 @@ class StartConversationView(APIView):
 
         return Response(payload, status=status.HTTP_200_OK)
 
-    def _get_or_create_direct(self, user, other):
-        existing = (
-            Conversation.objects.filter(type="direct", participants=user)
-            .filter(participants=other)
-            .distinct()
-            .first()
-        )
-        if existing:
-            ConversationParticipant.objects.get_or_create(
-                conversation=existing, user=user
-            )
-            ConversationParticipant.objects.get_or_create(
-                conversation=existing, user=other
-            )
-            return existing
 
-        with transaction.atomic():
-            from accounts.user_preferences import get_section_preferences
-            chat_prefs = get_section_preferences(user.id, "chats")
-            default_timer = chat_prefs.get("default_disappearing_timer") if chat_prefs.get("apply_disappearing_to_new_chats", True) else None
-            conversation = Conversation.objects.create(
-                type="direct",
-                disappearing_duration=default_timer if default_timer else None
+def get_or_create_direct_conversation(user, other):
+    """The direct conversation between [user] and [other], made if none."""
+    existing = (
+        Conversation.objects.filter(type="direct", participants=user)
+        .filter(participants=other)
+        .distinct()
+        .first()
+    )
+    if existing:
+        ConversationParticipant.objects.get_or_create(conversation=existing, user=user)
+        ConversationParticipant.objects.get_or_create(conversation=existing, user=other)
+        return existing
+
+    with transaction.atomic():
+        from accounts.user_preferences import get_section_preferences
+        chat_prefs = get_section_preferences(user.id, "chats")
+        default_timer = chat_prefs.get("default_disappearing_timer") if chat_prefs.get("apply_disappearing_to_new_chats", True) else None
+        conversation = Conversation.objects.create(
+            type="direct",
+            disappearing_duration=default_timer if default_timer else None
+        )
+        ConversationParticipant.objects.create(conversation=conversation, user=user)
+        ConversationParticipant.objects.create(conversation=conversation, user=other)
+    return conversation
+
+
+def open_direct_conversation(user, other, via_exi_id=False):
+    """[user]'s direct chat with [other], ready to send in: made if there is
+    none, brought back if [user] had deleted it, and given its connection
+    permissions the first time. Returns (conversation, user's participant).
+
+    Shared by "start chat" and by anything else that opens a chat on the
+    user's behalf (a reply to someone's status).
+    """
+    from .chat_permissions import (
+        apply_contact_connection_permissions,
+        get_chat_permissions_record,
+        get_saved_contact_connection,
+    )
+
+    conversation = get_or_create_direct_conversation(user, other)
+    participant = ConversationParticipant.objects.get(user=user, conversation=conversation)
+    # If previously soft-deleted, restore for this user
+    if participant.deleted_at is not None:
+        participant.deleted_at = None
+        participant.save(update_fields=["deleted_at"])
+
+    # Initialize permissions when first starting/joining a direct chat
+    existing_record = get_chat_permissions_record(conversation.id)
+    if not existing_record.get("participants"):
+        my_saved = get_saved_contact_connection(user.id, other)
+        other_saved = get_saved_contact_connection(other.id, user)
+        if my_saved:
+            source = my_saved.get("addition_method") or (
+                "phone" if my_saved.get("phone_number") else "exi_id"
             )
-            ConversationParticipant.objects.create(conversation=conversation, user=user)
-            ConversationParticipant.objects.create(conversation=conversation, user=other)
-        return conversation
+        elif other_saved:
+            source = other_saved.get("addition_method") or (
+                "phone" if other_saved.get("phone_number") else "exi_id"
+            )
+        elif via_exi_id:
+            source = "exi_id"
+        else:
+            source = "phone"
+
+        apply_contact_connection_permissions(
+            conversation.id,
+            user.id,
+            other.id,
+            source=source,
+            user_permissions=my_saved.get("permissions") if isinstance(my_saved, dict) else None,
+            other_permissions=other_saved.get("permissions") if isinstance(other_saved, dict) else None,
+        )
+    return conversation, participant
 
 
 # 2. /api/chats/search/  (legacy — use /api/search/chats/)

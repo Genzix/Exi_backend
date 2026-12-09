@@ -1,6 +1,7 @@
 from django.urls import path
 # pyrefly: ignore[missing-import]
 
+from chats.status_replies import StatusReplyView
 from .views import (
     # Auth & Profile
     ForgotPasswordView,
@@ -445,6 +446,7 @@ urlpatterns = [
     path("status/settings/", StatusPrivacySettingsView.as_view()),
     path("status/<str:status_id>/", StatusDetailView.as_view()),
     path("status/<str:status_id>/view/", StatusViewRecordView.as_view()),
+    path("status/<str:status_id>/reply/", StatusReplyView.as_view()),
     path("status/<str:status_id>/viewers/", StatusViewersListView.as_view()),
     path("status/user/<int:user_id>/", UserStatusListView.as_view()),
     path("status/mute/<int:user_id>/", StatusMuteView.as_view(), kwargs={"action": "mute"}),

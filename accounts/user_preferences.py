@@ -4204,23 +4204,30 @@ def create_status(user, status_type, caption="", text_content="", background_col
         date_prefix = timezone.now().strftime("%Y/%m/%d")
         safe_name = f"{uuid.uuid4().hex[:16]}{file_ext}"
         rel_path = f"status_media/{date_prefix}/{safe_name}"
+        # Previews are made from the upload *before* it goes to storage: the
+        # S3 backend (boto3) closes the file once it has sent it, so reading
+        # it afterwards failed quietly and every photo status went out with
+        # no thumbnail and no preview — a blank screen and a spinner for
+        # whoever opened it.
+        made = None
+        if stype == "photo":
+            from .status_media import make_previews
+            made = make_previews(media_file)
         saved_path = default_storage.save(rel_path, media_file)
         final_media_path = saved_path
         # The URL is stored with the status, so it must stay valid for its 24h lifetime.
         final_media_url = _storage_url(saved_path, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
         final_media_type = getattr(media_file, "content_type", "") or ("image/jpeg" if stype == "photo" else "video/mp4")
         final_media_size = getattr(media_file, "size", 0)
-        if stype == "photo":
-            from .status_media import make_previews, save_preview
-            made = make_previews(media_file)
-            if made:
-                thumbnail, preview_bytes, width, height = made
-                if preview_bytes:
-                    try:
-                        preview_path = save_preview(preview_bytes, saved_path)
-                        preview_url = _storage_url(preview_path, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
-                    except Exception:
-                        logger.exception("status preview upload failed")
+        if made:
+            from .status_media import save_preview
+            thumbnail, preview_bytes, width, height = made
+            if preview_bytes:
+                try:
+                    preview_path = save_preview(preview_bytes, saved_path)
+                    preview_url = _storage_url(preview_path, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
+                except Exception:
+                    logger.exception("status preview upload failed")
 
     if not visibility:
         p_prefs = get_section_preferences(user.id, "privacy") or {}

@@ -121,6 +121,12 @@ class Message(models.Model):
     album_index = models.PositiveSmallIntegerField(null=True, blank=True)
     album_size = models.PositiveSmallIntegerField(null=True, blank=True)
 
+    # A reply to someone's status: a snapshot of that status taken when the
+    # reply was sent (id, owner, kind, words, tiny thumbnail, storage path of
+    # its preview, expiry), so the quote still reads right after the status
+    # itself has expired or been deleted. See chats/status_replies.py.
+    status_reply = models.JSONField(null=True, blank=True)
+
     class Meta:
         ordering = ['-created_at']
 
