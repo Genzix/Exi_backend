@@ -327,6 +327,10 @@ class MessageSerializer(serializers.ModelSerializer):
                         data.setdefault('letter_theme', 'classic')
                         data.setdefault('occasion', 'secret')
                         data['memories_count'] = len(data.get('memories') or [])
+                        # What is inside, not what it is: lets a sealed
+                        # card say "photo · voice note" without the files.
+                        from .capsule_memories import memory_kinds, reveal_memories
+                        data['memory_kinds'] = memory_kinds(data.get('memories'))
                         if data.get('capsule_type') == 'secret_letter':
                             data.setdefault('theme_details', LETTER_THEME_CONFIG.get(data.get('letter_theme', 'classic'), LETTER_THEME_CONFIG['classic']))
 
@@ -347,6 +351,10 @@ class MessageSerializer(serializers.ModelSerializer):
                             data['note'] = None
                             data['message'] = None
                             data['memories'] = []
+                        else:
+                            # Readable: each memory gets a signed link,
+                            # never the storage key.
+                            data['memories'] = reveal_memories(obj, data.get('memories'), request)
                     elif mtype == 'business':
                         data.setdefault('can_chat', True)
                         data.setdefault('can_view_catalog', True)

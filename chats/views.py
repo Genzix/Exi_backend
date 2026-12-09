@@ -1657,6 +1657,11 @@ class ChatAttachmentSendView(APIView):
 
             passcode = (tc_data.get("passcode") or "").strip()
             secret_note = tc_data.get("content") or tc_data.get("note") or tc_data.get("secret_content") or ""
+            # The photo, voice note and video, by the media ids of their
+            # uploads: checked as the sender's own and in storage before
+            # anything is saved. See chats/capsule_memories.py.
+            from .capsule_memories import seal_memories
+            sealed_memories = seal_memories(request.user, tc_data.get("memories") or [])
 
             msg = Message.objects.create(
                 conversation_id=chat_id,
@@ -1668,7 +1673,7 @@ class ChatAttachmentSendView(APIView):
                     "occasion": tc_data.get("occasion", "secret"),
                     "secret_content": secret_note,
                     "note": secret_note,
-                    "memories": tc_data.get("memories", []),
+                    "memories": sealed_memories,
                     "unlock_preset": tc_data.get("unlock_preset", "custom"),
                     "reveal_style": tc_data.get("reveal_style", "animated"),
                     "letter_theme": tc_data.get("letter_theme", "classic"),
@@ -2019,6 +2024,7 @@ class ChatTimeCapsuleDetailView(APIView):
 
     def get(self, request, chat_id, message_id):
         import json
+        from .capsule_memories import memory_kinds, reveal_memories
         try:
             ConversationParticipant.objects.get(
                 user=request.user, conversation_id=chat_id, deleted_at__isnull=True
@@ -2066,6 +2072,9 @@ class ChatTimeCapsuleDetailView(APIView):
             "is_passcode_required": is_passcode_required,
             "is_opened": is_opened,
             "memories_count": len(data.get("memories") or []),
+            "memory_kinds": memory_kinds(data.get("memories")),
+            "sealed_at": data.get("sealed_at"),
+            "opened_at": data.get("opened_at"),
             "open_endpoint": f"/api/chats/{chat_id}/attachments/time-capsule/{msg.id}/open/",
         }
 
@@ -2073,7 +2082,7 @@ class ChatTimeCapsuleDetailView(APIView):
             secret_note = data.get("secret_content") or data.get("content") or data.get("note") or msg.content
             response_data["secret_content"] = secret_note
             response_data["note"] = secret_note
-            response_data["memories"] = data.get("memories", [])
+            response_data["memories"] = reveal_memories(msg, data.get("memories"), request)
         else:
             response_data["secret_content"] = None
             response_data["note"] = None
@@ -2167,7 +2176,8 @@ class ChatTimeCapsuleOpenView(APIView):
             pass
 
         secret_note = data.get("secret_content") or data.get("content") or data.get("note") or ""
-        memories = data.get("memories") or []
+        from .capsule_memories import memory_kinds, reveal_memories
+        memories = reveal_memories(msg, data.get("memories"), request)
 
         return Response({
             "detail": "Capsule opened successfully.",
@@ -2177,6 +2187,14 @@ class ChatTimeCapsuleOpenView(APIView):
             "occasion": data.get("occasion", "secret"),
             "note": secret_note,
             "secret_content": secret_note,
+            # The whole capsule, so a client can draw the opened card from
+            # this answer alone rather than merging it into a stale copy.
+            "unlock_at": msg.scheduled_for.isoformat() if msg.scheduled_for else None,
+            "sealed_at": data.get("sealed_at"),
+            "has_passcode": bool(expected_passcode),
+            "passcode_hint": data.get("passcode_hint", ""),
+            "memories_count": len(memories),
+            "memory_kinds": memory_kinds(memories),
             "memories": memories,
             "reveal_style": data.get("reveal_style", "animated"),
             "letter_theme": data.get("letter_theme", "classic"),
@@ -3914,6 +3932,15 @@ class MediaDetailView(APIView):
         if media.messages.exists():
             return Response(
                 {'detail': 'Cannot delete media already sent in a chat.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Sealed into a time capsule: the capsule names it by id in its JSON
+        # rather than by foreign key, but it has been sent all the same.
+        if Message.objects.filter(
+            message_type='capsule', sender=request.user, content__contains=str(media.id)
+        ).exists():
+            return Response(
+                {'detail': 'Cannot delete media sealed in a time capsule.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

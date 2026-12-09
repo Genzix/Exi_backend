@@ -1,4 +1,5 @@
 from django.urls import path
+from .capsule_memories import CapsuleMemoryView
 from .views import (
     RecentConversationsView,
     StartConversationView,
@@ -189,6 +190,11 @@ urlpatterns = [
     path("chats/<uuid:chat_id>/attachments/time-capsule/seal/", ChatTimeCapsuleAttachmentView.as_view()),
     path("chats/<uuid:chat_id>/attachments/time-capsule/<uuid:message_id>/", ChatTimeCapsuleDetailView.as_view()),
     path("chats/<uuid:chat_id>/attachments/time-capsule/<uuid:message_id>/open/", ChatTimeCapsuleOpenView.as_view()),
+    path(
+        "chats/<uuid:chat_id>/attachments/time-capsule/<uuid:message_id>/memories/<uuid:media_id>/",
+        CapsuleMemoryView.as_view(),
+        name="capsule-memory",
+    ),
     path("chats/<uuid:chat_id>/attachments/secret-letter/", ChatTimeCapsuleAttachmentView.as_view()),
     path("chats/<uuid:chat_id>/attachments/secret-letter/preview/", ChatTimeCapsulePreviewView.as_view()),
     path("chats/<uuid:chat_id>/attachments/secret-letter/seal/", ChatTimeCapsuleAttachmentView.as_view()),
