@@ -43,6 +43,7 @@ from .exi_pops import (
     pop_content,
 )
 from .utils import broadcast_attachment_update, broadcast_chat_message, broadcast_message_status
+from .albums import album_fields
 
 User = get_user_model()
 
@@ -1242,6 +1243,7 @@ class SendMediaMessageView(APIView):
         serializer = MediaMessageUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         uploaded_file = serializer.validated_data["file"]
+        album = album_fields(request.data)
 
         msg = Message.objects.create(
             conversation_id=chat_id,
@@ -1253,6 +1255,7 @@ class SendMediaMessageView(APIView):
             attachment_mime_type=uploaded_file.content_type or "",
             attachment_size=uploaded_file.size,
             attachment_thumbnail=serializer.validated_data.get("thumbnail", ""),
+            **album,
         )
         Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
         ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(
@@ -1519,6 +1522,9 @@ class ChatAttachmentSendView(APIView):
             else:
                 media_type = "document"
 
+            # Photos picked together keep their album (see chats/albums.py).
+            album = album_fields(request.data)
+
             msg = Message.objects.create(
                 conversation_id=chat_id,
                 sender=request.user,
@@ -1530,6 +1536,7 @@ class ChatAttachmentSendView(APIView):
                 attachment_size=uploaded_file.size,
                 attachment_thumbnail=thumbnail,
                 status="sent",
+                **album,
             )
 
         # 2. Contacts
@@ -3764,6 +3771,8 @@ class MediaCompleteView(APIView):
         media = serializer.validated_data['media']
         chat_id = serializer.validated_data.get('chat_id')
         caption = serializer.validated_data.get('caption', '')
+        # Checked before anything changes, so a bad album is a clean 400.
+        album = album_fields(request.data)
 
         if not media.file:
             return Response(
@@ -3806,6 +3815,7 @@ class MediaCompleteView(APIView):
                 attachment_size=media.file_size,
                 attachment_thumbnail=serializer.validated_data.get('thumbnail', ''),
                 media=media,
+                **album,
             )
             Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
             ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(

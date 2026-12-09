@@ -242,7 +242,9 @@ class MessageSerializer(serializers.ModelSerializer):
             'download_url', 'attachment_data', 'status', 'created_at',
             'is_encrypted', 'ciphertext', 'encryption_version', 'sender_device_id',
             'reactions', 'is_starred', 'forwarded_from', 'scheduled_for', 'is_scheduled',
-            'expires_at', 'is_disappearing', 'call_log'
+            'expires_at', 'is_disappearing', 'call_log',
+            # Photos sent together: see chats/albums.py.
+            'album_id', 'album_index', 'album_size',
         ]
 
     def get_call_log(self, obj):
