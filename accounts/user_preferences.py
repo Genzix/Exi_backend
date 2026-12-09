@@ -5,6 +5,7 @@ import json
 import hashlib
 import logging
 import secrets
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -3956,33 +3957,111 @@ def get_status_by_id(status_id):
     return None, None
 
 
-def can_view_status(creator, viewer, status_data):
+STATUS_VISIBILITIES = ("everyone", "contacts", "contacts_except", "selected", "favorites", "nobody")
+
+
+def normalize_status_visibility(value, default="contacts"):
+    """[value] as one of STATUS_VISIBILITIES, read leniently
+    (`my_contacts`, `Favourites`, `only_share_with`, `public`…)."""
+    v = str(value or "").lower().strip().replace("-", "_").replace(" ", "_")
+    v = {
+        "public": "everyone", "all": "everyone", "anyone": "everyone",
+        "my_contacts": "contacts", "contacts_only": "contacts",
+        "my_contacts_except": "contacts_except", "except": "contacts_except",
+        "only_share_with": "selected", "selected_contacts": "selected", "only": "selected",
+        "favourites": "favorites", "favourite": "favorites", "favorite": "favorites",
+        "close_friends": "favorites",
+        "none": "nobody", "only_me": "nobody", "private": "nobody",
+    }.get(v, v)
+    return v if v in STATUS_VISIBILITIES else default
+
+
+def favorite_user_ids(creator):
+    """People [creator] has starred: the other side of every direct chat they
+    marked favourite (pinned, or listed in their `favorites` preferences).
+
+    This is the "Favourites" status audience, Instagram's close friends: it is
+    read when the status is viewed, so starring someone later lets them in.
+    """
+    from chats.models import ConversationParticipant
+    from django.db.models import Q
+
+    prefs = get_section_preferences(creator.id, "favorites") or {}
+    chat_ids = []
+    for raw in prefs.get("chat_ids", []) or []:
+        try:
+            chat_ids.append(uuid.UUID(str(raw)))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    mine = ConversationParticipant.objects.filter(
+        user=creator, deleted_at__isnull=True, conversation__type="direct",
+    ).filter(Q(is_pinned=True) | Q(conversation_id__in=chat_ids))
+    return set(
+        ConversationParticipant.objects.filter(conversation_id__in=mine.values("conversation_id"))
+        .exclude(user_id=creator.id)
+        .values_list("user_id", flat=True)
+    )
+
+
+class StatusAccess:
+    """Answers "may [viewer] see this status?" for many statuses at once.
+
+    The feed asks this for every status of every poster. Each relation
+    (blocked, contacts, favourite) costs queries, so it is worked out once per
+    poster and remembered for the rest of the request.
+    """
+
+    def __init__(self, viewer):
+        self.viewer = viewer
+        self._blocked = {}
+        self._contacts = {}
+        self._favorites = {}
+
+    def blocked(self, creator):
+        if creator.id not in self._blocked:
+            from accounts.utils import is_user_blocked
+            self._blocked[creator.id] = is_user_blocked(creator, self.viewer) or is_user_blocked(self.viewer, creator)
+        return self._blocked[creator.id]
+
+    def contacts(self, creator):
+        if creator.id not in self._contacts:
+            from accounts.utils import are_contacts
+            self._contacts[creator.id] = are_contacts(creator, self.viewer)
+        return self._contacts[creator.id]
+
+    def favorite(self, creator):
+        if creator.id not in self._favorites:
+            self._favorites[creator.id] = self.viewer.id in favorite_user_ids(creator)
+        return self._favorites[creator.id]
+
+    def can_view(self, creator, status_data):
+        if creator.id == self.viewer.id:
+            return True
+        if self.blocked(creator):
+            return False
+        vis = status_data.get("visibility", "contacts")
+        if vis == "everyone":
+            return True
+        if vis == "nobody":
+            return False
+        if vis == "selected":
+            selected = {int(x) for x in (status_data.get("selected_contacts") or []) if str(x).isdigit()}
+            return self.viewer.id in selected
+        if vis == "favorites":
+            return self.favorite(creator)
+        if vis == "contacts_except":
+            excluded = {int(x) for x in (status_data.get("excluded_contacts") or []) if str(x).isdigit()}
+            if self.viewer.id in excluded:
+                return False
+        return self.contacts(creator)
+
+
+def can_view_status(creator, viewer, status_data, access=None):
     """
     Evaluates whether `viewer` is allowed to view `status_data` created by `creator`.
+    Pass one [access] (a StatusAccess for `viewer`) when checking many.
     """
-    if creator.id == viewer.id:
-        return True
-
-    from accounts.utils import is_user_blocked, are_contacts
-    if is_user_blocked(creator, viewer) or is_user_blocked(viewer, creator):
-        return False
-
-    vis = status_data.get("visibility", "contacts")
-    if vis == "everyone":
-        return True
-    elif vis == "contacts":
-        return are_contacts(creator, viewer)
-    elif vis == "contacts_except":
-        if not are_contacts(creator, viewer):
-            return False
-        excluded = [int(x) for x in (status_data.get("excluded_contacts") or []) if str(x).isdigit()]
-        return viewer.id not in excluded
-    elif vis == "selected":
-        selected = [int(x) for x in (status_data.get("selected_contacts") or []) if str(x).isdigit()]
-        return viewer.id in selected
-    elif vis == "nobody":
-        return False
-    return are_contacts(creator, viewer)
+    return (access or StatusAccess(viewer)).can_view(creator, status_data)
 
 
 # Status media URLs are saved with the status (24h life), so sign them for a bit longer.
@@ -4016,11 +4095,18 @@ def status_audience_ids(creator, status_data):
         return []
     if vis == "selected":
         candidates = {int(x) for x in (status_data.get("selected_contacts") or []) if str(x).isdigit()}
+    elif vis == "favorites":
+        candidates = favorite_user_ids(creator)
     else:
-        from chats.models import Conversation
+        # Two queries' worth of joins: filtering on `participants` and then
+        # reading `participants__id` from the same queryset reuses one join,
+        # which only ever gave back the creator.
+        from chats.models import ConversationParticipant
         candidates = set(
-            Conversation.objects.filter(type="direct", participants=creator)
-            .values_list("participants__id", flat=True)
+            ConversationParticipant.objects.filter(
+                conversation__type="direct",
+                conversation__conversationparticipant__user=creator,
+            ).values_list("user_id", flat=True)
         )
         if vis == "contacts_except":
             candidates -= {int(x) for x in (status_data.get("excluded_contacts") or []) if str(x).isdigit()}
@@ -4109,6 +4195,7 @@ def create_status(user, status_type, caption="", text_content="", background_col
 
     final_media_url = media_url or ""
     final_media_path = ""
+    thumbnail, preview_path, preview_url, width, height = "", "", "", None, None
     final_media_type = media_type or ""
     final_media_size = 0
 
@@ -4123,6 +4210,17 @@ def create_status(user, status_type, caption="", text_content="", background_col
         final_media_url = _storage_url(saved_path, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
         final_media_type = getattr(media_file, "content_type", "") or ("image/jpeg" if stype == "photo" else "video/mp4")
         final_media_size = getattr(media_file, "size", 0)
+        if stype == "photo":
+            from .status_media import make_previews, save_preview
+            made = make_previews(media_file)
+            if made:
+                thumbnail, preview_bytes, width, height = made
+                if preview_bytes:
+                    try:
+                        preview_path = save_preview(preview_bytes, saved_path)
+                        preview_url = _storage_url(preview_path, request, expire=STATUS_MEDIA_URL_EXPIRE_SECONDS)
+                    except Exception:
+                        logger.exception("status preview upload failed")
 
     if not visibility:
         p_prefs = get_section_preferences(user.id, "privacy") or {}
@@ -4132,9 +4230,7 @@ def create_status(user, status_type, caption="", text_content="", background_col
         if visibility == "contacts_except" and not excluded_contacts:
             excluded_contacts = p_prefs.get("status_excluded_contacts", [])
 
-    vis = str(visibility).lower().strip() if visibility else "contacts"
-    if vis not in ("everyone", "contacts", "contacts_except", "selected", "nobody"):
-        vis = "contacts"
+    vis = normalize_status_visibility(visibility)
 
     now = timezone.now()
     expires_at = now + timedelta(hours=24)
@@ -4163,6 +4259,11 @@ def create_status(user, status_type, caption="", text_content="", background_col
         "media_path": final_media_path,
         "media_type": final_media_type,
         "media_size": final_media_size,
+        "thumbnail": thumbnail,
+        "preview_url": preview_url,
+        "preview_path": preview_path,
+        "width": width,
+        "height": height,
         "visibility": vis,
         "selected_contacts": [int(x) for x in (selected_contacts or []) if str(x).isdigit()],
         "excluded_contacts": [int(x) for x in (excluded_contacts or []) if str(x).isdigit()],
@@ -4273,6 +4374,16 @@ def delete_status(status_id, requesting_user):
     return True, "Status deleted successfully."
 
 
+# What only the poster may see of their own status.
+_OWNER_ONLY_STATUS_FIELDS = ("viewers", "selected_contacts", "excluded_contacts", "media_path", "preview_path", "client_id")
+
+
+def public_status_copy(status_data):
+    """[status_data] as someone other than its poster gets it: no viewer
+    list, no audience lists, no storage paths."""
+    return {k: v for k, v in status_data.items() if k not in _OWNER_ONLY_STATUS_FIELDS}
+
+
 def get_status_feed(requesting_user, request=None):
     """
     Returns the complete status feed:
@@ -4311,68 +4422,61 @@ def get_status_feed(requesting_user, request=None):
     viewed_updates = []
     muted_updates = []
 
+    # Everyone who has a status file, fetched in one query rather than one
+    # each; who may see what is worked out once per poster (StatusAccess).
+    poster_ids = set()
     if os.path.exists(STATUSES_DIR):
         for fname in os.listdir(STATUSES_DIR):
-            if not fname.endswith(".json"):
-                continue
-            uid_str = fname[:-5]
+            if fname.endswith(".json") and fname[:-5].isdigit():
+                poster_ids.add(int(fname[:-5]))
+    poster_ids.discard(requesting_user.id)
+    creators = User.objects.filter(id__in=poster_ids, is_active=True).in_bulk()
+    access = StatusAccess(requesting_user)
+
+    for uid, creator in creators.items():
+        user_statuses = get_user_statuses(uid, active_only=True)
+        if not user_statuses:
+            continue
+
+        visible_statuses = []
+        for s in user_statuses:
+            if access.can_view(creator, s):
+                viewers = s.get("viewers", [])
+                has_viewed = any(v.get("user_id") == requesting_user.id for v in viewers)
+                s_copy = public_status_copy(s)
+                s_copy["is_viewed"] = has_viewed
+                visible_statuses.append(s_copy)
+
+        if not visible_statuses:
+            continue
+
+        all_viewed = all(s.get("is_viewed", False) for s in visible_statuses)
+        last_updated = visible_statuses[-1].get("created_at")
+
+        profile_photo_url = ""
+        if getattr(creator, "profile_photo", None):
             try:
-                uid = int(uid_str)
-            except ValueError:
-                continue
+                profile_photo_url = request.build_absolute_uri(creator.profile_photo.url) if request else creator.profile_photo.url
+            except Exception:
+                profile_photo_url = str(creator.profile_photo)
 
-            if uid == requesting_user.id:
-                continue
+        card = {
+            "user_id": creator.id,
+            "username": creator.username,
+            "display_name": getattr(creator, "display_name", None) or getattr(creator, "full_name", None) or creator.username,
+            "profile_photo": profile_photo_url,
+            "status_count": len(visible_statuses),
+            "all_viewed": all_viewed,
+            "last_updated": last_updated,
+            "statuses": visible_statuses,
+        }
 
-            try:
-                creator = User.objects.get(id=uid, is_active=True)
-            except User.DoesNotExist:
-                continue
-
-            user_statuses = get_user_statuses(uid, active_only=True)
-            if not user_statuses:
-                continue
-
-            visible_statuses = []
-            for s in user_statuses:
-                if can_view_status(creator, requesting_user, s):
-                    viewers = s.get("viewers", [])
-                    has_viewed = any(v.get("user_id") == requesting_user.id for v in viewers)
-                    s_copy = dict(s)
-                    s_copy.pop("viewers", None)
-                    s_copy["is_viewed"] = has_viewed
-                    visible_statuses.append(s_copy)
-
-            if not visible_statuses:
-                continue
-
-            all_viewed = all(s.get("is_viewed", False) for s in visible_statuses)
-            last_updated = visible_statuses[-1].get("created_at")
-
-            profile_photo_url = ""
-            if getattr(creator, "profile_photo", None):
-                try:
-                    profile_photo_url = request.build_absolute_uri(creator.profile_photo.url) if request else creator.profile_photo.url
-                except Exception:
-                    profile_photo_url = str(creator.profile_photo)
-
-            card = {
-                "user_id": creator.id,
-                "username": creator.username,
-                "display_name": getattr(creator, "display_name", None) or getattr(creator, "full_name", None) or creator.username,
-                "profile_photo": profile_photo_url,
-                "status_count": len(visible_statuses),
-                "all_viewed": all_viewed,
-                "last_updated": last_updated,
-                "statuses": visible_statuses,
-            }
-
-            if uid in muted_user_ids:
-                muted_updates.append(card)
-            elif all_viewed:
-                viewed_updates.append(card)
-            else:
-                recent_updates.append(card)
+        if uid in muted_user_ids:
+            muted_updates.append(card)
+        elif all_viewed:
+            viewed_updates.append(card)
+        else:
+            recent_updates.append(card)
 
     recent_updates.sort(key=lambda x: x.get("last_updated", ""), reverse=True)
     viewed_updates.sort(key=lambda x: x.get("last_updated", ""), reverse=True)

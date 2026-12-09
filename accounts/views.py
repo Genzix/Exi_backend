@@ -5823,7 +5823,12 @@ class StatusCreateView(APIView):
         text_content = data.get("text_content") or data.get("text", "")
         background_color = data.get("background_color", "#1E293B")
         font_style = data.get("font_style", "default")
-        visibility = data.get("visibility")
+        visibility = data.get("visibility") or data.get("audience")
+        if visibility:
+            from .user_preferences import normalize_status_visibility
+            visibility = normalize_status_visibility(visibility, default=None)
+            if visibility is None:
+                return Response({"detail": "Unknown status audience."}, status=status.HTTP_400_BAD_REQUEST)
 
         selected_contacts = data.get("selected_contacts")
         if isinstance(selected_contacts, str):
@@ -5918,8 +5923,8 @@ class StatusDetailView(APIView):
         if request.user.id == creator.id:
             return Response(status_data, status=status.HTTP_200_OK)
         else:
-            safe_copy = dict(status_data)
-            safe_copy.pop("viewers", None)
+            from .user_preferences import public_status_copy
+            safe_copy = public_status_copy(status_data)
             safe_copy["is_viewed"] = True
             return Response(safe_copy, status=status.HTTP_200_OK)
 
@@ -5980,7 +5985,7 @@ class UserStatusListView(APIView):
 
     def get(self, request, user_id):
         from django.contrib.auth import get_user_model
-        from .user_preferences import get_user_statuses, can_view_status
+        from .user_preferences import get_user_statuses, StatusAccess, public_status_copy
         User = get_user_model()
         try:
             target_user = User.objects.get(id=user_id, is_active=True)
@@ -5990,15 +5995,15 @@ class UserStatusListView(APIView):
         active = get_user_statuses(user_id, active_only=True)
         visible = []
         is_owner = request.user.id == target_user.id
+        access = StatusAccess(request.user)
 
         for s in active:
-            if can_view_status(target_user, request.user, s):
+            if access.can_view(target_user, s):
                 if is_owner:
                     visible.append(s)
                 else:
-                    s_copy = dict(s)
-                    viewers = s_copy.pop("viewers", [])
-                    s_copy["is_viewed"] = any(v.get("user_id") == request.user.id for v in viewers)
+                    s_copy = public_status_copy(s)
+                    s_copy["is_viewed"] = any(v.get("user_id") == request.user.id for v in s.get("viewers", []))
                     visible.append(s_copy)
 
         return Response({
@@ -6026,6 +6031,16 @@ class StatusMuteView(APIView):
         return Response({"detail": detail, "muted": (action == "mute")}, status=status.HTTP_200_OK)
 
 
+STATUS_AUDIENCE_LABELS = {
+    "contacts": "My Contacts",
+    "favorites": "Favourites",
+    "everyone": "Everyone",
+    "contacts_except": "My Contacts Except…",
+    "selected": "Only Share With…",
+    "nobody": "Only Me",
+}
+
+
 class StatusPrivacySettingsView(APIView):
     """
     GET   /api/status/settings/ - Get default status visibility preference
@@ -6042,13 +6057,8 @@ class StatusPrivacySettingsView(APIView):
         return Response({
             "value": val,
             "recommended_default": "contacts",
-            "options": ["contacts", "everyone", "contacts_except", "selected"],
-            "labels": {
-                "contacts": "My Contacts",
-                "everyone": "Everyone",
-                "contacts_except": "My Contacts Except…",
-                "selected": "Only Share With…",
-            },
+            "options": ["contacts", "favorites", "everyone", "contacts_except", "selected"],
+            "labels": STATUS_AUDIENCE_LABELS,
             "selected_contacts": selected,
             "excluded_contacts": excluded,
         })
@@ -6056,11 +6066,13 @@ class StatusPrivacySettingsView(APIView):
     def patch(self, request):
         from .user_preferences import get_section_preferences, update_section_preferences
         prefs = get_section_preferences(request.user.id, "privacy") or {}
+        from .user_preferences import normalize_status_visibility
         val = request.data.get("value") or request.data.get("status")
         if val is not None:
-            val = str(val).lower().strip()
-            if val in ("contacts", "everyone", "contacts_except", "selected", "nobody"):
-                prefs["status"] = val
+            val = normalize_status_visibility(val, default=None)
+            if val is None:
+                return Response({"detail": "Unknown status audience."}, status=status.HTTP_400_BAD_REQUEST)
+            prefs["status"] = val
         if "selected_contacts" in request.data:
             sel = request.data["selected_contacts"]
             if isinstance(sel, list):
