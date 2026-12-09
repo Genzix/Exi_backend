@@ -4032,6 +4032,8 @@ def create_status(user, status_type, caption="", text_content="", background_col
         visibility = p_prefs.get("status", "contacts")
         if visibility == "selected" and not selected_contacts:
             selected_contacts = p_prefs.get("status_selected_contacts", [])
+        if visibility == "contacts_except" and not excluded_contacts:
+            excluded_contacts = p_prefs.get("status_excluded_contacts", [])
 
     vis = str(visibility).lower().strip() if visibility else "contacts"
     if vis not in ("everyone", "contacts", "contacts_except", "selected", "nobody"):

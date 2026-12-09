@@ -6017,16 +6017,19 @@ class StatusPrivacySettingsView(APIView):
         prefs = get_section_preferences(request.user.id, "privacy") or {}
         val = prefs.get("status", "contacts")
         selected = prefs.get("status_selected_contacts", [])
+        excluded = prefs.get("status_excluded_contacts", [])
         return Response({
             "value": val,
-            "options": ["everyone", "contacts", "selected", "nobody"],
+            "recommended_default": "contacts",
+            "options": ["contacts", "everyone", "contacts_except", "selected"],
             "labels": {
-                "everyone": "Everyone",
                 "contacts": "My Contacts",
-                "selected": "Selected Contacts",
-                "nobody": "Nobody",
+                "everyone": "Everyone",
+                "contacts_except": "My Contacts Except…",
+                "selected": "Only Share With…",
             },
             "selected_contacts": selected,
+            "excluded_contacts": excluded,
         })
 
     def patch(self, request):
@@ -6035,18 +6038,22 @@ class StatusPrivacySettingsView(APIView):
         val = request.data.get("value") or request.data.get("status")
         if val is not None:
             val = str(val).lower().strip()
-            if val in ("everyone", "contacts", "selected", "nobody"):
+            if val in ("contacts", "everyone", "contacts_except", "selected", "nobody"):
                 prefs["status"] = val
         if "selected_contacts" in request.data:
             sel = request.data["selected_contacts"]
             if isinstance(sel, list):
                 prefs["status_selected_contacts"] = [int(x) for x in sel if str(x).isdigit()]
+        excluded_raw = request.data.get("excluded_contacts") if "excluded_contacts" in request.data else request.data.get("except_contacts")
+        if excluded_raw is not None and isinstance(excluded_raw, list):
+            prefs["status_excluded_contacts"] = [int(x) for x in excluded_raw if str(x).isdigit()]
 
         update_section_preferences(request.user.id, "privacy", prefs)
         return Response({
             "detail": "Status privacy updated successfully.",
             "value": prefs.get("status", "contacts"),
             "selected_contacts": prefs.get("status_selected_contacts", []),
+            "excluded_contacts": prefs.get("status_excluded_contacts", []),
         })
 
     put = patch
