@@ -41,7 +41,26 @@ def sender_display_name(user):
     )
 
 
-class MessagePreviewSerializer(serializers.ModelSerializer):
+class CapsuleContentMixin:
+    """A capsule's ``content`` as its reader may see it.
+
+    The stored JSON holds the passcode, the sealed note and the memories'
+    media ids. Every serializer that sends ``content`` sends this instead:
+    MessageSerializer's ``attachment_data`` view, redacted while sealed and
+    with signed links to the memories once open. Nothing about a sealed
+    capsule can be read off the raw record, from any endpoint.
+    """
+
+    def to_representation(self, obj):
+        rep = super().to_representation(obj)
+        if getattr(obj, 'message_type', None) == 'capsule' and 'content' in rep:
+            import json
+            view = MessageSerializer(obj, context=self.context).get_attachment_data(obj)
+            rep['content'] = json.dumps(view) if isinstance(view, dict) else ''
+        return rep
+
+
+class MessagePreviewSerializer(CapsuleContentMixin, serializers.ModelSerializer):
     # A call as the chat list's last line: worded per side by the client.
     call_log = serializers.SerializerMethodField()
     # Who said it, so a group's row can read "Priya: see you there".
@@ -64,7 +83,7 @@ class MessagePreviewSerializer(serializers.ModelSerializer):
         return call_log_payload(obj.call)
 
 
-class MessageSearchResultSerializer(serializers.ModelSerializer):
+class MessageSearchResultSerializer(CapsuleContentMixin, serializers.ModelSerializer):
     conversation_id = serializers.UUIDField(source='conversation.id', read_only=True)
     sender_name = serializers.CharField(source='sender.display_name', read_only=True)
     sender_exi_id = serializers.CharField(source='sender.exi_id', read_only=True)
@@ -207,7 +226,7 @@ class MessageSenderSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
         fields = ['id', 'display_name', 'full_name', 'profile_photo', 'profile_photo_thumb']
 
 
-class MessageSerializer(serializers.ModelSerializer):
+class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
     download_url = serializers.SerializerMethodField()
     # `sender` stays the bare id; these say who that is, for group threads.
     sender_name = serializers.SerializerMethodField()

@@ -185,3 +185,30 @@ class CapsuleMemoryTests(APITestCase):
         self.assertIsNotNone(opened.data["unlock_at"])
         self.assertEqual(opened.data["memories"][0]["kind"], "photo")
         self.assertTrue(opened.data["memories"][0]["url"])
+
+    def test_a_sealed_capsule_cannot_be_read_off_its_raw_content(self):
+        self._seal([], passcode="paris", content="the secret note")
+        for url in (f"/api/chats/{self.chat.id}/messages/", "/api/chats/"):
+            body = json.dumps(self.as_bob.get(url).data)
+            self.assertNotIn("the secret note", body, url)
+            self.assertNotIn("paris", body, url)
+
+    def test_raw_content_carries_the_links_once_open(self):
+        photo = self._upload(self.as_alice, "image", "p.jpg", JPEG, "image/jpeg")
+        self._seal([{"media_id": photo, "kind": "photo"}])
+        self._come_due(self._capsule())
+        data = self.as_bob.get(f"/api/chats/{self.chat.id}/messages/").data
+
+        def rows(node):
+            if isinstance(node, dict):
+                if node.get("message_type") == "capsule":
+                    yield node
+                for v in node.values():
+                    yield from rows(v)
+            elif isinstance(node, list):
+                for v in node:
+                    yield from rows(v)
+
+        capsule = next(rows(data))
+        content = json.loads(capsule["content"])
+        self.assertIn(f"/memories/{photo}/?t=", content["memories"][0]["url"])
