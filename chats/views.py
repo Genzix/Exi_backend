@@ -1,3 +1,4 @@
+import logging
 import re
 import time
 import uuid
@@ -12,6 +13,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.utils import timezone
 from django.contrib.auth import get_user_model
+
+logger = logging.getLogger(__name__)
 
 from accounts.serializers import PublicProfileSerializer
 from .utils import blocked_user_ids, is_blocked
@@ -43,6 +46,7 @@ from .exi_pops import (
     pop_content,
 )
 from .utils import broadcast_attachment_update, broadcast_chat_message, broadcast_message_status
+from .albums import album_fields
 
 User = get_user_model()
 
@@ -1245,6 +1249,7 @@ class SendMediaMessageView(APIView):
         serializer = MediaMessageUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         uploaded_file = serializer.validated_data["file"]
+        album = album_fields(request.data)
 
         msg = Message.objects.create(
             conversation_id=chat_id,
@@ -1256,6 +1261,7 @@ class SendMediaMessageView(APIView):
             attachment_mime_type=uploaded_file.content_type or "",
             attachment_size=uploaded_file.size,
             attachment_thumbnail=serializer.validated_data.get("thumbnail", ""),
+            **album,
         )
         Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
         ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(
@@ -1522,6 +1528,9 @@ class ChatAttachmentSendView(APIView):
             else:
                 media_type = "document"
 
+            # Photos picked together keep their album (see chats/albums.py).
+            album = album_fields(request.data)
+
             msg = Message.objects.create(
                 conversation_id=chat_id,
                 sender=request.user,
@@ -1533,6 +1542,7 @@ class ChatAttachmentSendView(APIView):
                 attachment_size=uploaded_file.size,
                 attachment_thumbnail=thumbnail,
                 status="sent",
+                **album,
             )
 
         # 2. Contacts
@@ -3678,6 +3688,21 @@ class MediaUploadUrlView(APIView):
             expires_at=timezone.now() + timedelta(minutes=15),
         )
 
+        from .direct_upload import direct_uploads_enabled, reserve_direct_upload
+
+        # With Spaces, the bytes go straight to the bucket (see
+        # chats/direct_upload.py): nginx's body limit no longer applies.
+        if direct_uploads_enabled():
+            try:
+                ticket = reserve_direct_upload(media)
+            except Exception:
+                logger.exception('Could not pre-sign upload %s; using token upload', media.id)
+            else:
+                return Response(
+                    {'media_id': str(media.id), **ticket},
+                    status=status.HTTP_201_CREATED,
+                )
+
         upload_path = reverse('media-upload-binary', kwargs={'media_id': media.id})
         upload_url = request.build_absolute_uri(upload_path)
 
@@ -3687,6 +3712,7 @@ class MediaUploadUrlView(APIView):
                 'upload_url': upload_url,
                 'upload_token': media.upload_token,
                 'method': 'PUT',
+                'upload_mode': 'form',
                 'expires_at': media.expires_at,
             },
             status=status.HTTP_201_CREATED,
@@ -3767,12 +3793,17 @@ class MediaCompleteView(APIView):
         media = serializer.validated_data['media']
         chat_id = serializer.validated_data.get('chat_id')
         caption = serializer.validated_data.get('caption', '')
+        # Checked before anything changes, so a bad album is a clean 400.
+        album = album_fields(request.data)
 
-        if not media.file:
-            return Response(
-                {'detail': 'File not uploaded yet. Upload to upload_url first.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        # The bytes may have gone straight to the bucket, past every check:
+        # make sure they're there and within limits before a message
+        # points at them.
+        from .direct_upload import UploadProblem, confirm_upload
+        try:
+            confirm_upload(media)
+        except UploadProblem as problem:
+            return Response(problem.as_response_data(), status=problem.http_status)
 
         media.status = 'ready'
         media.completed_at = timezone.now()
@@ -3809,6 +3840,7 @@ class MediaCompleteView(APIView):
                 attachment_size=media.file_size,
                 attachment_thumbnail=serializer.validated_data.get('thumbnail', ''),
                 media=media,
+                **album,
             )
             Conversation.objects.filter(id=chat_id).update(updated_at=timezone.now())
             ConversationParticipant.objects.filter(conversation_id=chat_id).exclude(

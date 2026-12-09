@@ -112,6 +112,15 @@ class Message(models.Model):
     # bubble still shows what it was. Capped by media_retention.clean_thumbnail.
     attachment_thumbnail = models.TextField(blank=True, default='')
 
+    # Albums. Several photos/videos picked together are still one message
+    # each (own file, own retention clock, own delete), but they share an
+    # album_id the sender's phone made, plus where each sits in it and how
+    # many there are, so every client can draw them as one album again.
+    # Null for anything sent on its own. See chats/albums.py.
+    album_id = models.UUIDField(null=True, blank=True, db_index=True)
+    album_index = models.PositiveSmallIntegerField(null=True, blank=True)
+    album_size = models.PositiveSmallIntegerField(null=True, blank=True)
+
     class Meta:
         ordering = ['-created_at']
 
