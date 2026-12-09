@@ -913,13 +913,14 @@ class DeviceRegisterSerializer(serializers.Serializer):
 
 class DeviceSerializer(serializers.ModelSerializer):
     is_current = serializers.SerializerMethodField()
+    is_primary = serializers.SerializerMethodField()
     has_encryption_keys = serializers.BooleanField(source='supports_e2ee', read_only=True)
 
     class Meta:
         model = UserDevice
         fields = [
             'id', 'device_id', 'device_name', 'platform', 'app_version',
-            'ip_address', 'is_active', 'is_current', 'has_encryption_keys',
+            'ip_address', 'is_active', 'is_current', 'is_primary', 'has_encryption_keys',
             'keys_updated_at', 'last_active', 'created_at',
         ]
         read_only_fields = fields
@@ -927,6 +928,18 @@ class DeviceSerializer(serializers.ModelSerializer):
     def get_is_current(self, obj):
         current_id = self.context.get('current_device_id')
         return bool(current_id and obj.device_id == current_id)
+
+    def get_is_primary(self, obj):
+        primary_id = self.context.get('primary_device_id')
+        if primary_id:
+            return obj.device_id == primary_id
+        first_active = (
+            UserDevice.objects.filter(user_id=obj.user_id, is_active=True)
+            .order_by('created_at', 'id')
+            .values_list('device_id', flat=True)
+            .first()
+        )
+        return bool(first_active and obj.device_id == first_active)
 
 
 class ChangePasswordSerializer(serializers.Serializer):

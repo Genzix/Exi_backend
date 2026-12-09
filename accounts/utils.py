@@ -169,6 +169,26 @@ def clear_login_failures(identifier):
     cache.delete(_login_failure_key(identifier))
 
 
+def send_security_alert(user, pref_key, title, body, data=None):
+    """Send an in-app + push security alert if the user has that alert preference enabled."""
+    try:
+        from accounts.user_preferences import get_section_preferences
+        from chats.utils import create_notification
+
+        sec_prefs = get_section_preferences(user.id, "security") or {}
+        if not sec_prefs.get(pref_key, True):
+            return None
+        return create_notification(
+            recipient=user,
+            notification_type="system",
+            title=title,
+            body=body,
+            data={"type": pref_key, **(data or {})},
+        )
+    except Exception:
+        return None
+
+
 # ---------- Privacy controls ----------
 
 def is_user_blocked(user_a, user_b):
