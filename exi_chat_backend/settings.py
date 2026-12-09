@@ -280,6 +280,13 @@ MEDIA_DELIVERED_GRACE_SECONDS = int(os.environ.get('MEDIA_DELIVERED_GRACE_SECOND
 # Remove reserved uploads that were never completed this long after their
 # upload window closed.
 MEDIA_ABANDONED_UPLOAD_GRACE_SECONDS = int(os.environ.get('MEDIA_ABANDONED_UPLOAD_GRACE_SECONDS', '3600'))
+# Uploads straight to Spaces (chats/direct_upload.py): media/upload-url/
+# hands out a pre-signed PUT, so file bytes never pass through nginx or
+# Django. Only used when Spaces is configured; set False to force the token
+# upload through media/<id>/upload/.
+MEDIA_DIRECT_UPLOADS = os.environ.get('MEDIA_DIRECT_UPLOADS', 'True').lower() in ('true', '1', 'yes')
+# How long a pre-signed upload link (and its reservation) stays valid.
+MEDIA_DIRECT_UPLOAD_EXPIRE_SECONDS = int(os.environ.get('MEDIA_DIRECT_UPLOAD_EXPIRE_SECONDS', '3600'))
 
 if USE_REDIS:
     CACHES = {

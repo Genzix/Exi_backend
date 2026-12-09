@@ -3989,11 +3989,108 @@ def can_view_status(creator, viewer, status_data):
 STATUS_MEDIA_URL_EXPIRE_SECONDS = 26 * 60 * 60
 
 
-def create_status(user, status_type, caption="", text_content="", background_color="#1E293B", font_style="default", media_file=None, media_url="", media_type="", visibility=None, selected_contacts=None, excluded_contacts=None, request=None):
+def find_status_by_client_id(user_id, client_id):
+    """The user's active status posted with idempotency key [client_id], if any.
+
+    A phone that lost the answer to `POST status/` sends the same post again
+    with the same key; this lets the server hand back the first one instead
+    of putting up a duplicate.
+    """
+    key = str(client_id or "").strip()
+    if not key:
+        return None
+    for s in get_user_statuses(user_id, active_only=True):
+        if s.get("client_id") == key:
+            return s
+    return None
+
+
+def status_audience_ids(creator, status_data):
+    """User ids who may see [status_data] right now, for live socket pushes.
+
+    Contacts are approximated by direct-chat partners (cheap, one query);
+    anyone else still sees the status on their next `GET status/`.
+    """
+    vis = status_data.get("visibility", "contacts")
+    if vis == "nobody":
+        return []
+    if vis == "selected":
+        candidates = {int(x) for x in (status_data.get("selected_contacts") or []) if str(x).isdigit()}
+    else:
+        from chats.models import Conversation
+        candidates = set(
+            Conversation.objects.filter(type="direct", participants=creator)
+            .values_list("participants__id", flat=True)
+        )
+        if vis == "contacts_except":
+            candidates -= {int(x) for x in (status_data.get("excluded_contacts") or []) if str(x).isdigit()}
+    candidates.discard(creator.id)
+    candidates.discard(None)
+    if not candidates:
+        return []
+
+    from accounts.models import BlockedUser
+    from django.db.models import Q
+    blocked = set()
+    for a, b in BlockedUser.objects.filter(
+        Q(blocker=creator, blocked_id__in=candidates) | Q(blocked=creator, blocker_id__in=candidates)
+    ).values_list("blocker_id", "blocked_id"):
+        blocked.add(b if a == creator.id else a)
+    return sorted(candidates - blocked)
+
+
+def broadcast_status_event(creator, status_data, event_type):
+    """Tells the audience's open apps (`ws/calls/`) a status went up or down,
+    so their tray refreshes at once instead of on the next poll.
+
+    Best effort: a push that fails is logged, never raised, so it can't turn
+    a saved status into an error for the person who posted it.
+    """
+    try:
+        from asgiref.sync import async_to_sync
+        from channels.layers import get_channel_layer
+        layer = get_channel_layer()
+        if layer is None:
+            return
+        payload = {
+            "type": "status_event",
+            "event_type": event_type,
+            "status_id": status_data.get("id"),
+            "user_id": creator.id,
+        }
+        for uid in status_audience_ids(creator, status_data):
+            async_to_sync(layer.group_send)(f"user_calls_{uid}", payload)
+    except Exception:
+        logger.exception("status %s push failed for status %s", event_type, status_data.get("id"))
+
+
+# Caps on what a status may upload. nginx may refuse bigger bodies first.
+STATUS_PHOTO_MAX_BYTES = 15 * 1024 * 1024
+STATUS_VIDEO_MAX_BYTES = 64 * 1024 * 1024
+
+
+def validate_status_media(media_file, status_type):
+    """None when [media_file] may go up as a [status_type] status, else why not."""
+    if media_file is None:
+        return None
+    content_type = (getattr(media_file, "content_type", "") or "").lower()
+    stype = str(status_type or "").lower().strip()
+    is_video = content_type.startswith("video/") or stype in ("video", "vid")
+    if content_type and not (content_type.startswith("image/") or content_type.startswith("video/")):
+        return "Only photos and videos can be posted as a status."
+    limit = STATUS_VIDEO_MAX_BYTES if is_video else STATUS_PHOTO_MAX_BYTES
+    if (getattr(media_file, "size", 0) or 0) > limit:
+        return f"This file is too large for a status (max {limit // (1024 * 1024)} MB)."
+    return None
+
+
+def create_status(user, status_type, caption="", text_content="", background_color="#1E293B", font_style="default", media_file=None, media_url="", media_type="", visibility=None, selected_contacts=None, excluded_contacts=None, request=None, client_id=None):
     """
     Create a new status for a user.
     Status types: 'photo', 'video', 'text'.
     Expires automatically after 24 hours.
+    [client_id] is the poster's idempotency key; it is stored with the status
+    so a repeated post can be matched (see find_status_by_client_id).
     """
     import uuid
     from django.core.files.storage import default_storage
@@ -4074,11 +4171,15 @@ def create_status(user, status_type, caption="", text_content="", background_col
         "view_count": 0,
         "viewers": [],
     }
+    key = str(client_id or "").strip()[:64]
+    if key:
+        status_entry["client_id"] = key
 
     user_statuses = get_user_statuses(user.id, active_only=True)
     user_statuses.append(status_entry)
     _save_user_statuses(user.id, user_statuses)
 
+    broadcast_status_event(user, status_entry, "status_posted")
     return status_entry
 
 
@@ -4168,6 +4269,7 @@ def delete_status(status_id, requesting_user):
     remaining = [s for s in all_statuses if s.get("id") != str(status_id)]
     _save_user_statuses(owner_uid, remaining)
     cache.delete(_status_cache_key(str(status_id)))
+    broadcast_status_event(requesting_user, status_data, "status_deleted")
     return True, "Status deleted successfully."
 
 

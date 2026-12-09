@@ -5807,8 +5807,17 @@ class StatusCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        from .user_preferences import create_status
+        from .user_preferences import create_status, find_status_by_client_id, validate_status_media
         data = request.data
+
+        # Idempotency: the same post sent again (its answer was lost) gets the
+        # first one back, with 200 rather than 201, instead of a duplicate.
+        client_id = str(data.get("client_id") or request.headers.get("Idempotency-Key") or "").strip()[:64]
+        if client_id:
+            existing = find_status_by_client_id(request.user.id, client_id)
+            if existing is not None:
+                return Response(existing, status=status.HTTP_200_OK)
+
         status_type = data.get("status_type") or data.get("type") or "photo"
         caption = data.get("caption", "")
         text_content = data.get("text_content") or data.get("text", "")
@@ -5834,6 +5843,14 @@ class StatusCreateView(APIView):
         media_url = data.get("media_url", "")
         media_type = data.get("media_type", "")
 
+        media_error = validate_status_media(media_file, status_type)
+        if media_error:
+            too_big = "too large" in media_error
+            return Response(
+                {"detail": media_error},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE if too_big else status.HTTP_400_BAD_REQUEST,
+            )
+
         status_type_lower = str(status_type).lower().strip()
         if status_type_lower in ("photo", "video", "image") and not media_file and not media_url:
             if text_content or caption:
@@ -5844,6 +5861,9 @@ class StatusCreateView(APIView):
                     {"detail": f"Media file or media_url is required for {status_type} status."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+
+        if str(status_type).lower().strip() in ("text", "caption") and not str(text_content or caption or "").strip():
+            return Response({"detail": "Write something to post a text status."}, status=status.HTTP_400_BAD_REQUEST)
 
         new_status = create_status(
             user=request.user,
@@ -5859,6 +5879,7 @@ class StatusCreateView(APIView):
             selected_contacts=selected_contacts,
             excluded_contacts=excluded_contacts,
             request=request,
+            client_id=client_id,
         )
 
         return Response(new_status, status=status.HTTP_201_CREATED)

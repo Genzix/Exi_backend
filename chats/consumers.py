@@ -1000,6 +1000,19 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
+    async def status_event(self, event):
+        """A contact's status went up or down: the tray refreshes."""
+        await self.send(
+            text_data=json.dumps(
+                {
+                    'type': event.get('event_type', 'status_update'),
+                    'status_id': event.get('status_id'),
+                    'user_id': event.get('user_id'),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def notification_event(self, event):
         await self.send(
             text_data=json.dumps(
