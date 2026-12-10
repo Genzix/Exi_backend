@@ -1034,6 +1034,15 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             report_ringing(call, user)
         return delivered
 
+    async def profile_updated(self, event):
+        """Someone you chat with changed their profile or who may see it."""
+        await self.send(
+            text_data=json.dumps(
+                {'type': 'profile_updated', 'user_id': event.get('user_id')},
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def inbox_event(self, event):
         await self.send(
             text_data=json.dumps(

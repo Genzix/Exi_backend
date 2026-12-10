@@ -5800,14 +5800,25 @@ class UserQRCodeView(APIView):
         user = request.user
         prefs = get_section_preferences(user.id, "privacy")
         invite_link = request.build_absolute_uri(f"/invite/{user.exi_id}")
+        # "Show my code" hands out whoever the owner presents as: while that
+        # is their business, the code and the name under it are the business.
+        identity = business_card.presented_identity(request, user)
+        as_business = identity.get("kind") == "business"
 
         return Response({
             "exi_id": user.exi_id,
             "username": user.username,
             "handle": f"@{user.username}.exi" if user.username else f"@{user.exi_id}",
-            "display_name": user.display_name or user.full_name or user.username,
-            "qr_data": f"exi://user/{user.exi_id}",
-            "invite_link": invite_link,
+            "display_name": (
+                identity["name"] if as_business
+                else user.display_name or user.full_name or user.username
+            ),
+            "identity": identity,
+            "is_business": as_business,
+            "qr_data": f"exi://{'biz' if as_business else 'user'}/{user.exi_id}",
+            "invite_link": (
+                request.build_absolute_uri(f"/biz/{user.exi_id}") if as_business else invite_link
+            ),
             "privacy": {
                 "find_by_id": prefs.get("find_by_id", "everyone"),
                 "find_by_phone": prefs.get("find_by_phone", "contacts"),
@@ -5826,9 +5837,11 @@ class UserQRCodeView(APIView):
 
         # Step 2: Resolve the code — parse scanner/gallery EXI URI variations
         raw_code = qr_data
+        business_code = False
         for prefix in ("exi://biz/", "exi://business/", "exi://user/", "/biz/", "/invite/", "/business/"):
             if prefix in raw_code:
                 raw_code = raw_code.split(prefix)[-1]
+                business_code = "biz/" in prefix or "business/" in prefix
                 break
 
         if "/" in raw_code:
@@ -5841,7 +5854,17 @@ class UserQRCodeView(APIView):
         if not target:
             return Response({"detail": "Invalid or expired EXI code."}, status=status.HTTP_404_NOT_FOUND)
 
-        is_biz = bool(target.is_business)
+        # A person's code shows whoever they present as right now, so an
+        # owner who switched to their personal self is shown as a person. A
+        # business code (a printed card, a shared /biz/ link) always opens
+        # the business while it is live — that is what was handed out.
+        is_biz = business_card.presents_as_business(target) or (
+            business_code
+            and bool(target.is_business)
+            and bool(business_card.business_name_of(
+                target, get_section_preferences(target.id, "business") or {}
+            ))
+        )
         conv_id = _get_direct_conversation_id(request.user, target)
         share_ident = target.exi_id or str(target.id)
         share_url = request.build_absolute_uri(f"/biz/{share_ident}") if is_biz else request.build_absolute_uri(f"/invite/{share_ident}")

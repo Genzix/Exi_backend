@@ -145,3 +145,46 @@ class ProfileVisibilityTests(APITestCase):
         seen = self._public(self.contact)
         self.assertEqual(seen["profession"], "")
         self.assertEqual(seen["location"], "")
+
+    # --- The chat's profile card, and telling the other side at once -------
+
+    def _chat_card(self, viewer):
+        self._as(viewer)
+        chat = ConversationParticipant.objects.get(user=self.owner).conversation
+        return self.client.get(f"/api/chats/{chat.id}/profile-card/").json()
+
+    def test_chat_card_sends_hidden_fields_empty(self):
+        self._as(self.owner)
+        self.client.patch("/api/profile/visibility/", {
+            "about": "nobody", "profession": "nobody", "location": "nobody",
+            "show_exi_id_on_profile": False,
+        }, format="json")
+        card = self._chat_card(self.contact)
+        # Sent, but empty: the app reads that as hidden.
+        for key in ("bio", "occupation", "location"):
+            self.assertIn(key, card)
+            self.assertEqual(card[key], "")
+        self.assertIsNone(card["exi_id"])
+        self.assertIsNone(card["username"])
+
+    def test_chat_card_shows_profession_from_profile_edit(self):
+        card = self._chat_card(self.contact)
+        self.assertEqual(card["occupation"], "DESIGNER")
+        self.assertEqual(card["location"], "Pune")
+        self.assertEqual(card["bio"], "Hey there")
+
+    def test_visibility_change_pushes_profile_updated_to_chat_partners(self):
+        from unittest import mock
+
+        self._as(self.owner)
+        with mock.patch("chats.utils.get_channel_layer") as layer, \
+                self.captureOnCommitCallbacks(execute=True):
+            layer.return_value.group_send = mock.AsyncMock()
+            self.client.patch("/api/profile/visibility/", {"about": "nobody"}, format="json")
+        sends = [c.args for c in layer.return_value.group_send.call_args_list]
+        self.assertIn(
+            (f"user_calls_{self.contact.id}", {"type": "profile_updated", "user_id": str(self.owner.id)}),
+            sends,
+        )
+        # Only people who share a chat with them.
+        self.assertFalse(any(group == f"user_calls_{self.stranger.id}" for group, _ in sends))

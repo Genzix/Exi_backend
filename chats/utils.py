@@ -1084,6 +1084,49 @@ def broadcast_inbox_event(user_id, event_type, conversation_id, sender_id=None):
     )
 
 
+def broadcast_profile_updated(user):
+    """`profile_updated` on the `ws/calls/` socket of everyone who shares a
+    direct chat with `user`: they changed their profile or who may see it
+    (Settings -> Profile & EXI Card), so the apps drop the card they hold
+    for them and fetch it again, instead of showing the old one until a
+    restart. Sent after the change commits; never raises."""
+    from django.db import transaction
+
+    user_id = getattr(user, 'id', None)
+    if user_id is None:
+        return
+
+    def send():
+        try:
+            from .models import ConversationParticipant
+
+            channel_layer = get_channel_layer()
+            if channel_layer is None:
+                return
+            mine = ConversationParticipant.objects.filter(
+                user_id=user_id,
+                deleted_at__isnull=True,
+                conversation__type='direct',
+            ).values('conversation_id')
+            partner_ids = (
+                ConversationParticipant.objects.filter(
+                    conversation_id__in=mine, deleted_at__isnull=True
+                )
+                .exclude(user_id=user_id)
+                .values_list('user_id', flat=True)
+                .distinct()
+            )
+            for partner_id in partner_ids:
+                async_to_sync(channel_layer.group_send)(
+                    f'user_calls_{partner_id}',
+                    {'type': 'profile_updated', 'user_id': str(user_id)},
+                )
+        except Exception:  # A missed push only means a later refresh.
+            logger.exception('profile_updated broadcast failed for %s', user_id)
+
+    transaction.on_commit(send)
+
+
 def broadcast_chat_activity(user_id, conversation_id, message):
     """Tell a user's app (on `ws/calls/`) that a chat got a new message, so
     the inbox can move it up without polling. Rides the user's own group."""

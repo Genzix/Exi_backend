@@ -626,6 +626,9 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
                 "profile",
                 {"profession": clean_prof, "designation": clean_prof},
             )
+        from chats.utils import broadcast_profile_updated
+
+        broadcast_profile_updated(user)
         return user
 
     def validate_username(self, value):

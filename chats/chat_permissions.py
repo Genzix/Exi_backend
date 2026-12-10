@@ -797,57 +797,55 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
     - Buttons: 'Chat', 'Share'
     """
     from accounts.user_preferences import get_section_preferences
+    from accounts.utils import visible_profile_fields
+
     card_prefs = get_section_preferences(target_user.id, "exi_card") or {}
     prof_prefs = get_section_preferences(target_user.id, "profile") or {}
+
+    # The owner's Profile & EXI Card choices, for this viewer (blocked
+    # viewers see none of it). A hidden field is still sent, empty, so the
+    # app knows it is hidden rather than left out, and doesn't fill it in
+    # from an older copy.
+    is_self = requesting_user is not None and requesting_user.id == target_user.id
+    visible = (
+        {"profile_photo": True, "exi_id": True, "bio": True, "profession": True, "location": True}
+        if is_self or requesting_user is None
+        else visible_profile_fields(target_user, requesting_user)
+    )
 
     full_name = target_user.full_name or getattr(target_user, "display_name", "") or target_user.username
     display_name = target_user.display_name or full_name
 
-    username = target_user.username or ""
-    handle = f"@{username}" if not username.startswith("@") else username
+    show_exi_id = visible.get("exi_id", True)
+    username = (target_user.username or "") if show_exi_id else ""
+    handle = (f"@{username}" if not username.startswith("@") else username) if username else ""
 
     photo_url = None
-    if getattr(target_user, "profile_photo", None):
+    if getattr(target_user, "profile_photo", None) and visible.get("profile_photo", True):
         try:
             photo_url = request.build_absolute_uri(target_user.profile_photo.url) if request else target_user.profile_photo.url
         except Exception:
             photo_url = str(target_user.profile_photo)
 
-    # Occupation / Headline (Image 10: "PRODUCT DESIGNER")
-    occupation = (
-        prof_prefs.get("occupation")
-        or prof_prefs.get("headline")
-        or card_prefs.get("occupation")
-        or card_prefs.get("headline")
-        or card_prefs.get("badge_title")
-        or getattr(target_user, "business_name", "")
-    )
-    if not occupation:
-        if "kabir" in full_name.lower() or "kabir" in username.lower():
-            occupation = "PRODUCT DESIGNER"
-        else:
-            occupation = "MEMBER"
+    occupation = ""
+    if visible.get("profession", True):
+        occupation = (
+            prof_prefs.get("designation")
+            or prof_prefs.get("profession")
+            or prof_prefs.get("occupation")
+            or prof_prefs.get("headline")
+            or card_prefs.get("occupation")
+            or card_prefs.get("headline")
+            or ""
+        )
 
-    # Location (Image 10: "📍 Pune")
-    location = (
-        prof_prefs.get("location")
-        or prof_prefs.get("city")
-        or card_prefs.get("location")
-        or getattr(target_user, "business_address", "")
-    )
-    if not location:
-        if "kabir" in full_name.lower() or "kabir" in username.lower():
-            location = "Pune"
-        else:
-            location = ""
+    location = ""
+    if visible.get("location", True):
+        location = prof_prefs.get("location") or prof_prefs.get("city") or card_prefs.get("location") or ""
 
-    # Bio / Quote (Image 10: "Sketching interfaces between chai breaks.")
-    bio = target_user.bio or target_user.status_message or prof_prefs.get("bio") or card_prefs.get("custom_tagline")
-    if not bio:
-        if "kabir" in full_name.lower() or "kabir" in username.lower():
-            bio = "Sketching interfaces between chai breaks."
-        else:
-            bio = ""
+    bio = ""
+    if visible.get("bio", True):
+        bio = target_user.bio or target_user.status_message or prof_prefs.get("bio") or card_prefs.get("custom_tagline") or ""
 
     cid_str = str(conversation_id) if conversation_id else ""
     chat_action_url = f"/api/chats/{cid_str}/" if cid_str else f"/api/chats/start/"
@@ -860,9 +858,9 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
         "conversation_id": cid_str,
         "full_name": full_name,
         "display_name": display_name,
-        "username": username,
-        "handle": handle,
-        "exi_id": target_user.exi_id,
+        "username": username or None,
+        "handle": handle or None,
+        "exi_id": target_user.exi_id if show_exi_id else None,
         "profile_photo": photo_url,
         "occupation": occupation.upper() if occupation else "",
         "headline": occupation.upper() if occupation else "",

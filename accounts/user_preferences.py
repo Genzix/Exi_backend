@@ -4612,7 +4612,30 @@ def get_user_exi_card(user, request=None, viewer=None):
 
     member_since = user.date_joined.strftime("%B %Y") if getattr(user, "date_joined", None) else "2026"
 
+    # Who this card stands for right now. A business owner presenting as
+    # their business hands out the business, not themselves: the card carries
+    # the same ``identity`` block as every other payload that shows one person
+    # to another, plus the business's public fields, and its code resolves to
+    # the business. Personal fields stay beside it so older clients still work.
+    from .business_card import presented_identity, public_business_fields
+
+    biz_prefs = get_section_preferences(user.id, "business") or {}
+    identity = presented_identity(request, user, biz_prefs)
+    presents_as_business = identity.get("kind") == "business"
+    business = (
+        public_business_fields(request, user, biz_prefs, viewer_is_owner=is_self)
+        if presents_as_business
+        else None
+    )
+    if presents_as_business:
+        qr_data = f"exi://biz/{user.exi_id}"
+        biz_path = f"/biz/{user.exi_id}"
+        share_url = request.build_absolute_uri(biz_path) if request else biz_path
+
     return {
+        "identity": identity,
+        "is_business": presents_as_business,
+        "business": business,
         "exi_id": user.exi_id,
         "username": user.username,
         "handle": handle,

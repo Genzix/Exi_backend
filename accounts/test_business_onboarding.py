@@ -291,6 +291,82 @@ class BusinessOnboardingTests(APITestCase):
         self.assertEqual(_sender_display_name(self.owner), "Venkki")
 
 
+    # -- Cards and codes others see ------------------------------------------
+
+    def _card_seen_by_viewer(self):
+        self.owner.refresh_from_db()
+        self._as(self.viewer)
+        r = self.client.get(f"/api/profile/card/{self.owner.exi_id}/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self._as(self.owner)
+        return r.json()
+
+    def _scan_owner(self, code):
+        self._as(self.viewer)
+        r = self.client.post("/api/users/qr/scan/", {"qr_data": code}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self._as(self.owner)
+        return r.json()
+
+    def test_personal_card_stays_personal(self):
+        card = self._card_seen_by_viewer()
+        self.assertEqual(card["identity"], {"kind": "personal"})
+        self.assertFalse(card["is_business"])
+        self.assertIsNone(card["business"])
+        self.assertTrue(card["digital_card"]["qr_code_data"].startswith("exi://user/"))
+
+    def test_card_presents_the_business_to_others(self):
+        self._live()
+        card = self._card_seen_by_viewer()
+        self.assertEqual(card["identity"]["kind"], "business")
+        self.assertEqual(card["identity"]["name"], "Teak House")
+        self.assertTrue(card["is_business"])
+        self.assertTrue(card["business"]["logo_url"])
+        # The card display rules still apply: email is hidden from others by default.
+        self.assertEqual(card["business"]["business_email"], "")
+        self.assertEqual(
+            card["digital_card"]["qr_code_data"], f"exi://biz/{self.owner.exi_id}"
+        )
+        self.assertIn(f"/biz/{self.owner.exi_id}", card["digital_card"]["share_url"])
+
+    def test_card_follows_the_switch_back_to_personal(self):
+        self._live()
+        self.client.patch("/api/business/profile/", {"present_as_business": False}, format="json")
+        card = self._card_seen_by_viewer()
+        self.assertEqual(card["identity"], {"kind": "personal"})
+        self.assertIsNone(card["business"])
+
+    def test_my_code_is_the_business_while_presenting_as_it(self):
+        self._live()
+        mine = self.client.get("/api/users/qr/").json()
+        self.assertTrue(mine["is_business"])
+        self.assertEqual(mine["display_name"], "Teak House")
+        self.assertEqual(mine["qr_data"], f"exi://biz/{self.owner.exi_id}")
+
+        self.client.patch("/api/business/profile/", {"present_as_business": False}, format="json")
+        mine = self.client.get("/api/users/qr/").json()
+        self.assertFalse(mine["is_business"])
+        self.assertEqual(mine["qr_data"], f"exi://user/{self.owner.exi_id}")
+
+    def test_scanning_a_person_code_follows_the_switch(self):
+        self._live()
+        self.owner.refresh_from_db()
+        user_code = f"exi://user/{self.owner.exi_id}"
+        self.assertEqual(self._scan_owner(user_code)["entity_type"], "business")
+
+        self.client.patch("/api/business/profile/", {"present_as_business": False}, format="json")
+        self.assertEqual(self._scan_owner(user_code)["entity_type"], "user")
+        # A business code that was handed out still opens the business.
+        self.assertEqual(
+            self._scan_owner(f"exi://biz/{self.owner.exi_id}")["entity_type"], "business"
+        )
+
+    def test_business_code_of_a_personal_account_opens_the_person(self):
+        self.owner.refresh_from_db()
+        r = self._scan_owner(f"exi://biz/{self.owner.exi_id}")
+        self.assertEqual(r["entity_type"], "user")
+
+
 class CardDisplayNormalizeTests(APITestCase):
     def test_bad_values_fall_back(self):
         d = normalize_card_display({"show_phone": "off", "location": "moon", "show_email": "yes"})

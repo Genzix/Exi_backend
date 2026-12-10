@@ -158,6 +158,12 @@ def update_profile_visibility(user, data):
     if card_changes:
         update_section_preferences(user.id, "exi_card", card_changes)
 
+    if privacy_changes or card_changes:
+        # Whoever has your card open sees the change now, not after a restart.
+        from chats.utils import broadcast_profile_updated
+
+        broadcast_profile_updated(user)
+
     return get_profile_visibility(user), None
 
 
