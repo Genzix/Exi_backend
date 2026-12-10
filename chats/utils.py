@@ -932,6 +932,29 @@ def send_push_to_user(
     )
 
 
+# What a push is, for the app's native notification code: which Android
+# channel it lands in (users can silence each separately) and how it looks.
+PUSH_CATEGORY_MESSAGE = 'message'
+PUSH_CATEGORY_MISSED_CALL = 'missed_call'
+PUSH_CATEGORY_SECURITY = 'security'
+PUSH_CATEGORY_GENERAL = 'general'
+
+
+def push_category(notification_type, data=None):
+    """The category of a notification of [notification_type] with [data]."""
+    kind = str(notification_type or '').lower()
+    sub = str((data or {}).get('type') or '').lower()
+    if kind == 'new_message':
+        return PUSH_CATEGORY_MESSAGE
+    if kind == 'missed_call':
+        return PUSH_CATEGORY_MISSED_CALL
+    # Security alerts (accounts.utils.send_security_alert) are `system`
+    # notifications whose data type is the alert's preference key.
+    if sub.endswith('_alert') or 'login' in sub or 'security' in sub or 'password' in sub:
+        return PUSH_CATEGORY_SECURITY
+    return PUSH_CATEGORY_GENERAL
+
+
 def create_notification(
     *,
     recipient,
@@ -976,8 +999,17 @@ def create_notification(
             'message_id': str(message.id) if message else '',
             **{k: v for k, v in (data or {}).items()},
         }
+        # Every kind goes data-only to builds that draw their own
+        # notifications (right channel, actions, tap goes to the right
+        # screen); [rich_data] adds what a kind needs beyond that.
+        rich = {
+            'category': push_category(notification_type, data),
+            'sender_name': _sender_display_name(sender) if sender else '',
+            'sent_at': str(int(time.time() * 1000)),
+            **(rich_data or {}),
+        }
         send_push_to_user(
-            recipient, title, body, data=push_data, badge_count=badge, rich_data=rich_data
+            recipient, title, body, data=push_data, badge_count=badge, rich_data=rich
         )
 
     return notification

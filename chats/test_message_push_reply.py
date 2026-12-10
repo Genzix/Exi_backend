@@ -116,3 +116,69 @@ class MessagePushReplyTests(APITestCase):
             {"token": "nope", "action": "read"}, format="json",
         )
         self.assertEqual(forged.status_code, 403)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class RichPushCategoryTests(APITestCase):
+    """Every notification kind reaches rich devices data-only, with a category."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = _user("rpuser")
+        self.other = _user("rpother")
+        self.chat = _chat(self.user, self.other)
+        UserDevice.objects.create(
+            user=self.user, device_id="rich", platform="android", push_token="tok-rich", rich_push=True,
+        )
+        UserDevice.objects.create(
+            user=self.user, device_id="old", platform="android", push_token="tok-old",
+        )
+        self.sent = []
+        patches = [
+            mock.patch("chats.utils._load_firebase_service_account", return_value={"project_id": "exi-test"}),
+            mock.patch("chats.utils._get_fcm_v1_access_token", return_value="at"),
+            mock.patch("chats.utils.urllib.request.urlopen", side_effect=self._capture),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _capture(self, req, timeout=None):
+        self.sent.append(json.loads(req.data.decode())["message"])
+        return mock.MagicMock()
+
+    def _to(self, token):
+        return next(m for m in self.sent if m["token"] == token)
+
+    def test_security_alert(self):
+        from accounts.utils import send_security_alert
+
+        send_security_alert(self.user, "new_login_alert", "New device linked", "A Pixel signed in.")
+        rich = self._to("tok-rich")
+        self.assertNotIn("notification", rich)
+        self.assertEqual(rich["data"]["category"], "security")
+        self.assertEqual(rich["data"]["title"], "New device linked")
+        self.assertTrue(rich["data"]["notification_id"])
+        # Older builds still get the plain system notification.
+        self.assertIn("notification", self._to("tok-old"))
+
+    def test_missed_call(self):
+        from chats.models import Call
+        from chats.utils import notify_missed_call
+
+        call = Call.objects.create(
+            conversation=self.chat, caller=self.other, callee=self.user, call_type="video", status="missed",
+        )
+        notify_missed_call(call)
+        data = self._to("tok-rich")["data"]
+        self.assertEqual(data["category"], "missed_call")
+        self.assertEqual(data["conversation_id"], str(self.chat.id))
+        self.assertEqual(data["call_type"], "video")
+        self.assertEqual(data["sender_name"], "rpother")
+
+    def test_category_rules(self):
+        from chats.utils import push_category
+
+        self.assertEqual(push_category("new_message"), "message")
+        self.assertEqual(push_category("system", {"type": "password_changed"}), "security")
+        self.assertEqual(push_category("system", {"type": "group_added"}), "general")
