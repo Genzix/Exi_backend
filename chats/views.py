@@ -1270,6 +1270,11 @@ class SendMessageView(APIView):
                 allowed, why = check_chat_media_permission(chat_id, request.user.id)
                 if not allowed:
                     return Response({"detail": why}, status=status.HTTP_403_FORBIDDEN)
+            # Photos and videos forwarded together: one album on every side,
+            # as if picked together (see chats/albums.py).
+            if forwarded.get("message_type") in ("image", "video"):
+                from .albums import album_fields
+                forwarded.update(album_fields(request.data))
 
         # --- Idempotency -----------------------------------------------------
         # Phones on flaky networks retry. Without this every retry is a new

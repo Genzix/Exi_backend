@@ -217,6 +217,80 @@ class BusinessOnboardingTests(APITestCase):
         self.assertEqual(profile["onboarding_status"], "not_started")
 
 
+    # ---- Presenting as the business ------------------------------------
+
+    def _live(self):
+        self._onboard()
+        r = self.client.post("/api/business/onboarding/submit/", {
+            "accepted_terms": True, "confirmed_accuracy": True,
+        }, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def _identity_seen_by_others(self):
+        from chats.serializers import ParticipantUserSerializer
+        from accounts.serializers import PublicProfileSerializer
+
+        self.owner.refresh_from_db()
+        participant = ParticipantUserSerializer(self.owner).data["identity"]
+        public = PublicProfileSerializer(self.owner).data["identity"]
+        self.assertEqual(participant, public)
+        return participant
+
+    def test_personal_account_presents_as_itself(self):
+        self.assertEqual(self._identity_seen_by_others(), {"kind": "personal"})
+
+    def test_live_business_presents_as_business_by_default(self):
+        self._live()
+        identity = self._identity_seen_by_others()
+        self.assertEqual(identity["kind"], "business")
+        self.assertEqual(identity["name"], "Teak House")
+        self.assertEqual(identity["business_id"], self.owner.id)
+        self.assertTrue(identity["logo_url"])
+        self.assertFalse(identity["is_verified"])
+        self.assertEqual(identity["category"], "Retail & Shopping")
+        self.assertTrue(self.client.get("/api/business/profile/").json()["present_as_business"])
+
+    def test_switching_to_personal_and_back(self):
+        self._live()
+        r = self.client.patch("/api/business/profile/", {"present_as_business": False}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertFalse(r.json()["present_as_business"])
+        self.assertEqual(self._identity_seen_by_others(), {"kind": "personal"})
+
+        r = self.client.patch("/api/business/profile/", {"present_as_business": True}, format="json")
+        self.assertTrue(r.json()["present_as_business"])
+        self.assertEqual(self._identity_seen_by_others()["kind"], "business")
+
+    def test_switch_rejects_non_boolean(self):
+        self._live()
+        r = self.client.patch("/api/business/profile/", {"present_as_business": "maybe"}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(self.client.get("/api/business/profile/").json()["present_as_business"])
+
+    def test_hidden_category_stays_hidden_in_identity(self):
+        self._live()
+        self.client.patch("/api/business/profile/", {"card_display": {"show_category": False}}, format="json")
+        self.assertEqual(self._identity_seen_by_others()["category"], "")
+
+    def test_closed_business_never_masks_the_person(self):
+        self._live()
+        self.client.delete("/api/business/profile/")
+        self.assertEqual(self._identity_seen_by_others(), {"kind": "personal"})
+
+    def test_message_and_notification_names_follow_the_switch(self):
+        from chats.serializers import sender_display_name
+        from chats.utils import _sender_display_name
+
+        self._live()
+        self.owner.refresh_from_db()
+        self.assertEqual(sender_display_name(self.owner), "Teak House")
+        self.assertEqual(_sender_display_name(self.owner), "Teak House")
+
+        self.client.patch("/api/business/profile/", {"present_as_business": False}, format="json")
+        self.assertEqual(sender_display_name(self.owner), "Venkki")
+        self.assertEqual(_sender_display_name(self.owner), "Venkki")
+
+
 class CardDisplayNormalizeTests(APITestCase):
     def test_bad_values_fall_back(self):
         d = normalize_card_display({"show_phone": "off", "location": "moon", "show_email": "yes"})

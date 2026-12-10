@@ -4026,6 +4026,15 @@ class BusinessProfileView(APIView):
             prefs["card_display"] = business_card.normalize_card_display(
                 data["card_display"], base=prefs.get("card_display")
             )
+        if business_card.PRESENT_AS_BUSINESS in data:
+            raw = data[business_card.PRESENT_AS_BUSINESS]
+            value = business_card._as_bool(raw, None)
+            if value is None:
+                return Response(
+                    {business_card.PRESENT_AS_BUSINESS: ["Expected true or false."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            prefs[business_card.PRESENT_AS_BUSINESS] = value
         update_section_preferences(user.id, "business", prefs)
 
         return Response({
@@ -4112,6 +4121,7 @@ def _owner_business_payload(request, user):
         "submitted_at": state.get("submitted_at"),
         "activated_at": activated_at,
         "card_display": business_card.card_display_of(prefs),
+        "present_as_business": business_card.present_as_business_choice(prefs),
         "social_links": prefs.get("social_links", {}),
         "rating": prefs.get("rating"),
         "review_count": prefs.get("review_count", 0),

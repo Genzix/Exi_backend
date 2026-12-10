@@ -148,6 +148,9 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
     last_seen = serializers.SerializerMethodField()
     exi_id = serializers.SerializerMethodField()
     bio = serializers.SerializerMethodField()
+    # Who this person is to the viewer: their business while they present
+    # as it, otherwise themselves. See business_card.presented_identity.
+    identity = serializers.SerializerMethodField()
 
     def _visible(self, obj):
         from .utils import visible_profile_fields
@@ -192,6 +195,11 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
     def get_bio(self, obj):
         return obj.bio if self._visible(obj).get("bio", True) else ""
 
+    def get_identity(self, obj):
+        from .business_card import presented_identity
+
+        return presented_identity(self.context.get("request"), obj)
+
 
 class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerializer):
     """Public view of a profile, masked according to the owner's privacy settings."""
@@ -224,6 +232,7 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
             "business_name",
             "business_address",
             "business_website",
+            "identity",
         ]
 
     def get_profession(self, obj):

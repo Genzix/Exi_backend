@@ -553,7 +553,11 @@ def _message_preview(message):
 
 
 def _sender_display_name(user):
-    return user.display_name or user.full_name or user.username or 'Someone'
+    # A business owner speaking as their business is named as it in every
+    # push and call notification, the same as in the app.
+    from accounts.business_card import presented_name
+
+    return presented_name(user) or user.display_name or user.full_name or user.username or 'Someone'
 
 
 def broadcast_badge_update(user_id, badge_count):

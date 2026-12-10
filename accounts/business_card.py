@@ -218,3 +218,84 @@ def public_business_fields(request, user, prefs, viewer_is_owner=False):
         "is_verified": is_verified(prefs),
         "card_display": display,
     }
+
+
+# ---------------------------------------------------------------------------
+# Presented identity
+# ---------------------------------------------------------------------------
+
+#: Key in the ``business`` preferences section. A business owner may speak as
+#: their business or as themselves; this is that switch. Absent means the
+#: business identity, matching the app's default once a business goes live.
+PRESENT_AS_BUSINESS = "present_as_business"
+
+
+def present_as_business_choice(prefs):
+    """The owner's switch as stored, defaulting to the business identity."""
+    return _as_bool((prefs or {}).get(PRESENT_AS_BUSINESS), True)
+
+
+def presents_as_business(user, prefs=None):
+    """
+    Whether other people should see ``user`` as their business right now.
+
+    Only a live business (``is_business``) with a usable name qualifies, so a
+    half-finished or closed business can never mask the person behind it.
+    """
+    if not getattr(user, "is_business", False):
+        return False
+    if prefs is None:
+        from .user_preferences import get_section_preferences
+
+        prefs = get_section_preferences(user.id, "business") or {}
+    if not present_as_business_choice(prefs):
+        return False
+    return bool(business_name_of(user, prefs))
+
+
+def business_name_of(user, prefs):
+    prefs = prefs or {}
+    details = (prefs.get("onboarding") or {}).get("details") or {}
+    return (getattr(user, "business_name", "") or details.get("business_name") or "").strip()
+
+
+def presented_identity(request, user, prefs=None):
+    """
+    Who ``user`` is to everyone else: ``{"kind": "business", ...}`` while they
+    present as their business, otherwise ``{"kind": "personal"}``.
+
+    Every payload that shows one person to another carries this block, so the
+    chat list, chat header, calls, search and notifications all agree. The
+    personal fields beside it are left untouched: a client that predates this
+    block keeps working, and the owner's own views are unaffected.
+    """
+    if prefs is None:
+        from .user_preferences import get_section_preferences
+
+        prefs = get_section_preferences(user.id, "business") or {}
+    if not presents_as_business(user, prefs):
+        return {"kind": "personal"}
+    categories = (prefs or {}).get("categories") or []
+    logo = logo_url(request, user, prefs)
+    return {
+        "kind": "business",
+        "business_id": user.id,
+        "name": business_name_of(user, prefs),
+        "logo_url": logo,
+        "is_verified": is_verified(prefs),
+        "category": categories[0] if categories and card_display_of(prefs)["show_category"] else "",
+    }
+
+
+def presented_name(user):
+    """
+    The business name while ``user`` presents as their business, else ``""``
+    — callers fall back to the personal name they already use.
+    """
+    if user is None:
+        return ""
+    if presents_as_business(user):
+        from .user_preferences import get_section_preferences
+
+        return business_name_of(user, get_section_preferences(user.id, "business") or {})
+    return ""

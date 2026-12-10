@@ -305,6 +305,39 @@ class SendMessageTests(APITestCase):
         self.assertEqual(copy.attachment.name, original.attachment.name)
         self.assertEqual(copy.attachment_name, "beach.jpg")
 
+    def test_photos_forwarded_together_arrive_as_one_album(self):
+        import uuid as _uuid
+        from django.core.files.base import ContentFile
+
+        other = _chat(self.me, _user("pal"))
+        url = f"/api/chats/{other.id}/messages/send/"
+        album = str(_uuid.uuid4())
+        for i in range(2):
+            photo = Message(conversation=self.chat, sender=self.them, message_type="image")
+            photo.attachment.save(f"p{i}.jpg", ContentFile(b"jpeg"), save=False)
+            photo.save()
+            self.addCleanup(photo.attachment.storage.delete, photo.attachment.name)
+            res = self.client.post(url, {
+                "content": "", "forwarded_from_id": str(photo.id),
+                "album_id": album, "album_index": i, "album_size": 2,
+            }, format="json")
+            self.assertEqual(res.status_code, 201)
+            self.assertEqual(res.json()["album_index"], i)
+        copies = Message.objects.filter(conversation=other).order_by("album_index")
+        self.assertEqual([str(m.album_id) for m in copies], [album, album])
+        self.assertEqual([m.album_size for m in copies], [2, 2])
+
+    def test_a_bad_album_on_a_forward_is_refused(self):
+        from django.core.files.base import ContentFile
+
+        photo = Message(conversation=self.chat, sender=self.them, message_type="image")
+        photo.attachment.save("bad.jpg", ContentFile(b"jpeg"), save=False)
+        photo.save()
+        self.addCleanup(photo.attachment.storage.delete, photo.attachment.name)
+        other, res = self._forward(photo, album_id="not-a-uuid")
+        self.assertEqual(res.status_code, 400)
+        self.assertFalse(Message.objects.filter(conversation=other).exists())
+
     def test_a_purged_file_cannot_be_forwarded(self):
         original = Message.objects.create(
             conversation=self.chat, sender=self.them, message_type="image",
