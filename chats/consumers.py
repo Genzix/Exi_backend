@@ -948,6 +948,31 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             # What this person just said in their call (speech-to-text on
             # their phone): relayed to whoever has captions on.
             await self._relay_caption(data)
+        elif action == 'call_reaction':
+            # An emoji tapped during a call: shown to everyone else in it.
+            await self._relay_reaction(data)
+
+    async def _relay_reaction(self, data):
+        from .call_reactions import ReactionError, relay
+
+        call_id = str(data.get('call_id') or '')
+        try:
+            await sync_to_async(relay)(call_id, self.scope['user'], data.get('emoji'))
+        except ReactionError as exc:
+            await self.send(text_data=json.dumps({
+                'type': 'call_reaction_error', 'call_id': call_id,
+                'code': exc.code, 'detail': exc.detail,
+            }))
+        except Exception:
+            call_log.exception('reaction relay for call %s failed', call_id)
+
+    async def call_reaction_event(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {'type': 'call_reaction', 'reaction': event.get('reaction')},
+                cls=DjangoJSONEncoder,
+            )
+        )
 
     async def _relay_caption(self, data):
         from .call_captions import CaptionError, relay
