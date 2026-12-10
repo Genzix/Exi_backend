@@ -403,6 +403,18 @@ def send_caption_to_user(user_id, caption):
     )
 
 
+def send_reaction_to_user(user_id, reaction):
+    """An emoji reaction in a call (chats/call_reactions.py) to [user_id]'s
+    `ws/calls/` socket, as a `call_reaction` frame."""
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    async_to_sync(channel_layer.group_send)(
+        f'user_calls_{user_id}',
+        {'type': 'call_reaction_event', 'reaction': reaction},
+    )
+
+
 # --- Callee reachability -----------------------------------------------------
 # `User.is_online` is set by chat-room sockets and never cleared on
 # disconnect, so it can't answer "will this call reach them right now?".
