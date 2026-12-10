@@ -189,12 +189,12 @@ class LogoutView(APIView):
             UserDevice.objects.filter(
                 user=request.user,
                 device_id=device_id,
-            ).update(is_active=False, push_token='')
+            ).update(is_active=False, push_token='', voip_token='')
 
         if request.data.get('all_devices') or request.data.get('revoke_all'):
             request.user.revoke_all_sessions()
             from .models import UserDevice
-            UserDevice.objects.filter(user=request.user).update(is_active=False, push_token='')
+            UserDevice.objects.filter(user=request.user).update(is_active=False, push_token='', voip_token='')
 
         refresh_token = request.data.get('refresh') or request.data.get('refresh_token')
         if refresh_token:
@@ -555,7 +555,8 @@ class DeviceRemoveView(APIView):
 
         device.is_active = False
         device.push_token = ''
-        device.save(update_fields=['is_active', 'push_token'])
+        device.voip_token = ''
+        device.save(update_fields=['is_active', 'push_token', 'voip_token'])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -568,9 +569,9 @@ class LogoutOtherDevicesView(APIView):
 
         qs = UserDevice.objects.filter(user=request.user, is_active=True)
         if current_device_id:
-            qs.exclude(device_id=current_device_id).update(is_active=False, push_token='')
+            qs.exclude(device_id=current_device_id).update(is_active=False, push_token='', voip_token='')
         else:
-            qs.update(is_active=False, push_token='')
+            qs.update(is_active=False, push_token='', voip_token='')
 
         if current_device_id:
             UserDevice.objects.filter(
@@ -720,7 +721,7 @@ class DeactivateAccountView(APIView):
         user.set_offline()
         user.revoke_all_sessions()
         user.save(update_fields=['is_active', 'token_version'])
-        UserDevice.objects.filter(user=user).update(is_active=False, push_token='')
+        UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
         return Response({'detail': 'Account deactivated successfully.'})
 
 
@@ -879,7 +880,7 @@ def _admin_ban_user(user, reason=''):
     user.set_offline()
     user.revoke_all_sessions()
     user.save(update_fields=['is_active', 'is_online', 'last_seen', 'token_version'])
-    UserDevice.objects.filter(user=user).update(is_active=False, push_token='')
+    UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
     return user
 
 
@@ -982,7 +983,7 @@ class AdminUserDetailView(APIView):
             changes['is_active'] = data['is_active']
             if not data['is_active']:
                 user.revoke_all_sessions()
-                UserDevice.objects.filter(user=user).update(is_active=False, push_token='')
+                UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
 
         for field in ('display_name', 'full_name'):
             if field in data:
@@ -1076,7 +1077,7 @@ class AdminUserForceLogoutView(APIView):
             return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         user.revoke_all_sessions()
-        UserDevice.objects.filter(user=user).update(is_active=False, push_token='')
+        UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
         log_admin_action(
             request,
             action='user_force_logout',

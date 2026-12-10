@@ -65,6 +65,7 @@ class UserDeviceAdmin(admin.ModelAdmin):
     # Key material and push tokens are credentials — never editable from admin.
     readonly_fields = [
         "push_token",
+        "voip_token",
         "identity_key",
         "signed_prekey",
         "signed_prekey_signature",

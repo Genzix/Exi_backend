@@ -58,16 +58,21 @@ def register_or_update_device(user, request, data=None):
     push_token = data.get('push_token')
     if push_token is not None:
         defaults['push_token'] = push_token
+    voip_token = data.get('voip_token')
+    if voip_token is not None:
+        defaults['voip_token'] = voip_token
 
     device, _ = UserDevice.objects.update_or_create(
         user=user,
         device_id=device_id,
         defaults=defaults,
     )
+    # One phone, one account: after a log-out / log-in as someone else
+    # the old account must not keep ringing this phone.
     if push_token:
-        # One phone, one account: after a log-out / log-in as someone else
-        # the old account must not keep ringing this phone.
         UserDevice.objects.filter(push_token=push_token).exclude(pk=device.pk).update(push_token='')
+    if voip_token:
+        UserDevice.objects.filter(voip_token=voip_token).exclude(pk=device.pk).update(voip_token='')
     return device
 
 
@@ -83,7 +88,7 @@ def enforce_single_device_session(user, request, data=None):
         other_devices = UserDevice.objects.filter(user=user, is_active=True)
         if device_id:
             other_devices = other_devices.exclude(device_id=device_id)
-        other_devices.update(is_active=False, push_token="")
+        other_devices.update(is_active=False, push_token="", voip_token="")
 
         try:
             from asgiref.sync import async_to_sync

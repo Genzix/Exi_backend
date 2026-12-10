@@ -812,14 +812,12 @@ def send_push_to_user(
             )
         return 0
 
-    tokens = list(
-        UserDevice.objects.filter(
-            user=user,
-            is_active=True,
-        )
-        .exclude(push_token='')
-        .values_list('push_token', flat=True)
-    )
+    devices = UserDevice.objects.filter(user=user, is_active=True).exclude(push_token='')
+    if incoming_call:
+        # iPhones with a VoIP token ring through CallKit (chats/apns.py); an
+        # FCM alert as well would show the call twice.
+        devices = devices.filter(voip_token='')
+    tokens = list(devices.values_list('push_token', flat=True))
     if not tokens:
         return 0
 
@@ -1135,25 +1133,27 @@ def notify_incoming_call(call, recipient=None):
         title, body = caller_name, f'Incoming {call_label} call'
     badge = get_badge_count(recipient)
     expires_at, ttl = _ring_seconds_left(call)
-    return send_push_to_user(
+    data = {
+        'type': 'incoming_call',
+        # Lets the phone report "ringing" / "decline" with no session.
+        'push_token': make_call_push_token(call, recipient.id),
+        # Epoch ms: a push that arrives after this is a dead call.
+        'expires_at': str(int(expires_at.timestamp() * 1000)),
+        'call_id': str(call.id),
+        'call_type': call.call_type,
+        'conversation_id': str(call.conversation_id),
+        'caller_id': str(call.caller_id),
+        'caller_name': caller_name,
+        'status': call.status,
+        'is_group': 'true' if group else 'false',
+        'group_name': group,
+    }
+    voip_sent = _send_call_voip(recipient, data, expires_at=expires_at, call=call)
+    return voip_sent + send_push_to_user(
         recipient,
         title,
         body,
-        data={
-            'type': 'incoming_call',
-            # Lets the phone report "ringing" / "decline" with no session.
-            'push_token': make_call_push_token(call, recipient.id),
-            # Epoch ms: a push that arrives after this is a dead call.
-            'expires_at': str(int(expires_at.timestamp() * 1000)),
-            'call_id': str(call.id),
-            'call_type': call.call_type,
-            'conversation_id': str(call.conversation_id),
-            'caller_id': str(call.caller_id),
-            'caller_name': caller_name,
-            'status': call.status,
-            'is_group': 'true' if group else 'false',
-            'group_name': group,
-        },
+        data=data,
         badge_count=badge,
         high_priority_call=True,
         collapse_key=f'call_{call.id}',
@@ -1163,14 +1163,46 @@ def notify_incoming_call(call, recipient=None):
     )
 
 
+def _send_call_voip(recipient, data, *, expires_at=None, call=None):
+    """The iOS side of a call push (see chats/apns.py). Best effort."""
+    from . import apns
+
+    try:
+        tokens = apns.voip_tokens_for(recipient)
+        if not tokens:
+            return 0
+        return apns.send_voip(
+            tokens,
+            {k: str(v) for k, v in data.items()},
+            expires_at=expires_at,
+            collapse_id=f'call_{call.id}' if call is not None else None,
+        )
+    except Exception:
+        logger.exception('VoIP push to %s failed', getattr(recipient, 'id', None))
+        return 0
+
+
 def notify_call_status_push(call, event_type, recipient=None):
     """Send a silent high-priority data push to dismiss/update background call UI."""
+    from .apns import VOIP_END_EVENTS
+
     recipient = recipient or call.callee
     if recipient is None:
         return 0
     prefs = _user_notification_prefs(recipient)
     if not prefs.push_notifications_enabled:
         return 0
+
+    if event_type in VOIP_END_EVENTS:
+        # Stops CallKit ringing on an iPhone whose app isn't running. Only
+        # while the call could still be ringing there: every VoIP push
+        # makes iOS show a call, so a late one would flash a dead call.
+        expires_at, _ = _ring_seconds_left(call)
+        _send_call_voip(
+            recipient,
+            {'type': event_type, 'call_id': str(call.id), 'call_type': call.call_type},
+            expires_at=expires_at,
+        )
 
     return send_push_to_user(
         recipient,

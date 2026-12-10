@@ -162,6 +162,10 @@ class UserDevice(models.Model):
     device_name = models.CharField(max_length=100, blank=True)
     platform = models.CharField(max_length=10, choices=PLATFORM_CHOICES, default='unknown')
     push_token = models.CharField(max_length=512, blank=True)
+    # iOS only: the PushKit (VoIP) token. Incoming calls go to it straight
+    # through APNs (chats/apns.py) so CallKit rings with the app closed;
+    # FCM can't deliver VoIP pushes.
+    voip_token = models.CharField(max_length=256, blank=True)
     app_version = models.CharField(max_length=32, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.CharField(max_length=512, blank=True)

@@ -11,3 +11,6 @@ redis>=5.0
 boto3>=1.34
 django-storages[s3]>=1.14
 python-dotenv
+# APNs VoIP pushes (iOS calls) need HTTP/2; ES256/RS256 push JWTs need cryptography.
+httpx[http2]>=0.27
+cryptography>=42
