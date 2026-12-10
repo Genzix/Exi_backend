@@ -88,7 +88,7 @@ def live_group_call(conversation_id, *, lock=False):
         conversation_id=conversation_id, is_group=True, status__in=LIVE_STATUSES
     )
     if lock:
-        qs = qs.select_for_update()
+        qs = qs.select_for_update(of=('self',))
     return qs.select_related('conversation', 'caller').first()
 
 

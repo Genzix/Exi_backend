@@ -123,7 +123,7 @@ def live_recording(call, *, lock=False):
 
     qs = CallRecording.objects.filter(call_id=call.id, state__in=CallRecording.LIVE_STATES)
     if lock:
-        qs = qs.select_for_update()
+        qs = qs.select_for_update(of=('self',))
     return qs.select_related('started_by').first()
 
 
@@ -402,7 +402,7 @@ def _settle(rec, info):
     saved = status in _SAVED and size > 0
 
     with transaction.atomic():
-        rec = CallRecording.objects.select_for_update().select_related(
+        rec = CallRecording.objects.select_for_update(of=('self',)).select_related(
             'call', 'call__conversation', 'started_by',
         ).get(id=rec.id)
         if rec.state in ('ready', 'failed'):
