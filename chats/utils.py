@@ -688,6 +688,27 @@ def _fcm_safe_data(data):
     return out
 
 
+def push_avatar_url(owner, viewer):
+    """[owner]'s list-sized profile photo for a push to [viewer], or ''.
+
+    Only when [viewer] may see the photo (privacy, blocks). May be relative
+    (`/media/...`); the app resolves it against the API it talks to. Never
+    raises: a push without a photo still has to go out.
+    """
+    try:
+        if owner is None or not getattr(owner, 'profile_photo', None):
+            return ''
+        from accounts.avatar_thumbs import thumb_url
+        from accounts.utils import visible_profile_fields
+
+        if not visible_profile_fields(owner, viewer).get('profile_photo'):
+            return ''
+        return thumb_url(owner.profile_photo) or ''
+    except Exception:
+        logger.exception('push avatar for user %s failed', getattr(owner, 'pk', None))
+        return ''
+
+
 def _fcm_token_is_dead(status, err_body):
     """True only when FCM says the token itself is gone. INVALID_ARGUMENT is
     also what a bad payload gets, and wiping a good token for that silently
@@ -1141,6 +1162,7 @@ def _notify_participant(participant, sender, conversation, message, title, body)
             'reply_token': make_chat_push_token(conversation.id, participant.user),
             'sender_id': str(sender.id),
             'sender_name': title,
+            'sender_avatar': push_avatar_url(sender, participant.user),
             'is_group': 'true' if is_group else 'false',
             'chat_title': group_name(conversation.id) if is_group else title,
             'sent_at': str(int(message.created_at.timestamp() * 1000))
@@ -1339,6 +1361,7 @@ def notify_incoming_call(call, recipient=None):
         'conversation_id': str(call.conversation_id),
         'caller_id': str(call.caller_id),
         'caller_name': caller_name,
+        'caller_avatar': push_avatar_url(call.caller, recipient),
         'status': call.status,
         'is_group': 'true' if group else 'false',
         'group_name': group,
