@@ -173,3 +173,49 @@ class EndorsementTests(APITestCase):
         self.assertEqual([c["business"]["name"] for c in cards], ["Urban Brew", "Crumbs"])
         self.assertEqual(cards[0]["recommender_count"], 2)
         self.assertEqual(cards[0]["average_rating"], 4.0)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class BusinessNotificationTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.fan = _user("fan", "+919000000020")
+        self.shop = _user("shop", "+919000000021", is_business=True, business_name="Foodzar")
+        self.client.force_authenticate(self.fan)
+
+    def _put(self, **body):
+        return self.client.put(f"/api/business/{self.shop.exi_id}/endorsement/", body, format="json")
+
+    def _notes(self):
+        from chats.models import Notification
+
+        return list(Notification.objects.filter(recipient=self.shop, data__type="business_recommendation"))
+
+    def test_new_recommendation_notifies_with_reply_target(self):
+        conv = _chat(self.fan, self.shop)
+        self._put(rating=5, note="Great food")
+        [n] = self._notes()
+        self.assertEqual(n.sender, self.fan)
+        self.assertEqual(n.title, "Fan recommended Foodzar")
+        self.assertIn("“Great food”", n.body)
+        self.assertEqual(n.data["recommender_exi_id"], self.fan.exi_id)
+        self.assertEqual(n.data["chat_id"], str(conv.id))
+
+    def test_low_rating_still_notifies(self):
+        self._put(rating=2, note="Cold food")
+        [n] = self._notes()
+        self.assertEqual(n.title, "Fan left Foodzar a 2★ review")
+
+    def test_unchanged_save_sends_nothing_and_quick_edits_coalesce(self):
+        self._put(rating=4)
+        self._put(rating=4)
+        self.assertEqual(len(self._notes()), 1)
+        self._put(rating=5, note="Even better")
+        [n] = self._notes()
+        self.assertEqual(n.title, "Fan updated their review of Foodzar")
+        self.assertIn("Even better", n.body)
+
+    def test_blocked_business_hears_nothing(self):
+        BlockedUser.objects.create(blocker=self.shop, blocked=self.fan)
+        self._put(rating=5)
+        self.assertEqual(self._notes(), [])

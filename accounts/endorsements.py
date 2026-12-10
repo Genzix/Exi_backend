@@ -43,6 +43,16 @@ recommend it. Cards are ranked by a score summed over those recommenders:
 plus a small nudge for a live offer. Businesses you already recommend, your
 own business and closed businesses are left out: the feed is for discovery.
 
+Telling the business
+--------------------
+
+The business hears about every new recommendation and every real change to a
+review — low ratings included, since that is feedback it can act on — as an
+in-app notification and a push, with "Say thanks" to message the person
+back. Saving a review that did not change sends nothing, and a run of edits
+within :data:`NOTIFY_COALESCE` updates the one unread notification instead
+of stacking new ones (and pushes only once). Nothing is sent across a block.
+
 The picture on a card is the business's first available product with a photo,
 else its logo, else nothing (the app draws initials) — never the owner's own
 face standing in for the business.
@@ -87,6 +97,11 @@ TIE_CHATTED = 1.0
 OFFER_BONUS = 0.15
 
 _RATING_FACTOR = {0: 1.0, 3: 0.9, 4: 1.15, 5: 1.3}
+
+#: The notification's ``data.type``; the app keys "Say thanks" off it.
+NOTIFY_TYPE = "business_recommendation"
+#: Edits this close to an unread notification update it in place.
+NOTIFY_COALESCE = timedelta(minutes=10)
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +398,112 @@ def serialize_endorsement(request, e, prefs=None):
 
 
 # ---------------------------------------------------------------------------
+# Telling the business
+# ---------------------------------------------------------------------------
+
+
+def _stars(rating):
+    return "★" * rating + "☆" * (5 - rating) if rating else ""
+
+
+def _notification_text(recommender, business, e, created):
+    who = _display_name(recommender)
+    biz_prefs = get_section_preferences(business.id, "business") or {}
+    biz_name = _business_name(business, biz_prefs)
+    if e.rating and e.rating < MIN_PUBLIC_RATING:
+        title = f"{who} left {biz_name} a {e.rating}★ review"
+    elif created:
+        title = f"{who} recommended {biz_name}"
+    else:
+        title = f"{who} updated their review of {biz_name}"
+    parts = []
+    if e.rating:
+        parts.append(_stars(e.rating))
+    if e.note:
+        parts.append(f"“{e.note}”")
+    elif e.tags:
+        parts.append(", ".join(e.tags))
+    body = " · ".join(parts) or "Say thanks — send them a message."
+    return title[:120], body[:255]
+
+
+def notify_business(request, e, created):
+    """
+    Tells the business about [e]. Never raises: a recommendation must not
+    fail because a push did.
+    """
+    try:
+        from chats.models import ConversationParticipant, Notification
+        from chats.serializers import NotificationSerializer
+        from chats.utils import broadcast_notification, create_notification, get_badge_count
+
+        recommender, business = e.recommender, e.business
+        if _blocked_between(business, [recommender.id]):
+            return None
+
+        mine = ConversationParticipant.objects.filter(
+            user=business, conversation__type="direct"
+        ).values_list("conversation_id", flat=True)
+        conv_id = (
+            ConversationParticipant.objects.filter(
+                conversation_id__in=list(mine), user=recommender
+            )
+            .values_list("conversation_id", flat=True)
+            .first()
+        )
+        title, body = _notification_text(recommender, business, e, created)
+        data = {
+            "type": NOTIFY_TYPE,
+            "recommender_id": recommender.id,
+            "recommender_exi_id": recommender.exi_id,
+            "recommender_name": _display_name(recommender),
+            "business_id": business.id,
+            "rating": e.rating,
+            "tags": list(e.tags or []),
+            "note": e.note,
+            "chat_id": str(conv_id) if conv_id else "",
+        }
+
+        # A quick run of edits: refresh the unread one, push nothing new.
+        recent = (
+            Notification.objects.filter(
+                recipient=business,
+                sender=recommender,
+                is_read=False,
+                created_at__gte=timezone.now() - NOTIFY_COALESCE,
+                data__type=NOTIFY_TYPE,
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        if recent is not None:
+            recent.title, recent.body, recent.data = title, body, data
+            recent.save(update_fields=["title", "body", "data"])
+            broadcast_notification(
+                business.id, NotificationSerializer(recent).data, get_badge_count(business)
+            )
+            return recent
+
+        return create_notification(
+            recipient=business,
+            sender=recommender,
+            notification_type="system",
+            title=title,
+            body=body,
+            data=data,
+            rich_data={
+                "recommender_exi_id": recommender.exi_id or "",
+                "action_label": "Say thanks",
+            },
+        )
+    except Exception:  # pragma: no cover - logged, never fatal
+        import logging
+
+        logging.getLogger(__name__).exception("Recommendation notification failed")
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Your own endorsement
 # ---------------------------------------------------------------------------
 
@@ -424,6 +545,11 @@ class BusinessEndorsementView(APIView):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         note = str(data.get("note") or "").strip()[:MAX_NOTE_LENGTH]
 
+        before = (
+            BusinessEndorsement.objects.filter(recommender=request.user, business=biz)
+            .values_list("rating", "tags", "note")
+            .first()
+        )
         created = False
         try:
             with transaction.atomic():
@@ -439,6 +565,9 @@ class BusinessEndorsementView(APIView):
             e.save(update_fields=["rating", "tags", "note", "updated_at"])
         if created:
             _bump_count(biz.id, +1)
+        # Only news is news: re-saving the same review tells nobody.
+        if before is None or before != (rating, tags, note):
+            notify_business(request, e, created=before is None)
         return Response(
             {"recommended": True, "created": created, **serialize_endorsement(request, e)},
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
