@@ -4545,8 +4545,26 @@ def get_user_exi_card(user, request=None, viewer=None):
 
     is_self = viewer is None or (viewer and viewer.id == user.id)
 
+    # What this viewer may see, by the owner's Profile & EXI Card choices
+    # (the same rules the public profile follows). You always see it all.
+    if is_self:
+        visible = {"profile_photo": True, "bio": True, "profession": True, "location": True}
+    else:
+        from .utils import visible_profile_fields
+        visible = visible_profile_fields(user, viewer)
+
+    profile_prefs = get_section_preferences(user.id, "profile") or {}
+    profession = (
+        profile_prefs.get("designation")
+        or profile_prefs.get("profession")
+        or profile_prefs.get("occupation")
+        or profile_prefs.get("headline")
+        or ""
+    )
+    location = profile_prefs.get("location") or profile_prefs.get("city") or ""
+
     profile_photo_url = ""
-    if getattr(user, "profile_photo", None):
+    if getattr(user, "profile_photo", None) and visible.get("profile_photo", True):
         try:
             profile_photo_url = request.build_absolute_uri(user.profile_photo.url) if request else user.profile_photo.url
         except Exception:
@@ -4582,7 +4600,9 @@ def get_user_exi_card(user, request=None, viewer=None):
         "display_name": user.display_name or user.full_name or user.username,
         "full_name": user.full_name or user.display_name or user.username,
         "profile_photo": profile_photo_url,
-        "bio": (user.bio or "") if (is_self or show_bio) else "",
+        "bio": (user.bio or "") if (is_self or (show_bio and visible.get("bio", True))) else "",
+        "profession": profession if visible.get("profession", True) else "",
+        "location": location if visible.get("location", True) else "",
         "status_message": user.status_message or "",
         "phone": phone_display if (is_self or show_phone) else None,
         "email": email_display if (is_self or show_email) else None,

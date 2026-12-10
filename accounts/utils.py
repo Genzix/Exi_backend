@@ -362,6 +362,8 @@ def visible_profile_fields(owner, viewer):
             'profile_photo': False,
             'exi_id': False,
             'bio': False,
+            'profession': False,
+            'location': False,
         }
 
     prefs = privacy_settings_or_default(owner)
@@ -404,12 +406,18 @@ def visible_profile_fields(owner, viewer):
     about_except = user_prefs.get("about_except", user_prefs.get("about_excluded_contacts", []))
     about_allowed = visibility_allows(owner, viewer, about_setting, excluded_list=about_except)
 
+    # Profession and location (set under Settings → Profile & EXI Card).
+    profession_allowed = visibility_allows(owner, viewer, user_prefs.get("profession", "everyone"))
+    location_allowed = visibility_allows(owner, viewer, user_prefs.get("location", "everyone"))
+
     return {
         'online_status': online_allowed,
         'last_seen': last_seen_allowed,
         'profile_photo': photo_allowed,
         'exi_id': exi_id_allowed,
         'bio': about_allowed,
+        'profession': profession_allowed,
+        'location': location_allowed,
     }
 
 

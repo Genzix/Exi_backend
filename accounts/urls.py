@@ -175,6 +175,7 @@ from .views import (
     VaultHistoryView,
 )
 from .contact_discovery import ContactSyncView
+from .profile_visibility import ProfileVisibilityView
 from .privacy_flow import (
     PrivacyFlowView,
     PrivacyFindingYouView,
@@ -222,6 +223,8 @@ urlpatterns = [
     path("profile/exi-card/", EXICardView.as_view()),
     path("profile/card/<str:exi_id>/", PublicEXICardView.as_view()),
     path("profile/edit/", EditProfileView.as_view()),
+    # Must stay above profile/<exi_id>/ or "visibility" is read as an exi ID.
+    path("profile/visibility/", ProfileVisibilityView.as_view()),
     path("profile/<str:exi_id>/", ProfileByExiIdView.as_view()),
 
     # Account Section (Profile, Username, Phone Number, Linked Devices)

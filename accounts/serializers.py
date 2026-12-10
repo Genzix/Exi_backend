@@ -73,6 +73,13 @@ def _get_profile_profession(user):
     )
 
 
+def _get_profile_location(user):
+    from .user_preferences import get_section_preferences
+
+    prefs = get_section_preferences(user.id, "profile") or {}
+    return prefs.get("location") or prefs.get("city") or ""
+
+
 class ProfileSerializer(serializers.ModelSerializer):
     live_note = serializers.SerializerMethodField()
     profession = serializers.SerializerMethodField()
@@ -191,6 +198,7 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
     live_note = serializers.SerializerMethodField()
     profession = serializers.SerializerMethodField()
     designation = serializers.SerializerMethodField()
+    location = serializers.SerializerMethodField()
     about = serializers.SerializerMethodField()
 
     class Meta:
@@ -209,6 +217,7 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
             "about",
             "profession",
             "designation",
+            "location",
             "status_message",
             "live_note",
             "is_business",
@@ -218,10 +227,17 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
         ]
 
     def get_profession(self, obj):
+        if not self._visible(obj).get("profession", True):
+            return ""
         return _get_profile_profession(obj)
 
     def get_designation(self, obj):
-        return _get_profile_profession(obj)
+        return self.get_profession(obj)
+
+    def get_location(self, obj):
+        if not self._visible(obj).get("location", True):
+            return ""
+        return _get_profile_location(obj)
 
     def get_about(self, obj):
         return self.get_bio(obj)
