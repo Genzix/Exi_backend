@@ -79,6 +79,7 @@ from .views import (
     CallHeartbeatView,
     CallRingingView,
     CallPushActionView,
+    ChatPushActionView,
     JoinCallView,
     CallTokenView,
     CallInviteView,
@@ -309,6 +310,7 @@ urlpatterns = [
     path("calls/<uuid:call_id>/heartbeat/", CallHeartbeatView.as_view()),
     path("calls/<uuid:call_id>/ringing/", CallRingingView.as_view()),
     path("calls/<uuid:call_id>/push-action/", CallPushActionView.as_view()),
+    path("chats/<uuid:chat_id>/push-action/", ChatPushActionView.as_view()),
     # Recording (LiveKit Egress, 1:1 and group) and raise hand (group)
     path("calls/<uuid:call_id>/recording/start/", CallRecordingStartView.as_view()),
     path("calls/<uuid:call_id>/recording/stop/", CallRecordingStopView.as_view()),

@@ -166,6 +166,10 @@ class UserDevice(models.Model):
     # through APNs (chats/apns.py) so CallKit rings with the app closed;
     # FCM can't deliver VoIP pushes.
     voip_token = models.CharField(max_length=256, blank=True)
+    # Android builds that draw message notifications themselves (inline
+    # Reply / Mark as read, stacked per chat). Those get message pushes as
+    # data-only; older builds keep the plain system notification.
+    rich_push = models.BooleanField(default=False)
     app_version = models.CharField(max_length=32, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.CharField(max_length=512, blank=True)

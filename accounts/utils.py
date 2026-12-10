@@ -61,6 +61,9 @@ def register_or_update_device(user, request, data=None):
     voip_token = data.get('voip_token')
     if voip_token is not None:
         defaults['voip_token'] = voip_token
+    rich_push = data.get('rich_push')
+    if rich_push is not None:
+        defaults['rich_push'] = bool(rich_push)
 
     device, _ = UserDevice.objects.update_or_create(
         user=user,

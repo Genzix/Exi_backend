@@ -683,6 +683,7 @@ def _send_fcm_v1(
     send_notification=True,
     incoming_call=False,
     ttl_seconds=None,
+    android_data_only=False,
 ):
     try:
         access_token = _get_fcm_v1_access_token(service_account)
@@ -698,7 +699,9 @@ def _send_fcm_v1(
     ttl = int(ttl_seconds) if ttl_seconds else (30 if high_priority_call else None)
 
     for token in tokens:
-        android_cfg = {'priority': 'HIGH' if high_priority_call else 'NORMAL'}
+        # Data-only messages must be HIGH or Doze holds them back, and the
+        # app draws a visible notification for every one, as FCM requires.
+        android_cfg = {'priority': 'HIGH' if (high_priority_call or android_data_only) else 'NORMAL'}
         if collapse_key:
             android_cfg['collapse_key'] = collapse_key
         if ttl:
@@ -733,6 +736,12 @@ def _send_fcm_v1(
             aps['alert'] = {'title': title, 'body': body}
             aps['interruption-level'] = 'time-sensitive'
             aps['category'] = 'INCOMING_CALL'
+        elif android_data_only:
+            # The app's messaging service draws the notification itself
+            # (inline Reply, Mark as read, per-chat stacking). A
+            # `notification` block would make Android draw a plain one
+            # instead and never call the app while it is closed.
+            pass
         elif send_notification and (title or body):
             message['notification'] = {'title': title, 'body': body}
 
@@ -834,8 +843,15 @@ def send_push_to_user(
     send_notification=True,
     incoming_call=False,
     ttl_seconds=None,
+    rich_data=None,
 ):
-    """Send FCM push (HTTP v1 if service account set, else legacy FCM_SERVER_KEY)."""
+    """Send FCM push (HTTP v1 if service account set, else legacy FCM_SERVER_KEY).
+
+    [rich_data]: extra fields for Android builds that draw message
+    notifications themselves (`UserDevice.rich_push`). Those devices get the
+    push data-only, with these fields, so the notification can offer Reply
+    and Mark as read with the app closed. Everyone else gets it as before.
+    """
     service_account = _load_firebase_service_account()
     server_key = (getattr(settings, 'FCM_SERVER_KEY', '') or '').strip()
     if not service_account and not server_key:
@@ -852,15 +868,42 @@ def send_push_to_user(
         # iPhones with a VoIP token ring through CallKit (chats/apns.py); an
         # FCM alert as well would show the call twice.
         devices = devices.filter(voip_token='')
-    tokens = list(devices.values_list('push_token', flat=True))
-    if not tokens:
+    rich_tokens = []
+    if rich_data is not None and service_account and not incoming_call:
+        rich_tokens = list(
+            devices.filter(rich_push=True, platform='android').values_list('push_token', flat=True)
+        )
+    tokens = [
+        t for t in devices.values_list('push_token', flat=True) if t not in set(rich_tokens)
+    ]
+    if not tokens and not rich_tokens:
         return 0
 
     clean_data = {str(k): str(v) for k, v in (data or {}).items()}
     clean_data.setdefault('badge_count', str(badge_count))
 
+    sent = 0
+    if rich_tokens:
+        rich_clean = {**clean_data, **{str(k): str(v) for k, v in rich_data.items()}}
+        rich_clean.setdefault('title', str(title or ''))
+        rich_clean.setdefault('body', str(body or ''))
+        sent += _send_fcm_v1(
+            service_account,
+            rich_tokens,
+            title=title,
+            body=body,
+            data=rich_clean,
+            badge_count=badge_count,
+            collapse_key=collapse_key,
+            send_notification=send_notification,
+            ttl_seconds=ttl_seconds,
+            android_data_only=True,
+        )
+    if not tokens:
+        return sent
+
     if service_account:
-        return _send_fcm_v1(
+        return sent + _send_fcm_v1(
             service_account,
             tokens,
             title=title,
@@ -901,6 +944,7 @@ def create_notification(
     data=None,
     send_push=True,
     send_in_app=True,
+    rich_data=None,
 ):
     from .serializers import NotificationSerializer
     from .models import Notification
@@ -932,7 +976,9 @@ def create_notification(
             'message_id': str(message.id) if message else '',
             **{k: v for k, v in (data or {}).items()},
         }
-        send_push_to_user(recipient, title, body, data=push_data, badge_count=badge)
+        send_push_to_user(
+            recipient, title, body, data=push_data, badge_count=badge, rich_data=rich_data
+        )
 
     return notification
 
@@ -1027,6 +1073,24 @@ def _notify_participant(participant, sender, conversation, message, title, body)
 
     msg_body = body if should_show_preview(user_id) else 'New message'
 
+    is_group = conversation.type == 'group'
+    rich_data = None
+    try:
+        from .group_calls import group_name
+
+        rich_data = {
+            # Lets the closed app reply / mark read without a session.
+            'reply_token': make_chat_push_token(conversation.id, participant.user),
+            'sender_id': str(sender.id),
+            'sender_name': title,
+            'is_group': 'true' if is_group else 'false',
+            'chat_title': group_name(conversation.id) if is_group else title,
+            'sent_at': str(int(message.created_at.timestamp() * 1000))
+            if getattr(message, 'created_at', None) else '',
+        }
+    except Exception:
+        logger.exception('building the rich push for message %s failed', message.pk)
+
     create_notification(
         recipient=participant.user,
         sender=sender,
@@ -1040,7 +1104,45 @@ def _notify_participant(participant, sender, conversation, message, title, body)
             'message_id': str(message.id),
             'message_type': message.message_type,
         },
+        rich_data=rich_data,
     )
+
+
+CHAT_PUSH_TOKEN_SALT = 'exi.chat.push-action'
+# A message notification can sit in the tray for days before "Reply".
+CHAT_PUSH_TOKEN_MAX_AGE = 7 * 24 * 3600
+
+
+def make_chat_push_token(conversation_id, user):
+    """A signed token that lets [user]'s phone reply to, or mark read, chat
+    [conversation_id] straight from a message notification while the app is
+    closed (the native side has no JWT). Bound to this chat and this user,
+    and to the user's session generation: signing out everywhere
+    (`revoke_all_sessions`) kills every token already in a tray."""
+    from django.core import signing
+
+    return signing.dumps(
+        {'c': str(conversation_id), 'u': int(user.id), 'v': int(getattr(user, 'token_version', 0) or 0)},
+        salt=CHAT_PUSH_TOKEN_SALT,
+        compress=True,
+    )
+
+
+def read_chat_push_token(token, conversation_id, max_age=CHAT_PUSH_TOKEN_MAX_AGE):
+    """The active user [token] was issued to for [conversation_id], or None."""
+    from django.contrib.auth import get_user_model
+    from django.core import signing
+
+    try:
+        data = signing.loads(token or '', salt=CHAT_PUSH_TOKEN_SALT, max_age=max_age)
+    except signing.BadSignature:  # includes SignatureExpired
+        return None
+    if not isinstance(data, dict) or str(data.get('c')) != str(conversation_id):
+        return None
+    user = get_user_model().objects.filter(id=data.get('u'), is_active=True).first()
+    if user is None or int(getattr(user, 'token_version', 0) or 0) != int(data.get('v') or 0):
+        return None
+    return user
 
 
 def get_ice_servers_for_user(user):

@@ -3348,6 +3348,44 @@ class CallPushActionView(APIView):
         return Response({'detail': 'Unknown action.'}, status=status.HTTP_400_BAD_REQUEST)
 
 
+class ChatPushActionView(APIView):
+    """`POST chats/<id>/push-action/`
+    `{"token", "action": "reply", "content", "client_id"}` or
+    `{"token", "action": "read"}`
+
+    Inline Reply and Mark as read on a message notification, sent by the
+    phone's native code while exi is closed: no JWT, but the push carried a
+    token bound to this chat, this user and their session generation
+    (utils.make_chat_push_token). A reply runs the normal send path, so
+    flood limits, blocks, idempotency (client_id) and fan-out all apply.
+    """
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, chat_id):
+        from .utils import read_chat_push_token
+
+        user = read_chat_push_token(request.data.get('token'), chat_id)
+        if user is None:
+            return Response({'detail': 'Invalid or expired token.'}, status=status.HTTP_403_FORBIDDEN)
+        # The rest of the chat code reads request.user.
+        request.user = user
+
+        action = str(request.data.get('action') or '').strip().lower()
+        if action == 'reply':
+            if not str(request.data.get('content') or '').strip():
+                return Response({'content': 'Empty reply.'}, status=status.HTTP_400_BAD_REQUEST)
+            response = SendMessageView().post(request, chat_id)
+            if response.status_code in (200, 201):
+                # Answering a chat reads it, as on WhatsApp.
+                MarkChatReadView().patch(request, chat_id)
+            return response
+        if action == 'read':
+            return MarkChatReadView().patch(request, chat_id)
+        return Response({'detail': 'Unknown action.'}, status=status.HTTP_400_BAD_REQUEST)
+
+
 class AcceptCallView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 

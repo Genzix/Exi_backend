@@ -910,6 +910,7 @@ class DeviceRegisterSerializer(serializers.Serializer):
     push_token = serializers.CharField(max_length=512, required=False, allow_blank=True)
     voip_token = serializers.CharField(max_length=256, required=False, allow_blank=True)
     app_version = serializers.CharField(max_length=32, required=False, allow_blank=True)
+    rich_push = serializers.BooleanField(required=False)
 
 
 class DeviceSerializer(serializers.ModelSerializer):
