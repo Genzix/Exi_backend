@@ -853,6 +853,25 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
 
     location_label = f"📍 {location}" if location else ""
 
+    # Phone and email only when the owner switched them on (Profile & EXI
+    # Card → Shown on Profile & Card; both off by default), and never to
+    # someone they blocked. Sent as null when hidden, so the app knows.
+    from accounts.user_preferences import _to_b
+    from accounts.utils import is_user_blocked
+
+    blocked = (
+        not is_self
+        and requesting_user is not None
+        and is_user_blocked(target_user, requesting_user)
+    )
+    phone = None
+    email = None
+    if is_self or not blocked:
+        if is_self or _to_b(card_prefs.get("show_phone", False)):
+            phone = (target_user.phone or "").strip() or None
+        if is_self or _to_b(card_prefs.get("show_email", False)):
+            email = (target_user.email or "").strip() or None
+
     return {
         "user_id": target_user.id,
         "conversation_id": cid_str,
@@ -868,6 +887,8 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
         "location_label": location_label,
         "bio": bio,
         "quote": f"“{bio}”" if bio else "",
+        "phone": phone,
+        "email": email,
         "actions": [
             {
                 "id": "chat",

@@ -167,6 +167,32 @@ class ProfileVisibilityTests(APITestCase):
         self.assertIsNone(card["exi_id"])
         self.assertIsNone(card["username"])
 
+    def test_chat_card_hides_phone_and_email_by_default(self):
+        card = self._chat_card(self.contact)
+        self.assertIn("phone", card)
+        self.assertIsNone(card["phone"])
+        self.assertIn("email", card)
+        self.assertIsNone(card["email"])
+
+    def test_chat_card_shows_phone_and_email_when_switched_on(self):
+        self._as(self.owner)
+        self.client.patch(
+            "/api/profile/visibility/", {"show_phone": True, "show_email": True}, format="json"
+        )
+        card = self._chat_card(self.contact)
+        self.assertEqual(card["phone"], "+919800000001")
+        self.assertEqual(card["email"], "owner@example.com")
+
+    def test_chat_card_never_shows_phone_to_blocked(self):
+        self._as(self.owner)
+        self.client.patch(
+            "/api/profile/visibility/", {"show_phone": True, "show_email": True}, format="json"
+        )
+        BlockedUser.objects.create(blocker=self.owner, blocked=self.contact)
+        card = self._chat_card(self.contact)
+        self.assertIsNone(card["phone"])
+        self.assertIsNone(card["email"])
+
     def test_chat_card_shows_profession_from_profile_edit(self):
         card = self._chat_card(self.contact)
         self.assertEqual(card["occupation"], "DESIGNER")
