@@ -440,8 +440,11 @@ def _persist_preferences(user_id, current):
 
     file_path = _get_file_path(user_id)
     try:
+        # Serialize before opening: a value json can't encode must not leave
+        # the file truncated half-way through.
+        payload = json.dumps(current, indent=2)
         with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(current, f, indent=2)
+            f.write(payload)
     except Exception as e:
         logger.error(f"Failed to persist preferences for user {user_id}: {e}")
 

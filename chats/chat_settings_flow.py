@@ -2,6 +2,7 @@ import io
 import json
 import logging
 import os
+import uuid
 import zipfile
 from datetime import timedelta
 from django.conf import settings
@@ -139,10 +140,57 @@ CHAT_WALLPAPER_PRESETS_EXTENDED = [
 # Helpers for Theme & Wallpaper, Lists, and Restriction
 # ---------------------------------------------------------------------------
 
+CHAT_WALLPAPER_MAX_BYTES = 15 * 1024 * 1024
+CHAT_WALLPAPER_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif"}
+
+
+def _json_safe(value):
+    """Whether [value] can be stored in the JSON preferences document."""
+    try:
+        json.dumps(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _wallpaper_with_url(wallpaper):
+    """A copy of a stored wallpaper with a fresh signed `url` for its image.
+
+    Uploaded wallpapers keep the storage `path`, never the URL: on a private
+    Spaces bucket every URL is signed and expires.
+    """
+    if not isinstance(wallpaper, dict):
+        return wallpaper
+    path = wallpaper.get("path")
+    if not path:
+        return wallpaper
+    from exi_chat_backend.media_storage import media_url
+    return {**wallpaper, "url": media_url(path)}
+
+
+def save_chat_wallpaper_upload(user_id, conversation_id, upload):
+    """Stores an uploaded wallpaper image and answers its storage path."""
+    from django.core.files.storage import default_storage
+
+    ext = os.path.splitext(getattr(upload, "name", "") or "")[1].lower()
+    if ext not in CHAT_WALLPAPER_EXTENSIONS:
+        content_type = (getattr(upload, "content_type", "") or "").lower()
+        if not content_type.startswith("image/"):
+            raise ValueError("Wallpaper must be an image.")
+        ext = ".jpg"
+    if (getattr(upload, "size", 0) or 0) > CHAT_WALLPAPER_MAX_BYTES:
+        raise ValueError("Wallpaper image is too large (max 15 MB).")
+    name = f"chat_wallpapers/{user_id}/{conversation_id}/{uuid.uuid4().hex[:16]}{ext}"
+    return default_storage.save(name, upload)
+
+
 def get_chat_theme_and_wallpaper(user_id, conversation_id):
     """Fetches custom theme and wallpaper for a specific chat or falls back to global."""
     chat_themes = get_section_preferences(user_id, "chat_themes") or {}
     custom = chat_themes.get(str(conversation_id))
+    if isinstance(custom, dict) and not _json_safe(custom.get("wallpaper")):
+        # An earlier upload stored the raw file object here; ignore it.
+        custom = {k: v for k, v in custom.items() if k != "wallpaper"}
     appearance = get_section_preferences(user_id, "appearance") or {}
 
     default_theme = appearance.get("chat_theme", "classic")
@@ -171,13 +219,15 @@ def get_chat_theme_and_wallpaper(user_id, conversation_id):
             "presets": CONVERSATION_WALLPAPER_PRESETS,
         }
 
-    wallpaper_val = custom.get("wallpaper", default_wallpaper)
+    wallpaper_val = _wallpaper_with_url(custom.get("wallpaper", default_wallpaper))
+    wallpaper_url = wallpaper_val.get("url") if isinstance(wallpaper_val, dict) else None
     active_preset = custom.get("preset") or (wallpaper_val.get("preset") if isinstance(wallpaper_val, dict) else "default_canvas") or "default_canvas"
     return {
         "chat_theme": custom.get("chat_theme", custom.get("theme", default_theme)),
         "theme": custom.get("theme", custom.get("chat_theme", default_theme)),
         "accent_color": custom.get("accent_color", default_accent),
         "wallpaper": wallpaper_val,
+        "wallpaper_url": wallpaper_url or None,
         "is_custom": True,
         "active_preset": active_preset,
         "sheet_title": "Chat Theme & Wallpaper",
@@ -187,11 +237,17 @@ def get_chat_theme_and_wallpaper(user_id, conversation_id):
     }
 
 
-def update_chat_theme_and_wallpaper(user_id, conversation_id, data):
-    """Updates custom theme/wallpaper for a chat."""
+def update_chat_theme_and_wallpaper(user_id, conversation_id, data, wallpaper_path=None):
+    """Updates custom theme/wallpaper for a chat.
+
+    [data] must be plain JSON values; an uploaded image is saved first
+    (see save_chat_wallpaper_upload) and passed as [wallpaper_path].
+    """
     chat_themes = get_section_preferences(user_id, "chat_themes") or {}
     cid = str(conversation_id)
-    current = chat_themes.get(cid, {})
+    current = dict(chat_themes.get(cid) or {})
+    if not _json_safe(current.get("wallpaper")):
+        current.pop("wallpaper", None)
 
     preset_choice = data.get("preset") or data.get("preset_id") or data.get("wallpaper_preset")
     all_avail_presets = CONVERSATION_WALLPAPER_PRESETS + CHAT_WALLPAPER_PRESETS_EXTENDED
@@ -223,7 +279,17 @@ def update_chat_theme_and_wallpaper(user_id, conversation_id, data):
             found_preset = next((p for p in all_avail_presets if p["id"] == str(wp["preset"]).lower()), None)
             if found_preset:
                 current["preset"] = found_preset["id"]
-        current["wallpaper"] = wp
+        if _json_safe(wp):
+            current["wallpaper"] = wp
+    if wallpaper_path:
+        current["preset"] = "custom_image"
+        current["wallpaper"] = {
+            "preset": "custom_image",
+            "name": "Custom Image",
+            "path": wallpaper_path,
+            "blur": 0,
+            "opacity": 1.0,
+        }
 
     chat_themes[cid] = current
     update_section_preferences(user_id, "chat_themes", chat_themes)
@@ -693,7 +759,32 @@ class ChatThemeWallpaperView(APIView):
         except ConversationParticipant.DoesNotExist:
             return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        updated = update_chat_theme_and_wallpaper(request.user.id, chat_id, request.data)
+        # Multipart uploads arrive as a QueryDict holding the file object;
+        # only plain values may go into the JSON preferences document.
+        upload = request.FILES.get("wallpaper") or request.FILES.get("image") or request.FILES.get("file")
+        data = {}
+        for key in request.data.keys():
+            if key in request.FILES:
+                continue
+            value = request.data.get(key)
+            if _json_safe(value):
+                data[key] = value
+        if isinstance(data.get("wallpaper"), str) and data["wallpaper"].strip().startswith("{"):
+            try:
+                data["wallpaper"] = json.loads(data["wallpaper"])
+            except ValueError:
+                pass
+
+        wallpaper_path = None
+        if upload:
+            try:
+                wallpaper_path = save_chat_wallpaper_upload(request.user.id, chat_id, upload)
+            except ValueError as e:
+                return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        updated = update_chat_theme_and_wallpaper(
+            request.user.id, chat_id, data, wallpaper_path=wallpaper_path
+        )
         return Response({
             "chat_id": str(chat_id),
             "detail": "Chat theme and wallpaper updated successfully.",
