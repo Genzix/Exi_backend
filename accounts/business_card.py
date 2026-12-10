@@ -130,14 +130,21 @@ def is_verified(prefs):
 # ---------------------------------------------------------------------------
 
 
-def logo_url(request, user, prefs):
-    """The business logo; the owner's photo when no logo was uploaded."""
+def logo_url(request, user, prefs, fallback_to_photo=True):
+    """
+    The business logo; the owner's photo when no logo was uploaded, unless
+    ``fallback_to_photo`` is off. The presented identity turns it off: a
+    business without a logo shows its initials, never the owner's own face
+    under the business name.
+    """
     from .views import _build_media_url  # local: views imports this module
 
     prefs = prefs or {}
     path = prefs.get("logo_path") or ((prefs.get("onboarding") or {}).get("details") or {}).get("logo_path")
     if path:
         return _build_media_url(request, path)
+    if not fallback_to_photo:
+        return None
     photo = getattr(user, "profile_photo", None)
     if photo:
         try:
@@ -276,7 +283,7 @@ def presented_identity(request, user, prefs=None):
     if not presents_as_business(user, prefs):
         return {"kind": "personal"}
     categories = (prefs or {}).get("categories") or []
-    logo = logo_url(request, user, prefs)
+    logo = logo_url(request, user, prefs, fallback_to_photo=False)
     return {
         "kind": "business",
         "business_id": user.id,
@@ -284,6 +291,40 @@ def presented_identity(request, user, prefs=None):
         "logo_url": logo,
         "is_verified": is_verified(prefs),
         "category": categories[0] if categories and card_display_of(prefs)["show_category"] else "",
+    }
+
+
+def presented_business_block(request, user, prefs=None, viewer_is_owner=False):
+    """
+    The business ``user`` presents as, for a card shown inside the app (the
+    chat's profile sheet): what the public business page shows, under the
+    same display rules, so the sheet draws the business rather than the
+    person behind it. ``None`` while they present as themselves.
+    """
+    if prefs is None:
+        from .user_preferences import get_section_preferences
+
+        prefs = get_section_preferences(user.id, "business") or {}
+    if not presents_as_business(user, prefs):
+        return None
+    from .views import _calculate_opening_status  # local: views imports this module
+
+    fields = public_business_fields(request, user, prefs, viewer_is_owner=viewer_is_owner)
+    # The face is the logo or nothing (initials), never the owner's photo.
+    logo = logo_url(request, user, prefs, fallback_to_photo=False) or ""
+    hours = prefs.get("working_hours") or {}
+    show_hours = fields["show_hours"]
+    return {
+        **fields,
+        "business_id": user.id,
+        "exi_id": user.exi_id,
+        "business_name": business_name_of(user, prefs),
+        "logo_url": logo,
+        "avatar_url": logo,
+        "open_24_7": bool(prefs.get("open_24_7")) if show_hours else False,
+        "working_hours": hours if show_hours else {},
+        "opening_status": _calculate_opening_status(hours) if show_hours else None,
+        "catalog": prefs.get("products") or [],
     }
 
 

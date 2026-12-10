@@ -336,6 +336,76 @@ class BusinessOnboardingTests(APITestCase):
         self.assertEqual(card["identity"], {"kind": "personal"})
         self.assertIsNone(card["business"])
 
+    # -- The chat: inbox name and the profile sheet ---------------------------
+
+    def _direct_chat(self):
+        from chats.models import Conversation, ConversationParticipant
+
+        chat = Conversation.objects.create(type="direct")
+        ConversationParticipant.objects.create(conversation=chat, user=self.owner)
+        ConversationParticipant.objects.create(conversation=chat, user=self.viewer)
+        return chat
+
+    def _chat_card_seen_by_viewer(self, chat):
+        self.owner.refresh_from_db()
+        self._as(self.viewer)
+        r = self.client.get(f"/api/chats/{chat.id}/profile-card/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self._as(self.owner)
+        return r.json()
+
+    def test_chat_card_presents_the_business(self):
+        self._live()
+        card = self._chat_card_seen_by_viewer(self._direct_chat())
+        self.assertTrue(card["is_business"])
+        self.assertEqual(card["identity"]["kind"], "business")
+        self.assertEqual(card["identity"]["name"], "Teak House")
+        biz = card["business"]
+        self.assertEqual(biz["business_name"], "Teak House")
+        self.assertTrue(biz["logo_url"])
+        self.assertEqual(biz["working_hours"]["monday"]["open"], "09:00")
+        self.assertEqual(biz["category"], "Retail & Shopping")
+        self.assertEqual(biz["bio"], "Plywood, teak and hardwood for homes and builders.")
+        # Card display rules still apply: email is hidden from others by default.
+        self.assertEqual(biz["business_email"], "")
+
+    def test_chat_card_follows_the_switch_back_to_personal(self):
+        self._live()
+        self.client.patch("/api/business/profile/", {"present_as_business": False}, format="json")
+        card = self._chat_card_seen_by_viewer(self._direct_chat())
+        self.assertFalse(card["is_business"])
+        self.assertEqual(card["identity"], {"kind": "personal"})
+        self.assertIsNone(card["business"])
+        self.assertEqual(card["display_name"], "Venkki")
+
+    def test_inbox_names_the_business(self):
+        self._live()
+        chat = self._direct_chat()
+        self._as(self.viewer)
+        r = self.client.get("/api/chats/")
+        self.assertEqual(r.status_code, 200, r.content)
+        body = r.json()
+        rows = body
+        if isinstance(body, dict):
+            rows = next(v for v in body.values() if isinstance(v, list))
+        row = next(x for x in rows if str(x["conversation_id"]) == str(chat.id))
+        self.assertEqual(row["name"], "Teak House")
+
+    def test_identity_never_shows_the_owners_photo(self):
+        from accounts.business_card import presented_identity
+
+        self._live()
+        self.owner.refresh_from_db()
+        self.owner.profile_photo = _png("me.png")
+        self.owner.save()
+        prefs = user_preferences.get_section_preferences(self.owner.id, "business")
+        prefs.pop("logo_path", None)
+        ((prefs.get("onboarding") or {}).get("details") or {}).pop("logo_path", None)
+        user_preferences.replace_section_preferences(self.owner.id, "business", prefs)
+        identity = presented_identity(None, self.owner)
+        self.assertEqual(identity["kind"], "business")
+        self.assertIsNone(identity["logo_url"])
+
     def test_my_code_is_the_business_while_presenting_as_it(self):
         self._live()
         mine = self.client.get("/api/users/qr/").json()

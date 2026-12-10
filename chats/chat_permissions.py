@@ -872,9 +872,27 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
         if is_self or _to_b(card_prefs.get("show_email", False)):
             email = (target_user.email or "").strip() or None
 
+    # Who they are to this viewer: their business while they speak as it.
+    # The personal fields above stay as they are (older apps read them);
+    # the app draws the business card from `identity` and `business`.
+    from accounts import business_card
+
+    biz_prefs = get_section_preferences(target_user.id, "business") or {}
+    business = None if blocked else business_card.presented_business_block(
+        request, target_user, biz_prefs, viewer_is_owner=is_self,
+    )
+    identity = (
+        business_card.presented_identity(request, target_user, biz_prefs)
+        if business is not None
+        else {"kind": "personal"}
+    )
+
     return {
         "user_id": target_user.id,
         "conversation_id": cid_str,
+        "is_business": business is not None,
+        "identity": identity,
+        "business": business,
         "full_name": full_name,
         "display_name": display_name,
         "username": username or None,

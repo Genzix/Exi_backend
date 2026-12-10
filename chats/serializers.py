@@ -162,7 +162,9 @@ class RecentConversationSerializer(serializers.ModelSerializer):
         if conv:
             other = conv.participants.exclude(id=obj.user_id).first()
             if other:
-                return getattr(other, 'display_name', '') or other.username
+                # Whoever they present as: their business while they speak
+                # as it, so the inbox and header never name the owner.
+                return sender_display_name(other)
         return "Chat"
 
     def get_permissions(self, obj):
