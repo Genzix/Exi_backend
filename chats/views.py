@@ -5124,10 +5124,14 @@ class ChatPrivateNoteView(APIView):
     """
     Private notes visible only to the author — never shared with other participants.
 
-    GET    /api/chats/<chat_id>/notes/              — list all notes for this chat
-    POST   /api/chats/<chat_id>/notes/              — create a new note
-    PATCH  /api/chats/<chat_id>/notes/<note_id>/    — edit a note
-    DELETE /api/chats/<chat_id>/notes/<note_id>/    — delete a note
+    GET    /api/chats/<chat_id>/notes/                 — your notes in this chat
+    POST   /api/chats/<chat_id>/notes/                 — {"content", "message_id"?}
+           With message_id: writes your note on that message (201 new,
+           200 rewritten; 409 when the chat already has its 2 notes).
+           Without: a note on the chat itself.
+    PATCH  /api/chats/<chat_id>/notes/<note_id>/       — edit a note
+    DELETE /api/chats/<chat_id>/notes/<note_id>/       — delete a note
+    DELETE /api/chats/<chat_id>/notes/?message_id=<id> — delete a message's note
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -5138,13 +5142,35 @@ class ChatPrivateNoteView(APIView):
             deleted_at__isnull=True,
         ).exists()
 
+    @staticmethod
+    def _uuid(value):
+        try:
+            return uuid.UUID(str(value))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _content(request):
+        from .private_notes import MAX_LENGTH
+
+        content = (request.data.get("content") or "").strip()
+        if not content:
+            return None, Response({"detail": "content is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(content) > MAX_LENGTH:
+            return None, Response(
+                {"detail": f"Note must be {MAX_LENGTH} characters or fewer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return content, None
+
     def get(self, request, chat_id, note_id=None):
         if not self._check_participant(request, chat_id):
             return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
 
         from .private_notes import get_note, list_notes
         if note_id:
-            note = get_note(request.user.id, chat_id, note_id)
+            key = self._uuid(note_id)
+            note = get_note(request.user.id, chat_id, key) if key else None
             if not note:
                 return Response({"detail": "Note not found."}, status=status.HTTP_404_NOT_FOUND)
             return Response(note)
@@ -5155,31 +5181,62 @@ class ChatPrivateNoteView(APIView):
     def post(self, request, chat_id, note_id=None):
         if not self._check_participant(request, chat_id):
             return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
+        content, error = self._content(request)
+        if error is not None:
+            return error
 
-        content = (request.data.get("content") or "").strip()
-        if not content:
-            return Response({"detail": "content is required."}, status=status.HTTP_400_BAD_REQUEST)
-        if len(content) > 5000:
-            return Response({"detail": "Note must be 5000 characters or fewer."}, status=status.HTTP_400_BAD_REQUEST)
+        from .private_notes import (
+            MAX_PER_CHAT,
+            NoteLimitReached,
+            create_note,
+            set_message_note,
+        )
 
-        from .private_notes import create_note
-        note = create_note(request.user.id, chat_id, content)
-        return Response(note, status=status.HTTP_201_CREATED)
+        raw_message = request.data.get("message_id")
+        if raw_message in (None, ""):
+            note = create_note(request.user.id, chat_id, content)
+            return Response(note, status=status.HTTP_201_CREATED)
+
+        from .models import MessageClearance
+
+        key = self._uuid(raw_message)
+        message = (
+            Message.objects.filter(id=key, conversation_id=chat_id)
+            .exclude(
+                id__in=MessageClearance.objects.filter(
+                    user=request.user, message_hidden=True
+                ).values("message_id")
+            )
+            .first()
+            if key
+            else None
+        )
+        if message is None:
+            return Response(
+                {"message_id": "That message isn't in this chat."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            note, created = set_message_note(request.user.id, chat_id, message, content)
+        except NoteLimitReached:
+            return Response(
+                {"detail": f"This chat already has {MAX_PER_CHAT} notes.", "limit": MAX_PER_CHAT},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(note, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     def patch(self, request, chat_id, note_id=None):
         if not self._check_participant(request, chat_id):
             return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
-        if not note_id:
+        key = self._uuid(note_id)
+        if not key:
             return Response({"detail": "note_id is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        content = (request.data.get("content") or "").strip()
-        if not content:
-            return Response({"detail": "content is required."}, status=status.HTTP_400_BAD_REQUEST)
-        if len(content) > 5000:
-            return Response({"detail": "Note must be 5000 characters or fewer."}, status=status.HTTP_400_BAD_REQUEST)
+        content, error = self._content(request)
+        if error is not None:
+            return error
 
         from .private_notes import update_note
-        note = update_note(request.user.id, chat_id, note_id, content)
+        note = update_note(request.user.id, chat_id, key, content)
         if not note:
             return Response({"detail": "Note not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response(note)
@@ -5187,11 +5244,19 @@ class ChatPrivateNoteView(APIView):
     def delete(self, request, chat_id, note_id=None):
         if not self._check_participant(request, chat_id):
             return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
-        if not note_id:
-            return Response({"detail": "note_id is required."}, status=status.HTTP_400_BAD_REQUEST)
 
         from .private_notes import delete_note
-        deleted = delete_note(request.user.id, chat_id, note_id)
+        if note_id:
+            key = self._uuid(note_id)
+            deleted = bool(key) and delete_note(request.user.id, chat_id, note_id=key)
+        else:
+            key = self._uuid(request.query_params.get("message_id"))
+            if not key:
+                return Response(
+                    {"detail": "note_id or message_id is required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            deleted = delete_note(request.user.id, chat_id, message_id=key)
         if not deleted:
             return Response({"detail": "Note not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response(status=status.HTTP_204_NO_CONTENT)

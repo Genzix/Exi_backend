@@ -726,3 +726,42 @@ class MessageDraft(models.Model):
 
     def __str__(self):
         return f"Draft by {self.user.username} in Conv {self.conversation_id}"
+
+
+class PrivateNote(models.Model):
+    """A note only its author sees, pinned to one message of a chat (or, with
+    no message, to the chat itself).
+
+    Never serialized into a message, a socket frame or a push: it is read
+    only through the notes endpoints, by its author. Deleting the message
+    for everyone deletes its notes with it.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='private_notes'
+    )
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.CASCADE, related_name='private_notes'
+    )
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, null=True, blank=True, related_name='private_notes'
+    )
+    content = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at']
+        constraints = [
+            # One note per message per person: writing again edits it.
+            models.UniqueConstraint(
+                fields=['user', 'message'],
+                condition=models.Q(message__isnull=False),
+                name='uniq_private_note_per_message',
+            ),
+        ]
+        indexes = [models.Index(fields=['user', 'conversation'])]
+
+    def __str__(self):
+        return f"Private note by {self.user_id} in {self.conversation_id}"

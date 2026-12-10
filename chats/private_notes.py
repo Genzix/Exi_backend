@@ -1,121 +1,120 @@
 """
-Private Notes for a specific chat.
+Private notes: things only their author sees about a chat, usually pinned to
+one message of it ("ask about the invoice", "her new number").
 
-Notes are stored per-user in a JSON file (no DB migration needed):
-  data/private_notes/<user_id>.json
+Stored in the database (chats.models.PrivateNote), one row per note, so they
+survive redeploys, are safe under several workers, and go when their message
+is deleted for everyone. They are never part of a message payload, socket
+frame or push; only the notes endpoints read them, and only for their author.
 
-Schema:
-{
-    "<chat_id>": [
-        {
-            "id": "uuid",
-            "content": "...",
-            "created_at": "ISO",
-            "updated_at": "ISO"
-        },
-        ...
-    ]
-}
-
-Notes are private — only the author can read/edit/delete them.
-They are never sent over WebSocket or visible to other participants.
+A chat holds at most MAX_PER_CHAT notes on messages, as the app enforces:
+notes are the one or two things to remember about a conversation, not a
+second thread.
 """
 
-import json
-import os
-import uuid
-from datetime import datetime, timezone
+from django.db import transaction
 
-NOTES_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data",
-    "private_notes",
-)
+MAX_PER_CHAT = 2
+MAX_LENGTH = 5000
 
 
-def _notes_path(user_id):
-    return os.path.join(NOTES_DIR, f"{user_id}.json")
+class NoteLimitReached(Exception):
+    pass
 
 
-def _load(user_id):
-    path = _notes_path(user_id)
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
+def as_dict(note):
+    return {
+        "id": str(note.id),
+        "message_id": str(note.message_id) if note.message_id else None,
+        "content": note.content,
+        "created_at": note.created_at.isoformat(),
+        "updated_at": note.updated_at.isoformat(),
+    }
 
 
-def _save(user_id, data):
-    os.makedirs(NOTES_DIR, exist_ok=True)
-    path = _notes_path(user_id)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def _notes(user_id, chat_id):
+    from .models import MessageClearance, PrivateNote
 
+    return PrivateNote.objects.filter(user_id=user_id, conversation_id=chat_id).exclude(
+        # On a message they deleted for themselves: gone from their thread,
+        # so gone from their notes too.
+        message_id__in=MessageClearance.objects.filter(
+            user_id=user_id, message_hidden=True
+        ).values("message_id")
+    )
 
-def _now():
-    return datetime.now(timezone.utc).isoformat()
-
-
-# ── Public helpers ────────────────────────────────────────────────────────────
 
 def list_notes(user_id, chat_id):
-    """Return all notes for [user_id] in [chat_id], newest first."""
-    data = _load(user_id)
-    notes = data.get(str(chat_id), [])
-    return sorted(notes, key=lambda n: n.get("created_at", ""), reverse=True)
-
-
-def create_note(user_id, chat_id, content):
-    """Create a new private note. Returns the note dict."""
-    data = _load(user_id)
-    key = str(chat_id)
-    notes = data.get(key, [])
-    note = {
-        "id": str(uuid.uuid4()),
-        "content": content.strip(),
-        "created_at": _now(),
-        "updated_at": _now(),
-    }
-    notes.append(note)
-    data[key] = notes
-    _save(user_id, data)
-    return note
-
-
-def update_note(user_id, chat_id, note_id, content):
-    """Update an existing note. Returns updated note or None if not found."""
-    data = _load(user_id)
-    key = str(chat_id)
-    notes = data.get(key, [])
-    for note in notes:
-        if note["id"] == note_id:
-            note["content"] = content.strip()
-            note["updated_at"] = _now()
-            data[key] = notes
-            _save(user_id, data)
-            return note
-    return None
-
-
-def delete_note(user_id, chat_id, note_id):
-    """Delete a note. Returns True if deleted, False if not found."""
-    data = _load(user_id)
-    key = str(chat_id)
-    notes = data.get(key, [])
-    new_notes = [n for n in notes if n["id"] != note_id]
-    if len(new_notes) == len(notes):
-        return False
-    data[key] = new_notes
-    _save(user_id, data)
-    return True
+    """[user_id]'s notes in [chat_id], most recently written first."""
+    return [as_dict(n) for n in _notes(user_id, chat_id).order_by("-updated_at")]
 
 
 def get_note(user_id, chat_id, note_id):
-    """Fetch a single note by id. Returns note dict or None."""
-    for note in list_notes(user_id, chat_id):
-        if note["id"] == note_id:
-            return note
-    return None
+    note = _notes(user_id, chat_id).filter(id=note_id).first()
+    return as_dict(note) if note else None
+
+
+def create_note(user_id, chat_id, content):
+    """A note on the chat itself (no message)."""
+    from .models import PrivateNote
+
+    note = PrivateNote.objects.create(
+        user_id=user_id, conversation_id=chat_id, content=content.strip()
+    )
+    return as_dict(note)
+
+
+def set_message_note(user_id, chat_id, message, content):
+    """Writes [user_id]'s note on [message]: a new one, or the one already
+    there rewritten. Returns (note dict, created). Raises NoteLimitReached
+    when it would be a new note and the chat already holds MAX_PER_CHAT.
+
+    The user's notes are locked while counting, so two phones saving at
+    once can't both take the last slot.
+    """
+    from django.contrib.auth import get_user_model
+    from .models import PrivateNote
+
+    with transaction.atomic():
+        # Serializes this person's note writes (SQLite ignores the lock and
+        # serializes every write anyway).
+        get_user_model().objects.select_for_update().filter(id=user_id).first()
+        note = PrivateNote.objects.filter(user_id=user_id, message=message).first()
+        if note is not None:
+            note.content = content.strip()
+            note.save(update_fields=["content", "updated_at"])
+            return as_dict(note), False
+        taken = _notes(user_id, chat_id).filter(message__isnull=False).count()
+        if taken >= MAX_PER_CHAT:
+            raise NoteLimitReached()
+        note = PrivateNote.objects.create(
+            user_id=user_id,
+            conversation_id=chat_id,
+            message=message,
+            content=content.strip(),
+        )
+        return as_dict(note), True
+
+
+def update_note(user_id, chat_id, note_id, content):
+    note = _notes(user_id, chat_id).filter(id=note_id).first()
+    if note is None:
+        return None
+    note.content = content.strip()
+    note.save(update_fields=["content", "updated_at"])
+    return as_dict(note)
+
+
+def delete_note(user_id, chat_id, note_id=None, message_id=None):
+    """Deletes one note, by its id or by its message's. True if one went."""
+    from .models import PrivateNote
+
+    notes = PrivateNote.objects.filter(user_id=user_id, conversation_id=chat_id)
+    if note_id is not None:
+        notes = notes.filter(id=note_id)
+    elif message_id is not None:
+        notes = notes.filter(message_id=message_id)
+    else:
+        return False
+    deleted, _ = notes.delete()
+    return deleted > 0
