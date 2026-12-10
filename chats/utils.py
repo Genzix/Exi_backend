@@ -1491,20 +1491,24 @@ def purge_expired_disappearing_messages(dry_run=False):
     from .models import Conversation, Message
 
     now = timezone.now()
-    expired = Message.objects.filter(expires_at__isnull=False, expires_at__lte=now)
-    count = expired.count()
+    expired_qs = Message.objects.filter(expires_at__isnull=False, expires_at__lte=now)
+    # Materialise once to avoid double-evaluation race between the attachment
+    # loop and the bulk delete.
+    expired_msgs = list(expired_qs.only('id', 'attachment', 'conversation_id'))
+    count = len(expired_msgs)
     total_messages_purged = 0
-    conversations_checked = expired.values('conversation_id').distinct().count()
+    conversations_checked = len({m.conversation_id for m in expired_msgs})
 
     if count > 0:
         if not dry_run:
-            for msg in expired:
+            for msg in expired_msgs:
                 if msg.attachment:
                     try:
                         msg.attachment.delete(save=False)
                     except Exception:
                         pass
-            deleted_count, _ = expired.delete()
+            expired_ids = [m.id for m in expired_msgs]
+            deleted_count, _ = Message.objects.filter(id__in=expired_ids).delete()
             total_messages_purged = deleted_count
         else:
             total_messages_purged = count

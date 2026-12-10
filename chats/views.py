@@ -595,6 +595,21 @@ class SetDisappearingMessagesView(APIView):
             conv.disappearing_duration = new_duration
             conv.save(update_fields=['disappearing_duration'])
 
+            # Apply expires_at to all existing messages in the conversation
+            from django.utils import timezone
+            from datetime import timedelta
+            if new_duration:
+                new_expires_at = timezone.now() + timedelta(seconds=new_duration)
+                Message.objects.filter(
+                    conversation_id=chat_id,
+                    expires_at__isnull=True,
+                ).update(expires_at=new_expires_at)
+            else:
+                # Timer turned off: clear expires_at on all messages
+                Message.objects.filter(
+                    conversation_id=chat_id,
+                ).update(expires_at=None)
+
             # Real-time WebSocket broadcast to conversation channel
             from .utils import broadcast_disappearing_timer, broadcast_chat_message
             broadcast_disappearing_timer(chat_id, new_duration, request.user)
