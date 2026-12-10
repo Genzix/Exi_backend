@@ -153,8 +153,8 @@ def known_people(user, keep=None):
 
     Address-book entries are matched in batched queries (saved user id, exi
     ID, last 10 digits of the number); direct chat partners are added on top.
-    A business met only through its chat is not "someone you know": its
-    owner chatting with you as a shop says nothing about their taste.
+    A chat partner counts even when their account runs a business: the
+    owner is still a person you talk to.
     """
     from chats.models import ConversationParticipant
 
@@ -205,7 +205,7 @@ def known_people(user, keep=None):
     chatted = set(
         ConversationParticipant.objects.filter(conversation_id__in=list(my_convs))
         .exclude(user=user)
-        .filter(user__is_active=True, user__is_business=False)
+        .filter(user__is_active=True)
         .values_list("user_id", flat=True)
     )
 
@@ -503,6 +503,35 @@ def notify_business(request, e, created):
         return None
 
 
+def broadcast_feed_changed(recommender):
+    """
+    Tells everyone who might see [recommender]'s picks to fetch their home
+    feed again (`friend_recommendations_changed` on `ws/calls/`), so a
+    friend's card appears or goes while their app is open. The audience is
+    the recommender's own contacts and chat partners: with the mutual rule,
+    nobody outside it can see their picks. Sent after commit; never raises.
+    """
+
+    def send():
+        try:
+            from chats.utils import broadcast_to_user
+
+            from .live_notes import _get_live_note_audience_user_ids
+
+            for uid in _get_live_note_audience_user_ids(recommender):
+                broadcast_to_user(
+                    uid,
+                    "friend_recommendations_changed",
+                    {"recommender_id": recommender.id},
+                )
+        except Exception:  # pragma: no cover
+            import logging
+
+            logging.getLogger(__name__).exception("Feed broadcast failed")
+
+    transaction.on_commit(send)
+
+
 # ---------------------------------------------------------------------------
 # Your own endorsement
 # ---------------------------------------------------------------------------
@@ -568,6 +597,7 @@ class BusinessEndorsementView(APIView):
         # Only news is news: re-saving the same review tells nobody.
         if before is None or before != (rating, tags, note):
             notify_business(request, e, created=before is None)
+            broadcast_feed_changed(request.user)
         return Response(
             {"recommended": True, "created": created, **serialize_endorsement(request, e)},
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
@@ -584,6 +614,7 @@ class BusinessEndorsementView(APIView):
         ).delete()
         if deleted:
             _bump_count(biz.id, -1)
+            broadcast_feed_changed(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

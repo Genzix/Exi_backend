@@ -119,6 +119,13 @@ class EndorsementTests(APITestCase):
         [card] = self._feed()
         self.assertEqual(card["recommenders"][0]["name"], "Chatty")
 
+    def test_chat_partner_who_runs_a_business_still_counts(self):
+        owner = _user("owner", "+919000000006", is_business=True, business_name="Owner Co")
+        _chat(self.viewer, owner)
+        self._endorse(owner, self.cafe, rating=5)
+        [card] = self._feed()
+        self.assertEqual(card["business"]["name"], "Urban Brew")
+
     def test_low_ratings_blocks_and_own_recommendations_are_hidden(self):
         self._endorse(self.friend, self.cafe, rating=2)
         self.assertEqual(self._feed(), [])
