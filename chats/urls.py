@@ -13,6 +13,8 @@ from .views import (
     LockedChatsListView,
     ChatLockSecretCodeView,
     ChatLockSecretCodeVerifyView,
+    MessagePinView,
+    PinnedMessagesListView,
     MuteChatView,
     UnmuteChatView,
     DeleteChatView,
@@ -159,6 +161,9 @@ urlpatterns = [
 
     # Message Endpoints
     path("chats/<uuid:chat_id>/messages/", MessageListView.as_view()),
+    path("chats/<uuid:chat_id>/pinned-messages/", PinnedMessagesListView.as_view()),
+    path("chats/<uuid:chat_id>/messages/<uuid:message_id>/pin/", MessagePinView.as_view(), kwargs={"action": "pin"}),
+    path("chats/<uuid:chat_id>/messages/<uuid:message_id>/unpin/", MessagePinView.as_view(), kwargs={"action": "unpin"}),
     path("chats/<uuid:chat_id>/media/", SharedMediaView.as_view()),
     path("chats/<uuid:chat_id>/settings/", ChatSettingsView.as_view()),
     path("chats/<uuid:chat_id>/permissions/", ChatPermissionsView.as_view()),

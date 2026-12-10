@@ -382,6 +382,20 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
+    async def message_pin_updated(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "message_pin_updated",
+                    "chat_id": event.get("chat_id"),
+                    "message_id": event.get("message_id"),
+                    "is_pinned": event.get("is_pinned"),
+                    "pinned_by": event.get("pinned_by"),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def reaction_update(self, event):
         await self.send(
             text_data=json.dumps(

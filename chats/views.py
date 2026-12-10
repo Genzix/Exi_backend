@@ -4987,3 +4987,116 @@ class ChatLockSecretCodeVerifyView(APIView):
         )
         data = RecentConversationSerializer(participants, many=True, context={"request": request}).data
         return Response({"valid": True, "count": len(data), "locked_chats": data})
+
+
+class MessagePinView(APIView):
+    """
+    POST /api/chats/<chat_id>/messages/<message_id>/pin/
+    POST / DELETE /api/chats/<chat_id>/messages/<message_id>/unpin/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, chat_id, message_id, action="pin"):
+        from asgiref.sync import async_to_sync
+        from channels.layers import get_channel_layer
+        from .pinned_messages import pin_message, unpin_message
+
+        try:
+            participant = ConversationParticipant.objects.select_related("conversation").get(
+                user=request.user, conversation_id=chat_id, deleted_at__isnull=True
+            )
+        except ConversationParticipant.DoesNotExist:
+            return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if participant.conversation.type == "group":
+            from .group_views import _get_group_meta, _is_admin
+
+            meta = _get_group_meta(chat_id) or {}
+            perms = meta.get("permissions", {})
+            if perms.get("change_group_info", "everyone") == "admins" and not _is_admin(request.user.id, meta):
+                return Response(
+                    {"detail": "Only group admins can pin or unpin messages."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        if not Message.objects.filter(id=message_id, conversation_id=chat_id).exists():
+            return Response({"detail": "Message not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if action == "unpin":
+            records = unpin_message(chat_id, message_id)
+            is_pinned = False
+            detail = "Message unpinned."
+            entry = None
+        else:
+            duration_hours = request.data.get("duration_hours")
+            if duration_hours is None and request.data.get("duration_days") is not None:
+                try:
+                    duration_hours = float(request.data["duration_days"]) * 24
+                except (TypeError, ValueError):
+                    duration_hours = None
+            entry, records = pin_message(chat_id, message_id, request.user.id, duration_hours=duration_hours)
+            is_pinned = True
+            detail = "Message pinned."
+
+        try:
+            channel_layer = get_channel_layer()
+            if channel_layer is not None:
+                async_to_sync(channel_layer.group_send)(
+                    f"chat_{chat_id}",
+                    {
+                        "type": "message_pin_updated",
+                        "chat_id": str(chat_id),
+                        "message_id": str(message_id),
+                        "is_pinned": is_pinned,
+                        "pinned_by": request.user.id,
+                    },
+                )
+        except Exception:
+            pass
+
+        return Response({
+            "detail": detail,
+            "chat_id": str(chat_id),
+            "message_id": str(message_id),
+            "is_pinned": is_pinned,
+            "pin": entry,
+            "pinned_count": len(records),
+        })
+
+    def delete(self, request, chat_id, message_id, action="unpin"):
+        return self.post(request, chat_id, message_id, action="unpin")
+
+
+class PinnedMessagesListView(APIView):
+    """
+    GET /api/chats/<chat_id>/pinned-messages/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, chat_id):
+        from .pinned_messages import get_pinned_records
+
+        if not ConversationParticipant.objects.filter(
+            user=request.user, conversation_id=chat_id, deleted_at__isnull=True
+        ).exists():
+            return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        records = get_pinned_records(chat_id)
+        msg_ids = [r["message_id"] for r in records]
+        msgs_by_id = {
+            str(m.id): m
+            for m in Message.objects.filter(id__in=msg_ids, conversation_id=chat_id).select_related("sender", "media")
+        }
+
+        results = []
+        for rec in records:
+            msg = msgs_by_id.get(rec["message_id"])
+            if not msg:
+                continue
+            item = MessageSerializer(msg, context={"request": request}).data
+            item["pinned_by"] = rec.get("pinned_by")
+            item["pinned_at"] = rec.get("pinned_at")
+            item["pin_expires_at"] = rec.get("expires_at")
+            results.append(item)
+
+        return Response({"chat_id": str(chat_id), "count": len(results), "pinned_messages": results})
