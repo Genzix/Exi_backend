@@ -1,6 +1,7 @@
 from django.urls import path
 from .capsule_memories import CapsuleMemoryView
 from .views import (
+    ChatPrivateNoteView,
     RecentConversationsView,
     StartConversationView,
     SearchChatsView,
@@ -189,6 +190,10 @@ urlpatterns = [
     path("chats/<uuid:chat_id>/export/", ChatExportView.as_view()),
     path("chats/<uuid:chat_id>/block/", ChatBlockView.as_view()),
     path("chats/<uuid:chat_id>/restrict/", ChatRestrictView.as_view()),
+
+    # Private Notes (only visible to the author)
+    path("chats/<uuid:chat_id>/notes/", ChatPrivateNoteView.as_view()),
+    path("chats/<uuid:chat_id>/notes/<str:note_id>/", ChatPrivateNoteView.as_view()),
     path("chats/<uuid:chat_id>/messages/send/", SendMessageView.as_view()),
     path("chats/<uuid:chat_id>/messages/media/", SendMediaMessageView.as_view()),
 
