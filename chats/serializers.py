@@ -1334,6 +1334,9 @@ class CallSerializer(serializers.ModelSerializer):
     max_participants = serializers.SerializerMethodField()
     recording = serializers.SerializerMethodField()
     can_record = serializers.SerializerMethodField()
+    caption_viewers = serializers.SerializerMethodField()
+    transcript = serializers.SerializerMethodField()
+    can_caption = serializers.SerializerMethodField()
 
     class Meta:
         model = Call
@@ -1344,6 +1347,7 @@ class CallSerializer(serializers.ModelSerializer):
             'is_silenced', 'video_quality', 'low_data_mode',
             'is_group', 'group_name', 'participants', 'max_participants',
             'recording', 'can_record',
+            'caption_viewers', 'transcript', 'can_caption',
         ]
         read_only_fields = fields
 
@@ -1405,6 +1409,24 @@ class CallSerializer(serializers.ModelSerializer):
         cloud storage), so the app can grey out Record instead of failing."""
         from .call_recordings import is_available
         return is_available()
+
+    def get_caption_viewers(self, obj):
+        """Ids of the people in the call who have live captions on. While
+        any are, every phone turns its own speaker's voice into text."""
+        from .call_captions import viewers
+        return viewers(obj)
+
+    def get_transcript(self, obj):
+        """The transcript being written now ({id, started_by_id, …}), or
+        null. Shown on every screen in the call, like recording."""
+        if obj.is_terminal:
+            return None
+        from .call_captions import live_transcript, transcript_payload
+        return transcript_payload(live_transcript(obj))
+
+    def get_can_caption(self, obj):
+        from .call_captions import availability
+        return availability()[0]
 
     def get_signaling_url(self, obj):
         # Group calls signal through LiveKit, not ws/calls/<id>/.

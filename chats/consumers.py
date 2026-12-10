@@ -938,9 +938,46 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             data = json.loads(text_data or '')
         except (TypeError, ValueError):
             return
-        if isinstance(data, dict) and data.get('action') == 'ping':
+        if not isinstance(data, dict):
+            return
+        action = data.get('action')
+        if action == 'ping':
             await self._mark_socket()
             await self.send(text_data=json.dumps({'type': 'pong'}))
+        elif action == 'call_caption':
+            # What this person just said in their call (speech-to-text on
+            # their phone): relayed to whoever has captions on.
+            await self._relay_caption(data)
+
+    async def _relay_caption(self, data):
+        from .call_captions import CaptionError, relay
+
+        call_id = str(data.get('call_id') or '')
+        try:
+            await sync_to_async(relay)(
+                call_id,
+                self.scope['user'],
+                data.get('text'),
+                final=data.get('final') is True,
+                segment=data.get('segment'),
+            )
+        except CaptionError as exc:
+            if exc.code == 'rate_limited':
+                return  # dropped quietly: the next line catches up
+            await self.send(text_data=json.dumps({
+                'type': 'call_caption_error', 'call_id': call_id,
+                'code': exc.code, 'detail': exc.detail,
+            }))
+        except Exception:
+            call_log.exception('caption relay for call %s failed', call_id)
+
+    async def caption_event(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {'type': 'call_caption', 'caption': event.get('caption')},
+                cls=DjangoJSONEncoder,
+            )
+        )
 
     async def _mark_socket(self):
         from .utils import mark_call_socket

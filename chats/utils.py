@@ -391,6 +391,18 @@ def broadcast_to_user(user_id, event_type, payload):
     )
 
 
+def send_caption_to_user(user_id, caption):
+    """A live caption line (chats/call_captions.py) to [user_id]'s
+    `ws/calls/` socket, as a `call_caption` frame."""
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    async_to_sync(channel_layer.group_send)(
+        f'user_calls_{user_id}',
+        {'type': 'caption_event', 'caption': caption},
+    )
+
+
 # --- Callee reachability -----------------------------------------------------
 # `User.is_online` is set by chat-room sockets and never cleared on
 # disconnect, so it can't answer "will this call reach them right now?".

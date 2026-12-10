@@ -3604,6 +3604,78 @@ class CallRecordingTokenView(APIView):
             return _recording_error(exc)
 
 
+class CallCaptionsView(APIView):
+    """`POST calls/<id>/captions/` `{"enabled": true|false}` — live captions
+    on or off, for the person asking. Everyone in the call gets
+    `call_captions_changed` (the call, with `caption_viewers`): while anyone
+    has them on, each phone turns its own speaker's voice into text."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        from . import call_captions
+        from .call_captions import CaptionError
+
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        enabled = request.data.get('enabled', True)
+        if not isinstance(enabled, bool):
+            return Response(
+                {'detail': '`enabled` must be true or false.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            call_captions.set_captions(call, request.user, enabled)
+        except CaptionError as exc:
+            return _recording_error(exc)
+        return _call_response(call, request)
+
+
+class CallTranscriptStartView(APIView):
+    """`POST calls/<id>/transcript/start/` — transcribe the call (anyone in
+    it, once connected). Everyone gets `call_transcript_started`."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        from . import call_captions
+        from .call_captions import CaptionError
+
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        try:
+            _t, started = call_captions.start_transcript(call, request.user)
+        except CaptionError as exc:
+            return _recording_error(exc)
+        call.refresh_from_db()
+        return _call_response(
+            call, request, status.HTTP_201_CREATED if started else status.HTTP_200_OK,
+        )
+
+
+class CallTranscriptStopView(APIView):
+    """`POST calls/<id>/transcript/stop/` — stop transcribing (anyone in the
+    call). The transcript is posted into the chat as a .txt file."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        from . import call_captions
+        from .call_captions import CaptionError
+
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        try:
+            call_captions.stop_transcript(call, request.user)
+        except CaptionError as exc:
+            return _recording_error(exc)
+        call.refresh_from_db()
+        return _call_response(call, request)
+
+
 class CallHandView(APIView):
     """`POST calls/<id>/hand/` {"raised": true|false} — raise or lower your
     hand in a group call. Returns the call; everyone else gets

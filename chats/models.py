@@ -387,6 +387,10 @@ class Call(models.Model):
         from .call_recordings import stop_for_call
 
         transaction.on_commit(lambda: stop_for_call(call_id))
+        # Likewise its transcript (written into the chat now) and captions.
+        from .call_captions import end_for_call
+
+        transaction.on_commit(lambda: end_for_call(call_id))
 
 
 class CallParticipant(models.Model):
@@ -521,6 +525,74 @@ class CallRecording(models.Model):
     @property
     def is_live(self):
         return self.state in self.LIVE_STATES
+
+
+class CallTranscript(models.Model):
+    """A written transcript of a call, built from its live captions.
+
+    live ──stop / call over──> ready  (posted into the chat as a .txt file)
+                          └──> empty  (nothing was said while it ran)
+
+    Speech is turned into text on each phone (its own speaker only); the
+    server relays those lines as captions and, while a transcript is live,
+    keeps the final ones here (see chats/call_captions.py). Nothing said is
+    kept while no transcript is running.
+    """
+
+    STATES = (
+        ('live', 'Live'),
+        ('ready', 'Ready'),
+        ('empty', 'Empty'),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    call = models.ForeignKey(Call, on_delete=models.CASCADE, related_name='transcripts')
+    started_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+',
+    )
+    stopped_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+',
+    )
+    state = models.CharField(max_length=10, choices=STATES, default='live')
+    started_at = models.DateTimeField(auto_now_add=True)
+    stopped_at = models.DateTimeField(null=True, blank=True)
+    message = models.OneToOneField(
+        Message, on_delete=models.SET_NULL, null=True, blank=True, related_name='call_transcript',
+    )
+
+    class Meta:
+        ordering = ['-started_at']
+        constraints = [
+            # One transcript running per call at a time.
+            models.UniqueConstraint(
+                fields=['call'],
+                condition=models.Q(state='live'),
+                name='one_live_transcript_per_call',
+            ),
+        ]
+
+    def __str__(self):
+        return f"Transcript {self.id} of call {self.call_id} — {self.state}"
+
+
+class TranscriptLine(models.Model):
+    """One finished caption (a sentence or so) said while a transcript ran."""
+
+    transcript = models.ForeignKey(CallTranscript, on_delete=models.CASCADE, related_name='lines')
+    speaker = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+',
+    )
+    # The name shown when it was said (kept: the account may change later).
+    speaker_name = models.CharField(max_length=150, blank=True)
+    text = models.TextField()
+    spoken_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ['spoken_at', 'id']
+
+    def __str__(self):
+        return f"{self.speaker_name}: {self.text[:40]}"
 
 
 class Report(models.Model):
