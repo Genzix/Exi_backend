@@ -111,6 +111,6 @@ class ReactionTests(APITestCase):
     def test_reactions_come_back_with_the_message(self):
         self.client.post(self.url, {"reaction": "🔥"}, format="json")
         page = self.client.get(f"/api/chats/{self.chat.id}/messages/").json()
-        rows = page.get("results") or page.get("messages")
+        rows = page if isinstance(page, list) else (page.get("results") or page.get("messages"))
         reactions = next(m for m in rows if m["id"] == str(self.msg.id))["reactions"]
         self.assertEqual([(r["user"], r["reaction"]) for r in reactions], [(self.me.id, "🔥")])
