@@ -135,6 +135,14 @@ class Message(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        indexes = [
+            # A chat's shared photos, videos, files: `GET chats/<id>/media/`
+            # pages each kind newest first.
+            models.Index(
+                fields=['conversation', 'message_type', '-created_at'],
+                name='msg_conv_type_created_idx',
+            ),
+        ]
 
     media = models.ForeignKey(
         'Media',

@@ -824,35 +824,91 @@ class MessageListView(generics.ListAPIView):
         )
 
 
-class SharedMediaView(generics.ListAPIView):
-    serializer_class = MessageSerializer
+class SharedMediaView(APIView):
+    """`GET chats/<id>/media/` — what has been shared here, by kind, for the
+    chat's "Media, links and docs" screen.
+
+    Query params, all optional:
+
+    * `kind`: `photos` / `videos` / `media` (both) / `docs` / `audio`
+      (voice notes too) / `links` / `all` (every file kind; the default,
+      and what this endpoint always returned).
+    * `limit`: page size (default 50, at most 100).
+    * `before`: a message id from the last page: the ones just older.
+    * `counts`: `1` to have `counts` on a later page too; the first page
+      (no `before`) always carries them.
+
+    Answers `{kind, results (oldest first), has_more, next_before,
+    counts?}`, each result a message with `shared_kind` (the tab it
+    belongs on). Rules for what shows are in `chats/shared_media.py`.
+    """
+
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_queryset(self):
-        chat_id = self.kwargs.get("chat_id")
-        try:
-            participant = ConversationParticipant.objects.select_related('conversation').get(
-                user=self.request.user, conversation_id=chat_id
-            )
-        except ConversationParticipant.DoesNotExist:
-            return Message.objects.none()
+    def get(self, request, chat_id):
+        from django.core.exceptions import ValidationError as DjangoValidationError
 
-        qs = Message.objects.filter(
-            conversation_id=chat_id,
-            message_type__in=['image', 'video', 'document', 'audio', 'voice']
-        ).exclude(
-            # Not files this person removed for themselves.
-            Exists(MessageClearance.objects.filter(
-                message_id=OuterRef('pk'), user=self.request.user
-            ))
+        from .history import MAX_PAGE_SIZE
+        from .shared_media import (
+            KINDS,
+            kind_counts,
+            normalize_kind,
+            shared_kind_of,
+            shared_page,
+            shared_queryset,
         )
 
-        if participant.cleared_at:
-            qs = qs.filter(created_at__gt=participant.cleared_at)
-            
-        qs = qs.filter(models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=timezone.now()))
-            
-        return qs
+        try:
+            participant = ConversationParticipant.objects.select_related(
+                'conversation'
+            ).get(user=request.user, conversation_id=chat_id)
+        except ConversationParticipant.DoesNotExist:
+            return Response(
+                {"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+
+        params = request.query_params
+        kind = normalize_kind(params.get('kind') or params.get('type'))
+        if kind is None:
+            return Response(
+                {"detail": f"Unknown kind. Use one of: {', '.join(KINDS)}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        before = None
+        raw_before = params.get('before')
+        if raw_before:
+            try:
+                before = shared_queryset(participant, kind).get(id=raw_before)
+            except (Message.DoesNotExist, ValueError, DjangoValidationError):
+                return Response(
+                    {"detail": "Unknown message id for before."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        limit = params.get('limit')
+        if limit is None and not params.get('kind') and before is None:
+            # A client from before paging asked for "everything": give it
+            # as much as a page may hold rather than a short first page.
+            limit = MAX_PAGE_SIZE
+
+        rows, has_more = shared_page(participant, kind, before=before, limit=limit)
+        results = MessageSerializer(
+            rows, many=True, context={"request": request}
+        ).data
+        for row, data in zip(rows, results):
+            data["shared_kind"] = shared_kind_of(row, kind)
+
+        body = {
+            "kind": kind,
+            "results": results,
+            "has_more": has_more,
+            # Older pages are fetched with before=<oldest id shown>.
+            "next_before": str(rows[0].id) if rows and has_more else None,
+        }
+        if before is None or params.get('counts') in ('1', 'true'):
+            body["counts"] = kind_counts(participant)
+        return Response(body)
 
 
 class ChatSettingsView(APIView):
@@ -3563,7 +3619,25 @@ class RejectCallView(APIView):
                 {'detail': 'Only the callee can reject the call.'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        return _leave_call(request, call)
+        # Optional {"message": "..."}: decline with a quick reply ("I'm in a
+        # meeting"). The decline itself is unchanged and never waits on it.
+        from .call_quick_replies import read_decline_message, send_decline_message
+
+        text, client_id = read_decline_message(request.data)
+        if text is not None and call.status == 'active':
+            # Answered meanwhile (another of their phones): a quick reply
+            # declines a ringing call, it never hangs up a live one.
+            return Response(
+                {'detail': 'This call was already answered.', 'code': 'call_answered'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        response = _leave_call(request, call)
+        if text is not None and response.status_code == status.HTTP_200_OK:
+            response.data = {
+                **response.data,
+                'quick_reply': send_decline_message(request, call, text, client_id),
+            }
+        return response
 
 
 class CancelCallView(APIView):

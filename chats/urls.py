@@ -1,4 +1,5 @@
 from django.urls import path
+from .call_quick_replies import CallQuickRepliesView
 from .capsule_memories import CapsuleMemoryView
 from .views import (
     ChatPrivateNoteView,
@@ -303,6 +304,7 @@ urlpatterns = [
 
     # Voice & Video Calls
     path("calls/ice-servers/", IceServersView.as_view()),
+    path("calls/quick-replies/", CallQuickRepliesView.as_view()),
     path("calls/", InitiateCallView.as_view()),
     path("calls/history/", CallHistoryView.as_view()),
     path("calls/livekit/webhook/", LiveKitWebhookView.as_view()),
