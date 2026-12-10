@@ -111,6 +111,13 @@ def normalize_permissions(raw_data):
             normalized["video_calls_enabled"] = _to_bool(raw_data[key], True)
             break
 
+    # The app has a single "Calls" switch and sends only `calls_enabled`.
+    # Without this, a first-contact chat (which starts with video calls
+    # explicitly off) kept video calls refused after Calls was allowed.
+    # A client that sends video separately still decides it on its own.
+    if "calls_enabled" in normalized and "video_calls_enabled" not in normalized:
+        normalized["video_calls_enabled"] = normalized["calls_enabled"]
+
     # Media
     for key in ("media_enabled", "enable_media", "Enable Media", "media", "allow_media", "can_media"):
         if key in raw_data:
@@ -251,6 +258,24 @@ def broadcast_chat_permissions_update(conversation_id, user_id):
         )
     except Exception:
         pass
+    _notify_participants_permissions_changed(conversation_id, user_id)
+
+
+def _notify_participants_permissions_changed(conversation_id, user_id):
+    """`chat_permissions_updated` on every participant's own `ws/calls/`
+    socket, so an app that isn't showing this chat still learns that it
+    may now call (or no longer may) without reopening it."""
+    try:
+        from chats.models import Conversation
+        from chats.utils import broadcast_inbox_event
+
+        conv = Conversation.objects.prefetch_related("participants").get(id=conversation_id)
+        for participant in conv.participants.all():
+            broadcast_inbox_event(
+                participant.id, "chat_permissions_updated", conversation_id, user_id
+            )
+    except Exception:
+        logger.debug("permission inbox broadcast failed for %s", conversation_id, exc_info=True)
 
 
 def update_chat_permissions(conversation_id, user_id, raw_perms, set_as_default=False):
@@ -422,7 +447,8 @@ def complete_chat_permission_setup(
             current["calls_enabled"] = _to_bool(calls_enabled, False)
         if video_calls_enabled is not None:
             current["video_calls_enabled"] = _to_bool(video_calls_enabled, False)
-        elif calls_enabled is not None and "video_calls_enabled" not in current:
+        elif calls_enabled is not None:
+            # One "Calls" choice covers video too (see normalize_permissions).
             current["video_calls_enabled"] = current["calls_enabled"]
         if media_enabled is not None:
             current["media_enabled"] = _to_bool(media_enabled, False)
@@ -892,15 +918,22 @@ def check_chat_call_permission(conversation_id, caller_id, callee_id=None, call_
     """
     Checks if calling (voice or video) is permitted in this chat.
     Returns (allowed: bool, detail: str or None).
+
+    Calls are directional: a participant's `calls_enabled` is what *they*
+    let the other person do ("let them call you"). Only the callee's grant
+    decides whether the caller may ring them; the caller's own switch only
+    governs being rung back. This is the rule the connection flow already
+    shows as "Outgoing only" / "Incoming only", and the one the app
+    enforces before dialling.
+
+    Requiring the caller's own grant too meant a first-contact (exi ID)
+    user who kept "messages only" could never place a call, even after the
+    other person allowed them, while still receiving calls.
     """
     from chats.models import Conversation
 
     perm_key = "video_calls_enabled" if str(call_type).lower() == "video" else "calls_enabled"
     err_label = "Video calls" if perm_key == "video_calls_enabled" else "Voice calls"
-
-    caller_perms = get_chat_permissions(conversation_id, caller_id)
-    if not caller_perms.get(perm_key, True):
-        return False, f"{err_label} are disabled for this chat."
 
     if callee_id is None:
         try:

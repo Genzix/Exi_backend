@@ -895,3 +895,111 @@ class GroupCreateTests(APITestCase):
         )
         self.assertEqual(res.status_code, 400)
         self.assertEqual(Conversation.objects.filter(type="group").count(), before)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class FirstContactCallPermissionTests(APITestCase):
+    """Calls are directional: the callee's grant decides, not the caller's.
+
+    A new user reached through an exi ID keeps "messages only" by default;
+    once the other person lets them call, they must be able to, without
+    first having to open calls on their own side too.
+    """
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+
+        from django.core.cache import cache
+
+        from chats import chat_permissions
+
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        patcher = mock.patch.object(chat_permissions, "CHAT_PERMS_DIR", self._dir.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.perms = chat_permissions
+
+        self.newbie = _user("newbie")
+        self.friend = _user("friend")
+        self.chat = _chat(self.newbie, self.friend)
+        # Started through the friend's exi ID: messages only, both ways.
+        chat_permissions.apply_contact_connection_permissions(
+            self.chat.id, self.newbie.id, self.friend.id, source="exi_id"
+        )
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _dial(self, user, call_type="voice"):
+        self._as(user)
+        return self.client.post(
+            "/api/calls/",
+            {"chat_id": str(self.chat.id), "call_type": call_type},
+            format="json",
+        )
+
+    def _allow_calls(self, user):
+        self._as(user)
+        r = self.client.patch(
+            f"/api/chats/{self.chat.id}/permissions/",
+            {"calls_enabled": True, "media_enabled": False},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+
+    def test_no_one_can_call_before_anyone_allows_it(self):
+        self.assertEqual(self._dial(self.newbie).status_code, 400)
+        self.assertEqual(self._dial(self.friend).status_code, 400)
+
+    def test_new_user_can_call_once_the_other_side_allows_it(self):
+        self._allow_calls(self.friend)
+        r = self._dial(self.newbie)
+        self.assertEqual(r.status_code, 201, r.data)
+
+    def test_allowing_calls_does_not_let_you_call_them(self):
+        # The friend let the newbie call; that says nothing about the
+        # newbie letting the friend call back.
+        self._allow_calls(self.friend)
+        self.assertEqual(self._dial(self.friend).status_code, 400)
+
+    def test_one_calls_switch_covers_video(self):
+        self._allow_calls(self.friend)
+        r = self._dial(self.newbie, call_type="video")
+        self.assertEqual(r.status_code, 201, r.data)
+
+    def test_setup_sheet_calls_choice_covers_video(self):
+        self.perms.complete_chat_permission_setup(
+            self.chat.id, self.friend.id, action="allow_selected",
+            calls_enabled=True, media_enabled=False,
+        )
+        r = self._dial(self.newbie, call_type="video")
+        self.assertEqual(r.status_code, 201, r.data)
+
+    def test_explicit_video_choice_is_kept(self):
+        self._as(self.friend)
+        self.client.patch(
+            f"/api/chats/{self.chat.id}/permissions/",
+            {"calls_enabled": True, "video_calls_enabled": False},
+            format="json",
+        )
+        self.assertEqual(self._dial(self.newbie, call_type="video").status_code, 400)
+        self.assertEqual(self._dial(self.newbie).status_code, 201)
+
+    def test_repair_command_turns_on_video_left_off(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        record = self.perms.get_chat_permissions_record(self.chat.id)
+        record["participants"][str(self.friend.id)]["calls_enabled"] = True
+        self.perms.save_chat_permissions_record(self.chat.id, record)
+        out = StringIO()
+        call_command("repair_call_permissions", stdout=out)
+        self.assertIn("Would repair 1", out.getvalue())
+        self.assertEqual(self._dial(self.newbie, call_type="video").status_code, 400)
+        call_command("repair_call_permissions", "--apply", stdout=StringIO())
+        self.assertEqual(self._dial(self.newbie, call_type="video").status_code, 201)
