@@ -1089,6 +1089,24 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
+    async def live_note_event(self, event):
+        """A contact (or you, on another device) set, edited or cleared a
+        live note: the app applies it in place, no refetch needed."""
+        await self.send(
+            text_data=json.dumps(
+                {
+                    'type': 'live_note_updated',
+                    'user_id': event.get('user_id'),
+                    'user': event.get('user'),
+                    'action': event.get('action', 'set'),
+                    'live_note': event.get('live_note'),
+                    'version': event.get('version'),
+                    'sent_at': event.get('sent_at'),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def notification_event(self, event):
         await self.send(
             text_data=json.dumps(
@@ -1306,8 +1324,11 @@ class LiveNotesConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 {
                     "type": "live_note_updated",
                     "user_id": event.get("user_id"),
+                    "user": event.get("user"),
                     "action": event.get("action", "set"),
                     "live_note": event.get("live_note"),
+                    "version": event.get("version"),
+                    "sent_at": event.get("sent_at"),
                 },
                 cls=DjangoJSONEncoder,
             )

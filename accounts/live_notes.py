@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -125,6 +126,48 @@ def _file_path(user_id):
     return os.path.join(LIVE_NOTES_DIR, f"{user_id}.json")
 
 
+def _version_key(user_id):
+    return f"live_note_ver:{user_id}"
+
+
+def _next_version(user_id):
+    """A number that only grows for this user's note: set, edit and clear
+    each take the next one. Clients keep the highest they have seen per
+    person and drop any event below it, so a push that arrives late (two
+    quick edits, a reconnect replaying the feed) can never undo a newer one.
+
+    Wall-clock milliseconds, bumped past the last one handed out so two
+    changes in the same millisecond still order.
+    """
+    key = _version_key(user_id)
+    now_ms = int(time.time() * 1000)
+    try:
+        last = int(cache.get(key) or 0)
+    except (TypeError, ValueError):
+        last = 0
+    version = max(now_ms, last + 1)
+    cache.set(key, version, timeout=None)
+    return version
+
+
+def user_summary(u):
+    """The person a note belongs to, as the feed and socket pushes show them."""
+    photo = None
+    try:
+        photo = u.profile_photo.url if u.profile_photo else None
+    except Exception:
+        photo = None
+    return {
+        "id": u.id,
+        "username": u.username,
+        "display_name": u.display_name or u.username,
+        "full_name": u.full_name or "",
+        "profile_photo": photo,
+        "exi_id": u.exi_id,
+        "is_online": u.is_online,
+    }
+
+
 def get_live_note(user_id):
     """
     Returns the user's active live note dictionary, or None if expired or unset.
@@ -192,13 +235,29 @@ def clear_live_note(user):
         user.save(update_fields=["status_message"])
     except Exception:
         pass
-    broadcast_live_note_update(user, None, action="cleared")
-    return {"detail": "Live note cleared successfully."}
+    version = _next_version(user.id)
+    broadcast_live_note_update(user, None, action="cleared", version=version)
+    return {"detail": "Live note cleared successfully.", "version": version}
 
 
-def broadcast_live_note_update(user, note_record, action="set"):
-    """Broadcast a user's live note update to their own socket and all contacts/chat partners."""
+def broadcast_live_note_update(user, note_record, action="set", version=None):
+    """Push a change to [user]'s note, as it happens, to every open app that
+    shows it: their contacts and direct-chat partners, and [user]'s own other
+    devices.
+
+    Each recipient gets it twice over: on `ws/calls/` (the user socket every
+    signed-in app already keeps open, as `live_note_event`) and on
+    `ws/notes/` (the dedicated notes socket, as `live_note_updated`). The
+    frame carries the person and a [version], so a client can upsert a
+    contact it had never seen and ignore anything older than it holds.
+
+    Best effort: a push that fails is logged, never raised, so it can't turn
+    a saved note into an error for the person who set it. Anyone missed
+    catches up on their next feed fetch (reconnect, resume, launch).
+    """
     try:
+        import asyncio
+
         from asgiref.sync import async_to_sync
         from channels.layers import get_channel_layer
 
@@ -206,18 +265,36 @@ def broadcast_live_note_update(user, note_record, action="set"):
         if channel_layer is None:
             return
 
+        if version is None:
+            version = (note_record or {}).get("version") or _next_version(user.id)
         recipient_ids = set(_get_live_note_audience_user_ids(user))
         recipient_ids.add(user.id)
-        payload = {
-            "type": "live_note_updated",
+
+        body = {
             "user_id": user.id,
+            "user": user_summary(user),
             "action": action,
             "live_note": note_record,
+            "version": version,
+            "sent_at": timezone.now().isoformat(),
         }
-        for uid in recipient_ids:
-            async_to_sync(channel_layer.group_send)(f"user_notes_{uid}", payload)
+        notes_payload = {"type": "live_note_updated", **body}
+        user_payload = {"type": "live_note_event", **body}
+
+        async def _fan_out():
+            sends = []
+            for uid in recipient_ids:
+                sends.append(channel_layer.group_send(f"user_notes_{uid}", notes_payload))
+                sends.append(channel_layer.group_send(f"user_calls_{uid}", user_payload))
+            results = await asyncio.gather(*sends, return_exceptions=True)
+            for r in results:
+                if isinstance(r, Exception):
+                    logger.warning("live note push for user %s failed: %s", user.id, r)
+
+        # One trip into the event loop for the whole audience, not one each.
+        async_to_sync(_fan_out)()
     except Exception:
-        pass
+        logger.exception("live note %s push failed for user %s", action, getattr(user, "id", None))
 
 
 def set_live_note(user, data):
@@ -286,6 +363,8 @@ def set_live_note(user, data):
         "expires_at": expires_at.isoformat() if expires_at else None,
         "duration_hours": duration_hours,
         "is_active": True,
+        "updated_at": now_iso,
+        "version": _next_version(user.id),
     }
 
     # Save to disk and cache
@@ -318,29 +397,50 @@ def _get_live_note_audience_user_ids(user):
     from chats.models import ConversationParticipant
     User = get_user_model()
 
+    from django.db.models import Q
+    from accounts.models import BlockedUser, normalize_phone
+
     contact_user_ids = set()
 
-    # 1. Address book contacts (by user_id, exi_id, or phone)
+    # 1. Address book contacts (by user_id, exi_id, or phone). Matched in
+    #    two batched queries rather than one or two per contact.
     contacts_pref = get_section_preferences(user.id, "contacts") or {}
-    contact_list = contacts_pref.get("contact_list", [])
+    contact_list = contacts_pref.get("contact_list", []) or []
+    exi_ids, phones = set(), set()
     for c in contact_list:
         if not isinstance(c, dict):
             continue
         uid = c.get("matched_user_id")
-        if uid and uid != user.id:
-            contact_user_ids.add(uid)
+        if uid:
+            try:
+                contact_user_ids.add(int(uid))
+            except (TypeError, ValueError):
+                pass
             continue
         exi_val = (c.get("exi_id") or "").strip()
         if exi_val:
-            matched = User.objects.filter(exi_id__iexact=exi_val, is_active=True).first()
-            if matched and matched.id != user.id:
-                contact_user_ids.add(matched.id)
-                continue
+            exi_ids.add(exi_val.lower())
+            continue
         p = (c.get("phone_number") or "").strip()
         if p:
-            matched = User.find_by_login(p)
-            if matched and matched.id != user.id:
-                contact_user_ids.add(matched.id)
+            try:
+                normalized = normalize_phone(p)
+            except Exception:
+                normalized = None
+            if normalized:
+                phones.add(normalized)
+
+    if exi_ids:
+        exi_q = Q()
+        for e in exi_ids:
+            exi_q |= Q(exi_id__iexact=e)
+        contact_user_ids.update(
+            User.objects.filter(exi_q, is_active=True).values_list("id", flat=True)
+        )
+    if phones:
+        contact_user_ids.update(
+            User.objects.filter(phone__in=phones, is_active=True).values_list("id", flat=True)
+        )
 
     # 2. Recent direct chat partners
     conv_partner_ids = list(
@@ -355,7 +455,19 @@ def _get_live_note_audience_user_ids(user):
     for uid in conv_partner_ids:
         contact_user_ids.add(uid)
 
-    return contact_user_ids
+    contact_user_ids.discard(user.id)
+    contact_user_ids.discard(None)
+    if not contact_user_ids:
+        return contact_user_ids
+
+    # 3. Never across a block, in either direction.
+    blocked = set()
+    for a, b in BlockedUser.objects.filter(
+        Q(blocker=user, blocked_id__in=contact_user_ids)
+        | Q(blocked=user, blocker_id__in=contact_user_ids)
+    ).values_list("blocker_id", "blocked_id"):
+        blocked.add(b if a == user.id else a)
+    return contact_user_ids - blocked
 
 
 def get_contacts_live_notes_feed(user):
@@ -371,18 +483,7 @@ def get_contacts_live_notes_feed(user):
         for u in users:
             note = get_live_note(u.id)
             if note:
-                feed.append({
-                    "user": {
-                        "id": u.id,
-                        "username": u.username,
-                        "display_name": u.display_name or u.username,
-                        "full_name": u.full_name or "",
-                        "profile_photo": u.profile_photo.url if u.profile_photo else None,
-                        "exi_id": u.exi_id,
-                        "is_online": u.is_online,
-                    },
-                    "note": note,
-                })
+                feed.append({"user": user_summary(u), "note": note})
 
     # Sort newest notes first
     feed.sort(key=lambda item: item["note"].get("created_at", ""), reverse=True)
