@@ -74,3 +74,43 @@ class PrivateNoteTests(APITestCase):
 
     def test_a_bad_note_id_is_a_404_not_a_crash(self):
         self.assertEqual(self.client.delete(f"{self.url}not-a-uuid/").status_code, 404)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class ReactionTests(APITestCase):
+    def setUp(self):
+        self.me = _user("reactor")
+        self.them = _user("author")
+        self.chat = _chat(self.me, self.them)
+        self.msg = Message.objects.create(conversation=self.chat, sender=self.them, content="hi")
+        self.url = f"/api/messages/{self.msg.id}/reaction/"
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.me)}")
+
+    def mine(self):
+        return list(self.msg.reactions.filter(user=self.me).values_list("reaction", flat=True))
+
+    def test_a_new_reaction_replaces_yours(self):
+        self.client.post(self.url, {"reaction": "❤️"}, format="json")
+        res = self.client.post(self.url, {"reaction": "👍"}, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(self.mine(), ["👍"])
+
+    def test_the_same_reaction_twice_is_one(self):
+        self.client.post(self.url, {"reaction": "❤️"}, format="json")
+        res = self.client.post(self.url, {"reaction": "❤️"}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.mine(), ["❤️"])
+
+    def test_others_reactions_are_untouched(self):
+        from chats.models import MessageReaction
+
+        MessageReaction.objects.create(message=self.msg, user=self.them, reaction="😂")
+        self.client.post(self.url, {"reaction": "👍"}, format="json")
+        self.assertEqual(self.msg.reactions.count(), 2)
+
+    def test_reactions_come_back_with_the_message(self):
+        self.client.post(self.url, {"reaction": "🔥"}, format="json")
+        page = self.client.get(f"/api/chats/{self.chat.id}/messages/").json()
+        rows = page.get("results") or page.get("messages")
+        reactions = next(m for m in rows if m["id"] == str(self.msg.id))["reactions"]
+        self.assertEqual([(r["user"], r["reaction"]) for r in reactions], [(self.me.id, "🔥")])

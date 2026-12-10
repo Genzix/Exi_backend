@@ -5067,15 +5067,42 @@ class MessageReactionView(APIView):
         if not ConversationParticipant.objects.filter(user=request.user, conversation=msg.conversation).exists():
             return Response(status=status.HTTP_403_FORBIDDEN)
 
-        obj, created = MessageReaction.objects.get_or_create(
-            message=msg,
-            user=request.user,
-            reaction=reaction
-        )
-        
+        if len(reaction) > 50:
+            return Response({"detail": "reaction is too long."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # One reaction per person, as in every major messenger: a new one
+        # replaces theirs. Done under a lock on the message so two quick
+        # taps can't leave two reactions behind.
+        with transaction.atomic():
+            Message.objects.select_for_update().filter(id=msg.id).first()
+            replaced = list(
+                MessageReaction.objects.filter(message=msg, user=request.user)
+                .exclude(reaction=reaction)
+                .values_list("reaction", flat=True)
+            )
+            MessageReaction.objects.filter(
+                message=msg, user=request.user, reaction__in=replaced
+            ).delete()
+            obj, created = MessageReaction.objects.get_or_create(
+                message=msg,
+                user=request.user,
+                reaction=reaction
+            )
+
         from channels.layers import get_channel_layer
         from asgiref.sync import async_to_sync
         channel_layer = get_channel_layer()
+        for old in replaced:
+            async_to_sync(channel_layer.group_send)(
+                f"chat_{msg.conversation_id}",
+                {
+                    "type": "reaction_update",
+                    "message_id": str(msg.id),
+                    "user_id": request.user.id,
+                    "reaction": old,
+                    "action": "remove"
+                }
+            )
         async_to_sync(channel_layer.group_send)(
             f"chat_{msg.conversation_id}",
             {
