@@ -382,6 +382,11 @@ class Call(models.Model):
 
         call_id = self.pk
         transaction.on_commit(lambda: log_call_in_chat(call_id))
+        # A recording of the call stops with it (its file is then posted
+        # into the chat when LiveKit has uploaded it).
+        from .call_recordings import stop_for_call
+
+        transaction.on_commit(lambda: stop_for_call(call_id))
 
 
 class CallParticipant(models.Model):
@@ -433,6 +438,9 @@ class CallParticipant(models.Model):
     # webhook for any other session (an old device, a replaced connection)
     # is ignored.
     livekit_sid = models.CharField(max_length=64, blank=True)
+    # "Raise hand": set while their hand is up, so the queue is ordered by
+    # who raised first. Cleared when they lower it or leave the call.
+    hand_raised_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         unique_together = ('call', 'user')
@@ -443,6 +451,76 @@ class CallParticipant(models.Model):
 
     def __str__(self):
         return f"{self.user_id} in call {self.call_id} — {self.state}"
+
+
+class CallRecording(models.Model):
+    """One recording of a call, made on the server by LiveKit Egress.
+
+    starting ──egress up──> recording ──stop / call over──> stopping
+        │                       │                              │
+        └──egress refused──> failed <──────egress failed───────┤
+                                                               └──file uploaded──> ready
+
+    The file goes straight from LiveKit to the media bucket (see
+    chats/call_recordings.py); once it is there it is posted into the call's
+    chat as an audio (voice call) or video (video call) message, from
+    whoever started the recording.
+    """
+
+    STATES = (
+        ('starting', 'Starting'),
+        ('recording', 'Recording'),
+        ('stopping', 'Stopping'),
+        ('ready', 'Ready'),
+        ('failed', 'Failed'),
+    )
+    LIVE_STATES = ('starting', 'recording')
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    call = models.ForeignKey(Call, on_delete=models.CASCADE, related_name='recordings')
+    started_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+',
+    )
+    stopped_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+',
+    )
+    state = models.CharField(max_length=10, choices=STATES, default='starting')
+    # The LiveKit room recorded: the group call's own room, or for a 1:1
+    # call (peer to peer otherwise) a room both phones join only to be
+    # recorded.
+    room_name = models.CharField(max_length=80)
+    egress_id = models.CharField(max_length=64, blank=True, db_index=True)
+    audio_only = models.BooleanField(default=True)
+    # Storage name (relative to the media root) the file is uploaded to.
+    file_name = models.CharField(max_length=255)
+    file_size = models.PositiveBigIntegerField(null=True, blank=True)
+    duration_seconds = models.PositiveIntegerField(null=True, blank=True)
+    error = models.CharField(max_length=255, blank=True)
+    started_at = models.DateTimeField(auto_now_add=True)
+    stopped_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    message = models.OneToOneField(
+        Message, on_delete=models.SET_NULL, null=True, blank=True, related_name='call_recording',
+    )
+
+    class Meta:
+        ordering = ['-started_at']
+        constraints = [
+            # One recording running per call at a time.
+            models.UniqueConstraint(
+                fields=['call'],
+                condition=models.Q(state__in=('starting', 'recording')),
+                name='one_live_recording_per_call',
+            ),
+        ]
+
+    def __str__(self):
+        return f"Recording {self.id} of call {self.call_id} — {self.state}"
+
+    @property
+    def is_live(self):
+        return self.state in self.LIVE_STATES
 
 
 class Report(models.Model):

@@ -219,7 +219,8 @@ def _leave_locked(call, p, now, new_state='left'):
         p.seconds_in_call += max(0, int((now - since).total_seconds()))
         p.left_at = now
     p.state = new_state
-    p.save(update_fields=['state', 'left_at', 'seconds_in_call'])
+    p.hand_raised_at = None
+    p.save(update_fields=['state', 'left_at', 'seconds_in_call', 'hand_raised_at'])
 
 
 def _join_locked(call, user, now):
@@ -516,6 +517,30 @@ def remove_member_from_live_call(conversation_id, user_id):
     return call
 
 
+def set_hand_raised(call, user, raised):
+    """[user] raises or lowers their hand in group [call]. Everyone in the
+    call hears `hand_raised` / `hand_lowered`; the roster's
+    `hand_raised_at` orders the queue (first raised, first asked).
+    Raising an already raised hand keeps its place in the queue."""
+    if not call.is_group:
+        raise GroupCallError('Raise hand is for group calls.', 'not_group_call')
+    now = timezone.now()
+    with transaction.atomic():
+        call = _lock_call(call.id)
+        if call.is_terminal:
+            raise GroupCallError('This call has ended.', 'call_ended', http.HTTP_409_CONFLICT, call)
+        p = _lock_participant(call, user.id)
+        if p is None or p.state != 'joined':
+            raise GroupCallError('Join the call first.', 'not_in_call', http.HTTP_403_FORBIDDEN)
+        if bool(raised) == (p.hand_raised_at is not None):
+            return call  # already so: no event
+        p.hand_raised_at = now if raised else None
+        p.save(update_fields=['hand_raised_at'])
+        _after_commit(_broadcast, call, 'hand_raised' if raised else 'hand_lowered',
+                      actor_id=user.id)
+    return call
+
+
 def report_ringing(call, user):
     """[user]'s device is showing the ring: tell the people in the call
     once, so they see "Ringing" next to that name instead of "Calling"."""
@@ -722,6 +747,10 @@ def _handle_livekit_event(event):
     from .models import Call
 
     kind = event.get('event')
+    if isinstance(kind, str) and kind.startswith('egress_'):
+        from .call_recordings import handle_egress_event
+
+        return handle_egress_event(event)
     call_id = _call_id_from_room((event.get('room') or {}).get('name'))
     if call_id is None:
         return 'ignored'

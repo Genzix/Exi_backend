@@ -6,6 +6,7 @@ Run every minute from cron, e.g.:
 from django.core.management.base import BaseCommand
 
 from chats.call_lifecycle import expire_stale_calls
+from chats.call_recordings import sync_recordings
 
 
 class Command(BaseCommand):
@@ -14,3 +15,6 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         closed = expire_stale_calls()
         self.stdout.write(f'Closed {closed} stale call(s).')
+        settled = sync_recordings()
+        if settled:
+            self.stdout.write(f'Settled {settled} call recording(s).')

@@ -235,14 +235,19 @@ if USE_S3_MEDIA:
     DO_SPACES_PUBLIC_MEDIA = os.environ.get('DO_SPACES_PUBLIC_MEDIA', 'False').lower() in ('true', '1', 'yes')
     DO_SPACES_CDN_ENDPOINT = os.environ.get('DO_SPACES_CDN_ENDPOINT', '').strip()
     MEDIA_URL_EXPIRE_SECONDS = int(os.environ.get('MEDIA_URL_EXPIRE_SECONDS', '3600'))
+    # Also handed to LiveKit Egress, which uploads call recordings straight
+    # into the bucket (chats/call_recordings.py).
+    DO_SPACES_KEY = os.environ.get('DO_SPACES_KEY', '').strip()
+    DO_SPACES_SECRET = os.environ.get('DO_SPACES_SECRET', '').strip()
+    DO_SPACES_LOCATION = os.environ.get('DO_SPACES_LOCATION', 'media').strip().strip('/')
 
     _s3_options = {
-        'access_key': os.environ.get('DO_SPACES_KEY', '').strip(),
-        'secret_key': os.environ.get('DO_SPACES_SECRET', '').strip(),
+        'access_key': DO_SPACES_KEY,
+        'secret_key': DO_SPACES_SECRET,
         'bucket_name': DO_SPACES_BUCKET,
         'region_name': DO_SPACES_REGION,
         'endpoint_url': DO_SPACES_ENDPOINT,
-        'location': os.environ.get('DO_SPACES_LOCATION', 'media').strip().strip('/'),
+        'location': DO_SPACES_LOCATION,
         'file_overwrite': False,
         'signature_version': 's3v4',
         'addressing_style': 'virtual',
@@ -391,6 +396,14 @@ LIVEKIT_API_URL = os.environ.get('LIVEKIT_API_URL', '').strip()
 LIVEKIT_API_KEY = os.environ.get('LIVEKIT_API_KEY', '').strip()
 LIVEKIT_API_SECRET = os.environ.get('LIVEKIT_API_SECRET', '').strip()
 LIVEKIT_TOKEN_TTL = int(os.environ.get('LIVEKIT_TOKEN_TTL', '600'))
+
+# Call recording (chats/call_recordings.py): LiveKit Egress records the call
+# and uploads it to the DO Spaces bucket above, then it is posted into the
+# chat. Needs LIVEKIT_* with Egress (LiveKit Cloud has it; self-hosted needs
+# the egress service) and DO_SPACES_*. Point LiveKit's webhook at
+# /api/calls/livekit/webhook/ so finished recordings arrive right away; the
+# expire_stale_calls cron also picks them up if a webhook is missed.
+CALL_RECORDING_ENABLED = os.environ.get('CALL_RECORDING_ENABLED', 'True').lower() in ('true', '1', 'yes')
 GROUP_CALL_MAX_VIDEO = int(os.environ.get('GROUP_CALL_MAX_VIDEO', '16'))
 GROUP_CALL_MAX_VOICE = int(os.environ.get('GROUP_CALL_MAX_VOICE', '32'))
 

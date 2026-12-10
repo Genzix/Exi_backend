@@ -54,7 +54,8 @@ def _sign(claims, ttl):
     return jwt.encode(payload, settings.LIVEKIT_API_SECRET, algorithm='HS256')
 
 
-def room_token(*, room, identity, name='', metadata=None, can_publish_video=True, ttl=None):
+def room_token(*, room, identity, name='', metadata=None, can_publish_video=True,
+               can_subscribe=True, ttl=None):
     """A token that lets [identity] join [room] only. Voice calls can't
     publish a camera at all: the SFU enforces it, not just the app."""
     _require_config()
@@ -66,7 +67,7 @@ def room_token(*, room, identity, name='', metadata=None, can_publish_video=True
         'room': room,
         'roomJoin': True,
         'canPublish': True,
-        'canSubscribe': True,
+        'canSubscribe': bool(can_subscribe),
         'canPublishData': True,
         'canPublishSources': sources,
         'canUpdateOwnMetadata': False,
@@ -107,13 +108,19 @@ def _room_service(method, body, room=None):
     for a 404, or None on any other failure. Never raises: callers run it
     after commit, and a failed admin call must not undo what the database
     already says."""
+    return _twirp('livekit.RoomService', method, body, _admin_token(room))
+
+
+def _twirp(service, method, body, token):
+    """POST [body] to LiveKit's Twirp API. NOT_FOUND for a 404, None on any
+    other failure, else the decoded reply. Never raises."""
     if not is_configured():
         return None
     req = urllib.request.Request(
-        f'{api_url()}/twirp/livekit.RoomService/{method}',
+        f'{api_url()}/twirp/{service}/{method}',
         data=json.dumps(body).encode(),
         headers={
-            'Authorization': f'Bearer {_admin_token(room)}',
+            'Authorization': f'Bearer {token}',
             'Content-Type': 'application/json',
         },
         method='POST',
@@ -161,6 +168,66 @@ def get_participant(room, identity):
 def delete_room(room):
     """End the room's media for everyone still in it."""
     return _room_service('DeleteRoom', {'room': room}, room)
+
+
+# --- Egress (call recording) --------------------------------------------------
+# Docs: https://docs.livekit.io/home/egress/room-composite/
+#
+# A RoomComposite egress joins the room as a hidden participant, mixes
+# everyone's audio (and, for video, lays their cameras out in a grid) and
+# uploads one file straight to our S3-compatible bucket. Django never
+# handles the media; LiveKit reports the result in an `egress_ended` webhook.
+
+def _egress_token():
+    return _sign({'video': {'roomRecord': True}}, 60)
+
+
+def start_room_recording(room, *, filepath, s3, audio_only=True, layout='grid'):
+    """Start recording [room] into one MP4 (AAC audio; H.264 video unless
+    [audio_only]) uploaded to [filepath] in the bucket [s3] describes.
+
+    Returns LiveKit's EgressInfo dict, or None when it couldn't be started.
+    """
+    body = {
+        'room_name': room,
+        'layout': layout,
+        'audio_only': bool(audio_only),
+        'file_outputs': [{
+            'file_type': 'MP4',
+            'filepath': filepath,
+            'disable_manifest': True,
+            's3': s3,
+        }],
+    }
+    reply = _twirp('livekit.Egress', 'StartRoomCompositeEgress', body, _egress_token())
+    return reply if isinstance(reply, dict) and egress_field(reply, 'egress_id') else None
+
+
+def stop_recording(egress_id):
+    """Stop egress [egress_id]: the file is finalized and uploaded, then
+    `egress_ended` arrives. NOT_FOUND if it's already over."""
+    return _twirp('livekit.Egress', 'StopEgress', {'egress_id': egress_id}, _egress_token())
+
+
+def get_recording(egress_id):
+    """EgressInfo for [egress_id], or None when LiveKit couldn't be asked or
+    doesn't know it."""
+    reply = _twirp('livekit.Egress', 'ListEgress', {'egress_id': egress_id}, _egress_token())
+    if not isinstance(reply, dict):
+        return None
+    items = reply.get('items') or []
+    return items[0] if items and isinstance(items[0], dict) else None
+
+
+def egress_field(info, name):
+    """[name] (snake_case) from an EgressInfo, which arrives camelCase in
+    webhooks and either way from the API."""
+    if not isinstance(info, dict):
+        return None
+    if name in info:
+        return info[name]
+    head, *rest = name.split('_')
+    return info.get(head + ''.join(w.capitalize() for w in rest))
 
 
 def verify_webhook(body, auth_header):

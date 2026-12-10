@@ -3530,6 +3530,106 @@ class ChatActiveCallView(APIView):
         return Response({'call': CallSerializer(call, context={'request': request}).data})
 
 
+def _recording_error(exc):
+    return Response({'detail': exc.detail, 'code': exc.code}, status=exc.status)
+
+
+class CallRecordingStartView(APIView):
+    """`POST calls/<id>/recording/start/` — record the call (anyone in it,
+    once connected). Everyone in the call gets `call_recording_started`.
+    Returns the call (with `recording`); for a 1:1 call also
+    `recording_room` ({url, room, token, …}): the LiveKit room this phone
+    sends its media into while the call is recorded."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        from . import call_recordings
+        from .call_recordings import RecordingError
+
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        try:
+            _rec, started = call_recordings.start(call, request.user)
+            room = None if call.is_group else call_recordings.token_for(call, request.user)
+        except RecordingError as exc:
+            return _recording_error(exc)
+        call.refresh_from_db()
+        data = CallSerializer(call, context={'request': request}).data
+        return Response(
+            {**data, 'recording_room': room},
+            status=status.HTTP_201_CREATED if started else status.HTTP_200_OK,
+        )
+
+
+class CallRecordingStopView(APIView):
+    """`POST calls/<id>/recording/stop/` — stop recording (anyone in the
+    call). The file reaches the chat once LiveKit has uploaded it."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        from . import call_recordings
+        from .call_recordings import RecordingError
+
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        try:
+            call_recordings.stop(call, request.user)
+        except RecordingError as exc:
+            return _recording_error(exc)
+        call.refresh_from_db()
+        return _call_response(call, request)
+
+
+class CallRecordingTokenView(APIView):
+    """`POST calls/<id>/recording/token/` — for a 1:1 call being recorded:
+    LiveKit details to send this phone's media into the recording room
+    (the other side calls it on `call_recording_started`)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        from . import call_recordings
+        from .call_recordings import RecordingError
+
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        try:
+            return Response(call_recordings.token_for(call, request.user))
+        except RecordingError as exc:
+            return _recording_error(exc)
+
+
+class CallHandView(APIView):
+    """`POST calls/<id>/hand/` {"raised": true|false} — raise or lower your
+    hand in a group call. Returns the call; everyone else gets
+    `hand_raised` / `hand_lowered`."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        raised = request.data.get('raised')
+        if not isinstance(raised, bool):
+            return Response({'detail': 'raised must be true or false.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            call = group_calls.set_hand_raised(call, request.user, raised)
+        except GroupCallError as exc:
+            return _group_error(request, exc)
+        return _call_response(
+            Call.objects.select_related('conversation', 'caller', 'callee')
+            .prefetch_related('participants__user').get(id=call.id),
+            request,
+        )
+
+
 class LiveKitWebhookView(APIView):
     """`POST calls/livekit/webhook/` — LiveKit's participant / room events.
     Authenticated by LiveKit's signature over the body, not by a user."""

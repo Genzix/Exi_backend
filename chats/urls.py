@@ -84,6 +84,10 @@ from .views import (
     CallInviteView,
     ChatActiveCallView,
     LiveKitWebhookView,
+    CallRecordingStartView,
+    CallRecordingStopView,
+    CallRecordingTokenView,
+    CallHandView,
     IceServersView,
     NotificationListView,
     NotificationBadgeView,
@@ -302,6 +306,11 @@ urlpatterns = [
     path("calls/<uuid:call_id>/heartbeat/", CallHeartbeatView.as_view()),
     path("calls/<uuid:call_id>/ringing/", CallRingingView.as_view()),
     path("calls/<uuid:call_id>/push-action/", CallPushActionView.as_view()),
+    # Recording (LiveKit Egress, 1:1 and group) and raise hand (group)
+    path("calls/<uuid:call_id>/recording/start/", CallRecordingStartView.as_view()),
+    path("calls/<uuid:call_id>/recording/stop/", CallRecordingStopView.as_view()),
+    path("calls/<uuid:call_id>/recording/token/", CallRecordingTokenView.as_view()),
+    path("calls/<uuid:call_id>/hand/", CallHandView.as_view()),
     # Group calls (LiveKit)
     path("calls/<uuid:call_id>/join/", JoinCallView.as_view()),
     path("calls/<uuid:call_id>/token/", CallTokenView.as_view()),

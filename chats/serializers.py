@@ -1332,6 +1332,8 @@ class CallSerializer(serializers.ModelSerializer):
     participants = serializers.SerializerMethodField()
     group_name = serializers.SerializerMethodField()
     max_participants = serializers.SerializerMethodField()
+    recording = serializers.SerializerMethodField()
+    can_record = serializers.SerializerMethodField()
 
     class Meta:
         model = Call
@@ -1341,6 +1343,7 @@ class CallSerializer(serializers.ModelSerializer):
             'ended_at', 'duration_seconds', 'signaling_url',
             'is_silenced', 'video_quality', 'low_data_mode',
             'is_group', 'group_name', 'participants', 'max_participants',
+            'recording', 'can_record',
         ]
         read_only_fields = fields
 
@@ -1372,6 +1375,7 @@ class CallSerializer(serializers.ModelSerializer):
                 'joined_at': p.joined_at,
                 'left_at': p.left_at,
                 'seconds_in_call': p.seconds_in_call,
+                'hand_raised_at': p.hand_raised_at,
             }
             for p in sorted(rows, key=lambda p: (p.state != 'joined', p.invited_at))
         ]
@@ -1387,6 +1391,20 @@ class CallSerializer(serializers.ModelSerializer):
             return 2
         from .group_calls import max_participants
         return max_participants(obj.call_type)
+
+    def get_recording(self, obj):
+        """The recording running now ({id, state, started_by_id, …}), or
+        null. Every screen in the call shows it: nobody is recorded unaware."""
+        if obj.is_terminal:
+            return None
+        from .call_recordings import live_recording, payload
+        return payload(live_recording(obj))
+
+    def get_can_record(self, obj):
+        """Whether this server can record calls at all (LiveKit Egress +
+        cloud storage), so the app can grey out Record instead of failing."""
+        from .call_recordings import is_available
+        return is_available()
 
     def get_signaling_url(self, obj):
         # Group calls signal through LiveKit, not ws/calls/<id>/.
