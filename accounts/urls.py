@@ -2,6 +2,12 @@ from django.urls import path
 # pyrefly: ignore[missing-import]
 
 from chats.status_replies import StatusReplyView
+from .ready_to_send import (
+    ReadyToSendDetailView,
+    ReadyToSendFileView,
+    ReadyToSendListView,
+    ReadyToSendReorderView,
+)
 from .views import (
     # Auth & Profile
     ForgotPasswordView,
@@ -429,6 +435,10 @@ urlpatterns = [
     path("business/products/<str:product_id>/", BusinessProductDetailView.as_view()),
     path("business/offers/", BusinessOffersView.as_view()),
     path("business/customer-chat/", BusinessCustomerChatView.as_view()),
+    path("business/ready-to-send/", ReadyToSendListView.as_view()),
+    path("business/ready-to-send/reorder/", ReadyToSendReorderView.as_view()),
+    path("business/ready-to-send/<str:item_id>/", ReadyToSendDetailView.as_view()),
+    path("business/ready-to-send/<str:item_id>/file/", ReadyToSendFileView.as_view()),
 
     # Help Center
     path("help/", HelpCenterView.as_view()),
