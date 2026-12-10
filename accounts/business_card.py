@@ -1,0 +1,220 @@
+"""
+What a business shows on its public card, and the rules that enforce it.
+
+A business owner chooses which of their details appear on the card other
+people see (``card_display`` in the ``business`` preferences section). The
+choice is enforced here, on the server, so every endpoint that hands a
+business to someone else — the public profile, a scanned QR code, search,
+a recommendation card — redacts the same fields the same way. The owner
+always sees everything (``viewer_is_owner``).
+"""
+
+from django.conf import settings
+
+# ---------------------------------------------------------------------------
+# Card display preferences
+# ---------------------------------------------------------------------------
+
+LOCATION_FULL = "full"
+LOCATION_CITY = "city"
+LOCATION_HIDDEN = "hidden"
+LOCATION_CHOICES = (LOCATION_FULL, LOCATION_CITY, LOCATION_HIDDEN)
+
+#: Sensible defaults for a business: findable and callable, but the owner's
+#: own name and the business email stay private until switched on.
+CARD_DISPLAY_DEFAULTS = {
+    "show_category": True,
+    "show_description": True,
+    "show_hours": True,
+    "show_phone": True,
+    "show_email": False,
+    "show_website": True,
+    "show_owner": False,
+    "location": LOCATION_CITY,
+}
+
+_BOOL_KEYS = tuple(k for k, v in CARD_DISPLAY_DEFAULTS.items() if isinstance(v, bool))
+
+
+def _as_bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
+def normalize_card_display(raw, base=None):
+    """
+    A complete, valid ``card_display`` dict.
+
+    ``raw`` may be partial (a PATCH) — keys it leaves out keep their value
+    from ``base`` (the stored settings), then the defaults. Unknown keys are
+    dropped and bad values fall back, so a malformed client can never store
+    something the redaction below doesn't understand.
+    """
+    merged = dict(CARD_DISPLAY_DEFAULTS)
+    if isinstance(base, dict):
+        merged.update({k: v for k, v in base.items() if k in CARD_DISPLAY_DEFAULTS})
+    if isinstance(raw, dict):
+        merged.update({k: v for k, v in raw.items() if k in CARD_DISPLAY_DEFAULTS})
+
+    out = {k: _as_bool(merged.get(k), CARD_DISPLAY_DEFAULTS[k]) for k in _BOOL_KEYS}
+    location = str(merged.get("location") or "").strip().lower()
+    out["location"] = location if location in LOCATION_CHOICES else CARD_DISPLAY_DEFAULTS["location"]
+    return out
+
+
+def card_display_of(prefs):
+    return normalize_card_display(None, base=(prefs or {}).get("card_display"))
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+VERIFICATION_NOT_SUBMITTED = "not_submitted"
+VERIFICATION_UNDER_REVIEW = "under_review"
+VERIFICATION_VERIFIED = "verified"
+VERIFICATION_REJECTED = "rejected"
+
+
+def auto_verify_enabled():
+    """
+    Whether a complete submission is verified straight away.
+
+    Format checks (PAN, GSTIN, GSTIN-contains-PAN, PIN, proof on file) have
+    already passed by the time this is asked; what auto-verification skips
+    is a person (or a registry lookup) looking at the proof document. Off by
+    default: a staff member approves through
+    ``POST /api/business/<user_id>/verification/``.
+    """
+    return bool(getattr(settings, "BUSINESS_AUTO_VERIFY", False))
+
+
+def verification_status_of(prefs):
+    prefs = prefs or {}
+    onboarding = prefs.get("onboarding") or {}
+    status_val = onboarding.get("verification_status")
+    if status_val:
+        return status_val
+    # Accounts created before step-wise onboarding carry only ``verified``.
+    if prefs.get("verified") is True:
+        return VERIFICATION_VERIFIED
+    return VERIFICATION_NOT_SUBMITTED
+
+
+def is_verified(prefs):
+    """
+    Whether to show the verified seal.
+
+    A business that went through step-wise onboarding is verified only once
+    approved. One set up through the old one-call ``business/setup/`` has no
+    onboarding record; it keeps the ``verified`` flag it always had.
+    """
+    prefs = prefs or {}
+    onboarding = prefs.get("onboarding") or {}
+    if onboarding.get("verification_status"):
+        return onboarding["verification_status"] == VERIFICATION_VERIFIED
+    return bool(prefs.get("verified", True))
+
+
+# ---------------------------------------------------------------------------
+# Public fields
+# ---------------------------------------------------------------------------
+
+
+def logo_url(request, user, prefs):
+    """The business logo; the owner's photo when no logo was uploaded."""
+    from .views import _build_media_url  # local: views imports this module
+
+    prefs = prefs or {}
+    path = prefs.get("logo_path") or ((prefs.get("onboarding") or {}).get("details") or {}).get("logo_path")
+    if path:
+        return _build_media_url(request, path)
+    photo = getattr(user, "profile_photo", None)
+    if photo:
+        try:
+            return request.build_absolute_uri(photo.url) if request else photo.url
+        except Exception:
+            return None
+    return None
+
+
+def description_of(user, prefs):
+    prefs = prefs or {}
+    desc = prefs.get("description")
+    if not desc:
+        desc = ((prefs.get("onboarding") or {}).get("details") or {}).get("short_description")
+    return desc or getattr(user, "bio", "") or ""
+
+
+def _location_line(prefs):
+    city = (prefs.get("city") or "").strip()
+    state = (prefs.get("state") or "").strip()
+    return ", ".join(p for p in (city, state) if p)
+
+
+def public_business_fields(request, user, prefs, viewer_is_owner=False):
+    """
+    The contact and location fields of a business as the card allows them.
+
+    Returns keys every public payload shares. A hidden field is returned
+    empty (never missing), so clients that read it keep working and simply
+    show nothing. ``card_display`` is echoed so a client can tell "hidden"
+    from "not filled in".
+    """
+    prefs = prefs or {}
+    display = card_display_of(prefs)
+    show_all = bool(viewer_is_owner)
+
+    def allowed(key):
+        return show_all or display[key]
+
+    online_only = bool(prefs.get("online_only"))
+    full_address = getattr(user, "business_address", "") or ""
+    location = LOCATION_FULL if show_all else display["location"]
+    if location == LOCATION_FULL:
+        address = full_address
+        pin_code = prefs.get("pin_code") or ""
+    elif location == LOCATION_CITY:
+        address = _location_line(prefs) or ("Online" if online_only else "")
+        pin_code = ""
+    else:
+        address = ""
+        pin_code = ""
+
+    phone = prefs.get("business_phone") or ""
+    categories = prefs.get("categories") or ["General"]
+    owner = ((prefs.get("onboarding") or {}).get("verification") or {}).get("owner_name") or ""
+
+    return {
+        "category": (categories[0] if categories else "General") if allowed("show_category") else "",
+        "categories": categories if allowed("show_category") else [],
+        "bio": description_of(user, prefs) if allowed("show_description") else "",
+        "description": description_of(user, prefs) if allowed("show_description") else "",
+        "business_address": address,
+        "address": address,
+        "city": (prefs.get("city") or "") if location != LOCATION_HIDDEN else "",
+        "state": (prefs.get("state") or "") if location != LOCATION_HIDDEN else "",
+        "pin_code": pin_code,
+        "online_only": online_only,
+        "business_website": (getattr(user, "business_website", "") or "") if allowed("show_website") else "",
+        "website": (getattr(user, "business_website", "") or "") if allowed("show_website") else "",
+        "phone": phone if allowed("show_phone") else "",
+        "business_phone": phone if allowed("show_phone") else "",
+        "business_email": (prefs.get("business_email") or "") if allowed("show_email") else "",
+        "owner_name": owner if allowed("show_owner") else "",
+        "show_hours": allowed("show_hours"),
+        "avatar_url": logo_url(request, user, prefs),
+        "logo_url": logo_url(request, user, prefs),
+        "verification_status": verification_status_of(prefs),
+        "is_verified": is_verified(prefs),
+        "card_display": display,
+    }

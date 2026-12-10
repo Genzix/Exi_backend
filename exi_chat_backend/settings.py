@@ -44,6 +44,11 @@ DEBUG = os.environ.get('DJANGO_DEBUG', 'False').lower() in ('true', '1', 'yes')
 # Set RETURN_DEBUG_OTP=False in production once real SMS/Email delivery is active.
 RETURN_DEBUG_OTP = os.environ.get('RETURN_DEBUG_OTP', 'True').lower() in ('true', '1', 'yes')
 
+# Verify a business the moment a complete application passes the format
+# checks (PAN, GSTIN-matches-PAN, PIN, proof on file). Off: staff approve
+# each one through POST /api/business/<user_id>/verification/.
+BUSINESS_AUTO_VERIFY = os.environ.get('BUSINESS_AUTO_VERIFY', 'False').lower() in ('true', '1', 'yes')
+
 ALLOWED_HOSTS = ['exi.genzix.space', 'exi.app', 'www.exi.app', '103.178.160.171', 'localhost', '127.0.0.1']
 
 

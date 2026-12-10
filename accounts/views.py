@@ -1353,6 +1353,7 @@ from .user_preferences import (
     get_section_preferences,
     get_storage_usage,
     get_user_preferences,
+    replace_section_preferences,
     update_section_preferences,
     update_user_preferences,
 )
@@ -1360,6 +1361,7 @@ from .utils import (
     are_contacts,
     get_or_create_privacy_settings,
 )
+from . import business_card
 
 
 # ==========================================
@@ -3866,25 +3868,25 @@ class NearbyBusinessesView(APIView):
 
             share_ident = biz.exi_id or str(biz.id)
             share_url = request.build_absolute_uri(f"/biz/{share_ident}")
-            photo_url = request.build_absolute_uri(biz.profile_photo.url) if biz.profile_photo else None
+            card = business_card.public_business_fields(
+                request, biz, biz_prefs, viewer_is_owner=biz.id == request.user.id
+            )
 
             businesses.append({
                 "user_id": biz.id,
                 "business_id": biz.id,
                 "exi_id": biz.exi_id,
                 "business_name": biz.business_name,
-                "display_name": biz.display_name or biz.business_name,
+                "display_name": biz.business_name or biz.display_name,
+                **card,
+                # Search matched on the category, so it is always shown here.
                 "category": categories[0] if categories else "General",
                 "categories": categories,
-                "bio": biz.bio,
-                "business_address": biz.business_address,
-                "business_website": biz.business_website,
-                "profile_photo": photo_url,
-                "avatar_url": photo_url,
+                "profile_photo": card["logo_url"],
                 "rating": biz_prefs.get("rating", 4.9),
                 "review_count": biz_prefs.get("review_count", 0),
                 "recommendation_count": biz_prefs.get("recommendation_count", 0),
-                "is_verified": biz_prefs.get("verified", True),
+                "is_verified": business_card.is_verified(biz_prefs),
                 "profile_url": f"/api/business/{share_ident}/public/",
                 "recommend_url": f"/api/business/{biz.id}/recommend/",
                 "enquire_url": f"/api/business/{share_ident}/enquire/",
@@ -3962,75 +3964,159 @@ class AIRecommendationsView(APIView):
 
 class BusinessProfileView(APIView):
     """
-    GET  /api/business/profile/  — Get business profile
-    PATCH /api/business/profile/ — Update business profile
-    POST /api/business/setup/    — Set up as business account
+    GET    /api/business/profile/ — the owner's full business record
+    PATCH  /api/business/profile/ — change details or ``card_display``
+    DELETE /api/business/profile/ — close the business account
+
+    GET is everything the owner's app needs to rebuild the business on a new
+    device: every onboarding field, the logo and proof URLs, verification
+    state, and what the public card shows (``card_display``).
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        user = request.user
-        prefs = get_section_preferences(user.id, "business")
-        return Response({
-            "is_business": user.is_business,
-            "business_name": user.business_name,
-            "business_address": user.business_address,
-            "business_website": user.business_website,
-            "bio": user.bio,
-            "display_name": user.display_name,
-            "profile_photo": request.build_absolute_uri(user.profile_photo.url) if user.profile_photo else None,
-            "exi_id": user.exi_id,
-            "categories": prefs.get("categories", []),
-            "working_hours": prefs.get("working_hours", {}),
-            "open_24_7": prefs.get("open_24_7", False),
-            "business_type": prefs.get("business_type", ""),
-            "business_phone": prefs.get("business_phone", ""),
-            "business_email": prefs.get("business_email", ""),
-            "pin_code": prefs.get("pin_code", ""),
-            "social_links": prefs.get("social_links", {}),
-            "onboarding_status": (prefs.get("onboarding") or {}).get("status", "not_started"),
-            "verification_status": (prefs.get("onboarding") or {}).get("verification_status", "not_submitted"),
-            "verified": prefs.get("verified", False),
-            "rating": prefs.get("rating", None),
-            "review_count": prefs.get("review_count", 0),
-        })
+        return Response(_owner_business_payload(request, request.user))
 
     def patch(self, request):
         user = request.user
+        data = request.data
         update_fields = []
 
-        if "business_name" in request.data:
-            user.business_name = (request.data["business_name"] or "")[:100]
+        if "business_name" in data:
+            name = str(data["business_name"] or "").strip()
+            if len(name) < 2:
+                return Response(
+                    {"business_name": ["Business name must be at least 2 characters."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            user.business_name = name[:100]
             update_fields.append("business_name")
-        if "business_address" in request.data:
-            user.business_address = (request.data["business_address"] or "")[:255]
+        if "business_address" in data:
+            user.business_address = str(data["business_address"] or "")[:255]
             update_fields.append("business_address")
-        if "business_website" in request.data:
-            user.business_website = (request.data["business_website"] or "")[:200]
+        if "business_website" in data:
+            user.business_website = str(data["business_website"] or "")[:200]
             update_fields.append("business_website")
-        if "bio" in request.data:
-            user.bio = (request.data["bio"] or "")[:160]
-            update_fields.append("bio")
-        if "display_name" in request.data:
-            user.display_name = (request.data["display_name"] or "")[:50]
+        if "display_name" in data:
+            user.display_name = str(data["display_name"] or "")[:50]
             update_fields.append("display_name")
 
         if update_fields:
             user.save(update_fields=update_fields)
 
-        # Extended prefs
-        prefs = get_section_preferences(user.id, "business")
-        if "categories" in request.data:
-            prefs["categories"] = [str(c)[:50] for c in (request.data["categories"] or [])][:10]
-        if "working_hours" in request.data and isinstance(request.data["working_hours"], dict):
-            prefs["working_hours"] = request.data["working_hours"]
-        if "social_links" in request.data and isinstance(request.data["social_links"], dict):
-            prefs["social_links"] = request.data["social_links"]
+        prefs = get_section_preferences(user.id, "business") or {}
+        if "categories" in data:
+            raw = data["categories"]
+            if isinstance(raw, str):
+                raw = [c for c in raw.split(",")]
+            if isinstance(raw, (list, tuple)):
+                prefs["categories"] = [str(c).strip()[:50] for c in raw if str(c).strip()][:10]
+        if "description" in data:
+            prefs["description"] = str(data["description"] or "").strip()[:300]
+        if "working_hours" in data and isinstance(data["working_hours"], dict):
+            prefs["working_hours"] = data["working_hours"]
+        if "social_links" in data and isinstance(data["social_links"], dict):
+            prefs["social_links"] = data["social_links"]
+        if "card_display" in data:
+            if not isinstance(data["card_display"], dict):
+                return Response(
+                    {"card_display": ["Expected an object of display settings."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            prefs["card_display"] = business_card.normalize_card_display(
+                data["card_display"], base=prefs.get("card_display")
+            )
         update_section_preferences(user.id, "business", prefs)
 
-        return Response({"detail": "Business profile updated."})
+        return Response({
+            "detail": "Business profile updated.",
+            **_owner_business_payload(request, user),
+        })
 
     put = patch
+
+    def delete(self, request):
+        """Closes the business: the account is personal again everywhere."""
+        user = request.user
+        prefs = get_section_preferences(user.id, "business") or {}
+        onboarding = prefs.get("onboarding") or {}
+        stored_files = [
+            prefs.get("logo_path"),
+            (onboarding.get("details") or {}).get("logo_path"),
+            (onboarding.get("verification") or {}).get("proof_document_path"),
+        ]
+        for path in {p for p in stored_files if p}:
+            try:
+                default_storage.delete(path)
+            except Exception:
+                pass
+
+        user.is_business = False
+        user.business_name = ""
+        user.business_address = ""
+        user.business_website = ""
+        user.save(update_fields=["is_business", "business_name", "business_address", "business_website"])
+        replace_section_preferences(user.id, "business", {})
+        return Response({"detail": "Business account closed.", "is_business": False})
+
+
+def _owner_business_payload(request, user):
+    """The owner's own view of their business: every field, nothing hidden."""
+    prefs = get_section_preferences(user.id, "business") or {}
+    state = _get_onboarding_state(user)
+    details = state["details"]
+    contact = state["contact_location"]
+    hours = state["business_hours"]
+    verification = state["verification"]
+    proof_path = verification.get("proof_document_path")
+    categories = prefs.get("categories") or details.get("categories") or []
+    activated_at = prefs.get("activated_at") or state.get("submitted_at")
+
+    return {
+        "is_business": user.is_business,
+        "business_id": user.id,
+        "exi_id": user.exi_id,
+        "business_name": user.business_name or details.get("business_name", ""),
+        "display_name": user.display_name,
+        "business_address": user.business_address,
+        "business_website": user.business_website or contact.get("business_website", ""),
+        "description": business_card.description_of(user, prefs),
+        "category": categories[0] if categories else "",
+        "categories": categories,
+        "logo_url": business_card.logo_url(request, user, prefs) if (
+            prefs.get("logo_path") or details.get("logo_path")
+        ) else None,
+        "business_phone": prefs.get("business_phone") or contact.get("business_phone", ""),
+        "business_email": prefs.get("business_email") or contact.get("business_email", ""),
+        "shop_address": contact.get("shop_address", ""),
+        "city": prefs.get("city") or contact.get("city", ""),
+        "state": prefs.get("state") or contact.get("state", ""),
+        "pin_code": prefs.get("pin_code") or contact.get("pin_code", ""),
+        "online_only": bool(prefs.get("online_only", contact.get("online_only", False))),
+        "open_24_7": bool(hours.get("open_24_7", prefs.get("open_24_7", False))),
+        "open_days": hours.get("open_days", []),
+        "open_at": hours.get("open_at", ""),
+        "closes_at": hours.get("closes_at", ""),
+        "working_hours": prefs.get("working_hours") or hours.get("working_hours", {}),
+        "business_type": verification.get("business_type") or prefs.get("business_type", ""),
+        "owner_name": verification.get("owner_name", ""),
+        "pan": verification.get("pan", ""),
+        "pan_masked": _mask_pan(verification.get("pan", "")),
+        "gstin": verification.get("gstin", ""),
+        "proof_type": verification.get("proof_type", ""),
+        "proof_document_url": _build_media_url(request, proof_path) if proof_path else None,
+        "onboarding_status": state["status"],
+        "verification_status": business_card.verification_status_of(prefs),
+        "verification_note": prefs.get("verification_note", ""),
+        "verified": business_card.is_verified(prefs) if user.is_business else False,
+        "submitted_at": state.get("submitted_at"),
+        "activated_at": activated_at,
+        "card_display": business_card.card_display_of(prefs),
+        "social_links": prefs.get("social_links", {}),
+        "rating": prefs.get("rating"),
+        "review_count": prefs.get("review_count", 0),
+        "share_url": request.build_absolute_uri(f"/biz/{user.exi_id or user.id}/"),
+    }
 
 
 class BusinessSetupView(APIView):
@@ -4373,12 +4459,8 @@ class BusinessRecommendView(APIView):
 
         update_section_preferences(biz_user.id, "business", biz_prefs)
 
-        avatar_url = ""
-        if biz_user and getattr(biz_user, "profile_photo", None):
-            try:
-                avatar_url = request.build_absolute_uri(biz_user.profile_photo.url)
-            except Exception:
-                pass
+        card = business_card.public_business_fields(request, biz_user, biz_prefs)
+        avatar_url = card["logo_url"] or ""
 
         categories = biz_prefs.get("categories", ["General"])
         biz_name = biz_user.business_name or biz_user.username
@@ -4395,13 +4477,13 @@ class BusinessRecommendView(APIView):
             "display_name": biz_user.display_name or biz_name,
             "category": categories[0] if categories else "General",
             "categories": categories,
-            "address": biz_user.business_address,
-            "website": biz_user.business_website,
-            "bio": biz_user.bio,
+            "address": card["business_address"],
+            "website": card["business_website"],
+            "bio": card["description"],
             "rating": biz_prefs.get("rating", 4.9),
             "review_count": biz_prefs.get("review_count", 0),
             "recommendation_count": biz_prefs.get("recommendation_count", 1),
-            "is_verified": biz_prefs.get("verified", True),
+            "is_verified": business_card.is_verified(biz_prefs),
             "avatar_url": avatar_url,
             "note": note,
             "personal_message": note,
@@ -4560,23 +4642,22 @@ class PublicBusinessProfileView(APIView):
         if not biz_user:
             biz_user = User.objects.filter(username=ident).first()
 
-        if not biz_user:
+        # A personal account (or a closed business) has no business profile.
+        if not biz_user or not biz_user.is_business:
             return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
 
         biz_prefs = get_section_preferences(biz_user.id, "business") or {}
+        is_owner = bool(request.user and request.user.is_authenticated and request.user.id == biz_user.id)
+        card = business_card.public_business_fields(request, biz_user, biz_prefs, viewer_is_owner=is_owner)
         categories = biz_prefs.get("categories", ["General"])
         opening_status = _calculate_opening_status(biz_prefs.get("working_hours", {}))
         endorsements = biz_prefs.get("endorsements", [])
         rec_count = biz_prefs.get("recommendation_count", len(endorsements))
         review_count = biz_prefs.get("review_count", 0)
         rating = biz_prefs.get("rating", 4.9)
+        verified = business_card.is_verified(biz_prefs)
 
-        avatar_url = ""
-        if getattr(biz_user, "profile_photo", None):
-            try:
-                avatar_url = request.build_absolute_uri(biz_user.profile_photo.url)
-            except Exception:
-                pass
+        avatar_url = card["logo_url"] or ""
 
         share_ident = biz_user.exi_id or str(biz_user.id)
         share_url = request.build_absolute_uri(f"/biz/{share_ident}")
@@ -4589,7 +4670,7 @@ class PublicBusinessProfileView(APIView):
             "recent_endorsements": endorsements[:5],
             "badges": [
                 b for b in [
-                    "Verified EXI Business" if biz_prefs.get("verified", True) else None,
+                    "Verified EXI Business" if verified else None,
                     "Top Recommended" if rec_count > 0 else None,
                     "Fast Responder",
                 ] if b
@@ -4600,26 +4681,17 @@ class PublicBusinessProfileView(APIView):
             "business_id": biz_user.id,
             "exi_id": biz_user.exi_id,
             "business_name": biz_user.business_name or biz_user.username,
-            "display_name": biz_user.display_name or biz_user.business_name or biz_user.username,
-            "category": categories[0] if categories else "General",
-            "categories": categories,
-            "bio": biz_user.bio,
-            "business_address": biz_user.business_address,
-            "business_website": biz_user.business_website,
-            "phone": biz_prefs.get("business_phone") or biz_user.phone,
-            "business_phone": biz_prefs.get("business_phone") or biz_user.phone,
-            "business_email": biz_prefs.get("business_email") or "",
-            "pin_code": biz_prefs.get("pin_code") or "",
+            "display_name": biz_user.business_name or biz_user.display_name or biz_user.username,
+            **card,
             "business_type": biz_prefs.get("business_type") or "",
-            "open_24_7": biz_prefs.get("open_24_7", False),
-            "avatar_url": avatar_url,
-            "is_verified": biz_prefs.get("verified", True),
-            "opening_status": opening_status,
+            "open_24_7": biz_prefs.get("open_24_7", False) if card["show_hours"] else False,
+            "is_verified": verified,
+            "opening_status": opening_status if card["show_hours"] else None,
             "rating": rating,
             "review_count": review_count,
             "recommendation_count": rec_count,
             "social_proof": social_proof,
-            "working_hours": biz_prefs.get("working_hours", {}),
+            "working_hours": biz_prefs.get("working_hours", {}) if card["show_hours"] else {},
             "social_links": biz_prefs.get("social_links", {}),
             "catalog": biz_prefs.get("products", []),
             "offers": biz_prefs.get("offers", []),
@@ -5774,22 +5846,19 @@ class UserQRCodeView(APIView):
             rec_count = biz_prefs.get("recommendation_count", len(endorsements))
             review_count = biz_prefs.get("review_count", 0)
 
-            avatar_url = request.build_absolute_uri(target.profile_photo.url) if target.profile_photo else None
+            card = business_card.public_business_fields(
+                request, target, biz_prefs, viewer_is_owner=target.id == request.user.id
+            )
+            verified = business_card.is_verified(biz_prefs)
 
             biz_data = {
                 "business_id": target.id,
                 "exi_id": target.exi_id,
                 "business_name": target.business_name or target.username,
-                "display_name": target.display_name or target.business_name or target.username,
-                "category": categories[0] if categories else "General",
-                "categories": categories,
-                "bio": target.bio,
-                "business_address": target.business_address,
-                "business_website": target.business_website,
-                "phone": target.phone,
-                "avatar_url": avatar_url,
-                "is_verified": biz_prefs.get("verified", True),
-                "opening_status": opening_status,
+                "display_name": target.business_name or target.display_name or target.username,
+                **card,
+                "is_verified": verified,
+                "opening_status": opening_status if card["show_hours"] else None,
                 "rating": rating,
                 "review_count": review_count,
                 "recommendation_count": rec_count,
@@ -5801,7 +5870,7 @@ class UserQRCodeView(APIView):
                     "recent_endorsements": endorsements[:3],
                     "badges": [
                         b for b in [
-                            "Verified EXI Business" if biz_prefs.get("verified", True) else None,
+                            "Verified EXI Business" if verified else None,
                             "Top Recommended" if rec_count > 0 else None,
                             "Fast Responder",
                         ] if b
@@ -6759,6 +6828,9 @@ PROOF_TYPES = (
 )
 
 _BUSINESS_TYPE_KEYS = {k for k, _ in BUSINESS_TYPES}
+# Registered firms and companies trade under a GSTIN; a sole proprietor,
+# freelancer or unregistered seller may not have one yet.
+GSTIN_REQUIRED_TYPES = {"partnership", "llp", "private_limited", "public_limited", "opc"}
 _PROOF_TYPE_KEYS = {k for k, _ in PROOF_TYPES}
 _PROOF_TYPE_LABELS = dict(PROOF_TYPES)
 _BUSINESS_TYPE_LABELS = dict(BUSINESS_TYPES)
@@ -7078,19 +7150,30 @@ class BusinessDetailsStepView(APIView):
             )
             if err:
                 return Response({"logo": [err]}, status=status.HTTP_400_BAD_REQUEST)
+            old_logo = logo_path
             logo_path = saved_path
             logo_url = _build_media_url(request, saved_path)
-            user.profile_photo = saved_path
-        elif "logo_url" in data and data.get("logo_url"):
-            logo_url = str(data["logo_url"]).strip()[:500]
+            # The replaced logo is no longer referenced anywhere.
+            if old_logo and old_logo != saved_path:
+                try:
+                    default_storage.delete(old_logo)
+                except Exception:
+                    pass
+        elif _parse_bool(data.get("remove_logo"), default=False):
+            if logo_path:
+                try:
+                    default_storage.delete(logo_path)
+                except Exception:
+                    pass
+            logo_path = ""
+            logo_url = None
 
+        # The logo and description belong to the business. The owner's
+        # personal photo and About stay theirs: they come back unchanged if
+        # the business is ever closed, and the personal card never shows
+        # business copy.
         user.business_name = business_name
-        if short_description:
-            user.bio = short_description[:160]
-        update_fields = ["business_name", "bio"]
-        if logo_file:
-            update_fields.append("profile_photo")
-        user.save(update_fields=update_fields)
+        user.save(update_fields=["business_name"])
 
         state["details"] = {
             "business_name": business_name,
@@ -7107,7 +7190,11 @@ class BusinessDetailsStepView(APIView):
         _save_onboarding_state(
             user,
             state,
-            extra_business_prefs={"categories": categories},
+            extra_business_prefs={
+                "categories": categories,
+                "description": short_description,
+                "logo_path": logo_path,
+            },
         )
         formatted = _format_onboarding_response(user, state, request=request)
         return Response({
@@ -7180,47 +7267,70 @@ class BusinessContactLocationStepView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        raw_address = (
-            data.get("shop_address")
-            if "shop_address" in data
-            else data.get("address")
-            if "address" in data
-            else data.get("business_address")
-            if "business_address" in data
-            else existing.get("shop_address", "")
+        online_only = _parse_bool(
+            data.get("online_only") if "online_only" in data else existing.get("online_only"),
+            default=False,
         )
-        shop_address = str(raw_address or "").strip()
-        if len(shop_address) < 4:
-            return Response(
-                {"shop_address": ["Enter a valid shop address."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        shop_address = shop_address[:255]
-
-        raw_pin = next(
-            (data.get(k) for k in ("pin_code", "pincode", "postal_code", "zip_code") if k in data),
-            existing.get("pin_code", ""),
-        )
-        pin_code = str(raw_pin or "").strip()
-        if not PIN_CODE_REGEX.match(pin_code):
-            return Response(
-                {"pin_code": ["Enter a valid PIN / postal code (e.g. 411001)."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         city = str(data.get("city", existing.get("city", "")) or "").strip()[:80]
         state_name = str(data.get("state", existing.get("state", "")) or "").strip()[:80]
+
+        if online_only:
+            # Nowhere to visit: city and state say where the business is
+            # based, and there is no street or PIN to check.
+            if len(city) < 2 or len(state_name) < 2:
+                return Response(
+                    {"city": ["Enter the city and state your business is based in."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            shop_address = ""
+            pin_code = ""
+        else:
+            raw_address = (
+                data.get("shop_address")
+                if "shop_address" in data
+                else data.get("address")
+                if "address" in data
+                else data.get("business_address")
+                if "business_address" in data
+                else existing.get("shop_address", "")
+            )
+            shop_address = str(raw_address or "").strip()
+            if len(shop_address) < 4:
+                return Response(
+                    {"shop_address": ["Enter a valid shop address."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            shop_address = shop_address[:255]
+
+            raw_pin = next(
+                (data.get(k) for k in ("pin_code", "pincode", "postal_code", "zip_code") if k in data),
+                existing.get("pin_code", ""),
+            )
+            pin_code = str(raw_pin or "").strip()
+            if not PIN_CODE_REGEX.match(pin_code):
+                return Response(
+                    {"pin_code": ["Enter a valid PIN / postal code (e.g. 411001)."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         website = str(
             data.get("business_website", data.get("website", existing.get("business_website", ""))) or ""
         ).strip()[:200]
 
-        full_address = f"{shop_address}, {pin_code}" if pin_code not in shop_address else shop_address
+        if online_only:
+            full_address = ", ".join(p for p in (city, state_name) if p) + " · Online only"
+        else:
+            parts = [shop_address]
+            for p in (city, state_name):
+                if p and p.lower() not in shop_address.lower():
+                    parts.append(p)
+            if pin_code not in shop_address:
+                parts.append(pin_code)
+            full_address = ", ".join(parts)
         user.business_address = full_address[:255]
-        update_fields = ["business_address"]
-        if website:
-            user.business_website = website
-            update_fields.append("business_website")
-        user.save(update_fields=update_fields)
+        # Sent empty on purpose to clear it.
+        user.business_website = website
+        user.save(update_fields=["business_address", "business_website"])
 
         state["contact_location"] = {
             "business_phone": phone,
@@ -7231,13 +7341,27 @@ class BusinessContactLocationStepView(APIView):
             "formatted_address": user.business_address,
             "city": city,
             "state": state_name,
-            "business_website": website or user.business_website,
+            "online_only": online_only,
+            "business_website": website,
         }
         state["completed_steps"]["contact_location"] = True
         if state["status"] == "not_started":
             state["status"] = "draft"
 
-        _save_onboarding_state(user, state)
+        # Written to the public fields straight away, so an edit to a live
+        # business shows on its card without another submission.
+        _save_onboarding_state(
+            user,
+            state,
+            extra_business_prefs={
+                "business_phone": phone,
+                "business_email": email,
+                "pin_code": pin_code,
+                "city": city,
+                "state": state_name,
+                "online_only": online_only,
+            },
+        )
         return Response({
             "detail": "Business contact and location saved successfully.",
             "step": 2,
@@ -7484,6 +7608,17 @@ class BusinessVerificationStepView(APIView):
                 {"gstin": ["Enter a valid 15-character GSTIN (e.g. 27ABCDE1234F1Z5)."]},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not gstin and business_type in GSTIN_REQUIRED_TYPES:
+            return Response(
+                {"gstin": [f"A GSTIN is required for a {_BUSINESS_TYPE_LABELS[business_type]}."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Characters 3-12 of a GSTIN are the holder's PAN.
+        if gstin and gstin[2:12] != pan:
+            return Response(
+                {"gstin": ["This GSTIN doesn't belong to the PAN entered."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         proof_aliases = {
             "gst": "gst_certificate",
@@ -7538,6 +7673,28 @@ class BusinessVerificationStepView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # A verified business that changes who it legally is goes back to
+        # review: the seal vouched for the old details, not the new ones.
+        identity_changed = any(
+            existing.get(k) != v
+            for k, v in (
+                ("business_type", business_type),
+                ("pan", pan),
+                ("gstin", gstin),
+                ("proof_type", proof_type),
+                ("proof_document_path", proof_path),
+            )
+        )
+        if (
+            identity_changed
+            and state["status"] == "submitted"
+            and state["verification_status"] == business_card.VERIFICATION_VERIFIED
+        ):
+            if business_card.auto_verify_enabled():
+                state["verification_status"] = business_card.VERIFICATION_VERIFIED
+            else:
+                state["verification_status"] = business_card.VERIFICATION_UNDER_REVIEW
+
         state["verification"] = {
             "business_type": business_type,
             "business_type_label": _BUSINESS_TYPE_LABELS[business_type],
@@ -7556,7 +7713,10 @@ class BusinessVerificationStepView(APIView):
         _save_onboarding_state(
             user,
             state,
-            extra_business_prefs={"business_type": business_type},
+            extra_business_prefs={
+                "business_type": business_type,
+                "verified": state["verification_status"] == business_card.VERIFICATION_VERIFIED,
+            },
         )
         formatted = _format_onboarding_response(user, state, request=request)
         return Response({
@@ -7588,14 +7748,22 @@ class BusinessReviewView(APIView):
 class BusinessSubmitView(APIView):
     """
     Step 5 (Submit): POST /api/business/onboarding/submit/
-    Validates Steps 1-4 are complete, activates business profile, and marks submission for verification review.
+    Checks Steps 1-4 are complete and the declarations accepted, turns the
+    account into a business, and starts verification. With
+    ``BUSINESS_AUTO_VERIFY`` on, a submission that passed every format check
+    is verified at once; otherwise it waits for staff review.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
         user = request.user
+        data = request.data
         state = _get_onboarding_state(user)
         missing = _missing_requirements(state)
+        if not _parse_bool(data.get("accepted_terms"), default=True):
+            missing.append("Accept the exi Business terms.")
+        if not _parse_bool(data.get("confirmed_accuracy"), default=True):
+            missing.append("Confirm the details are accurate.")
         if missing:
             return Response(
                 {
@@ -7614,52 +7782,110 @@ class BusinessSubmitView(APIView):
         user.is_business = True
         user.business_name = details["business_name"][:100]
         user.business_address = contact.get("formatted_address", contact.get("shop_address", ""))[:255]
-        if contact.get("business_website"):
-            user.business_website = contact["business_website"][:200]
-        if details.get("short_description"):
-            user.bio = details["short_description"][:160]
+        user.business_website = (contact.get("business_website") or "")[:200]
         user.save(
             update_fields=[
                 "is_business",
                 "business_name",
                 "business_address",
                 "business_website",
-                "bio",
             ]
         )
 
         now_iso = timezone.now().isoformat()
+        already_live = state["status"] == "submitted"
         state["completed_steps"]["submitted"] = True
         state["status"] = "submitted"
-        state["verification_status"] = "under_review"
-        state["submitted_at"] = now_iso
+        # Re-submitting a verified business (an edit) keeps the seal; the
+        # verification step already reset it if the legal details changed.
+        if not (already_live and state["verification_status"] == business_card.VERIFICATION_VERIFIED):
+            state["verification_status"] = (
+                business_card.VERIFICATION_VERIFIED
+                if business_card.auto_verify_enabled()
+                else business_card.VERIFICATION_UNDER_REVIEW
+            )
+        state["submitted_at"] = state.get("submitted_at") or now_iso
 
+        prefs = get_section_preferences(user.id, "business") or {}
         _save_onboarding_state(
             user,
             state,
             extra_business_prefs={
                 "categories": details.get("categories", []),
+                "description": details.get("short_description", ""),
+                "logo_path": details.get("logo_path", ""),
                 "working_hours": hours.get("working_hours", {}),
                 "open_24_7": hours.get("open_24_7", False),
                 "business_type": verification.get("business_type", ""),
                 "business_phone": contact.get("business_phone", ""),
                 "business_email": contact.get("business_email", ""),
                 "pin_code": contact.get("pin_code", ""),
-                "verified": False,
+                "city": contact.get("city", ""),
+                "state": contact.get("state", ""),
+                "online_only": bool(contact.get("online_only", False)),
+                "verified": state["verification_status"] == business_card.VERIFICATION_VERIFIED,
+                "activated_at": prefs.get("activated_at") or now_iso,
+                "card_display": business_card.card_display_of(prefs),
             },
         )
 
-        share_ident = user.exi_id or str(user.id)
-        share_url = request.build_absolute_uri(f"/biz/{share_ident}/")
-        formatted = _format_onboarding_response(user, state, request=request)
         return Response(
             {
-                "detail": "Business profile submitted for verification review.",
-                "share_url": share_url,
-                **formatted,
+                "detail": (
+                    "Your business is verified and live."
+                    if state["verification_status"] == business_card.VERIFICATION_VERIFIED
+                    else "Business profile submitted for verification review."
+                ),
+                **_format_onboarding_response(user, state, request=request),
+                **_owner_business_payload(request, user),
             },
             status=status.HTTP_200_OK,
         )
+
+
+class BusinessVerificationDecisionView(APIView):
+    """
+    POST /api/business/<user_id>/verification/  (staff only)
+    Body: {"decision": "approve" | "reject", "note": "why, for the owner"}
+
+    The step that turns "under review" into the verified seal, after someone
+    has looked at the proof document.
+    """
+    permission_classes = [permissions.IsAdminUser]
+
+    def post(self, request, user_id):
+        biz_user = User.objects.filter(id=user_id, is_business=True).first()
+        if not biz_user:
+            return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
+        decision = str(request.data.get("decision") or "").strip().lower()
+        if decision not in ("approve", "reject"):
+            return Response(
+                {"decision": ["Use 'approve' or 'reject'."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        note = str(request.data.get("note") or "").strip()[:300]
+        if decision == "reject" and not note:
+            return Response(
+                {"note": ["Tell the owner what to fix."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        state = _get_onboarding_state(biz_user)
+        state["verification_status"] = (
+            business_card.VERIFICATION_VERIFIED if decision == "approve" else business_card.VERIFICATION_REJECTED
+        )
+        _save_onboarding_state(
+            biz_user,
+            state,
+            extra_business_prefs={
+                "verified": decision == "approve",
+                "verification_note": "" if decision == "approve" else note,
+            },
+        )
+        return Response({
+            "detail": "Business verified." if decision == "approve" else "Business verification rejected.",
+            "verification_status": state["verification_status"],
+        })
 
 
 # ============================================================

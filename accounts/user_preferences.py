@@ -429,11 +429,15 @@ def update_user_preferences(user_id, updates):
         elif "auto_download_roaming" in s_updates:
             current["storage"]["roaming"] = s_updates["auto_download_roaming"]
 
-    # Save to cache
+    _persist_preferences(user_id, current)
+    return current
+
+
+def _persist_preferences(user_id, current):
+    """Writes the whole preferences document to the cache and to disk."""
     cache_key = _get_cache_key(user_id)
     cache.set(cache_key, current, timeout=86400 * 7)
 
-    # Persist to disk
     file_path = _get_file_path(user_id)
     try:
         with open(file_path, "w", encoding="utf-8") as f:
@@ -441,14 +445,26 @@ def update_user_preferences(user_id, updates):
     except Exception as e:
         logger.error(f"Failed to persist preferences for user {user_id}: {e}")
 
-    return current
-
 
 def update_section_preferences(user_id, section, section_data):
     """Update a specific section's preferences."""
     if not isinstance(section_data, dict):
         return get_section_preferences(user_id, section)
     return update_user_preferences(user_id, {section: section_data}).get(section, {})
+
+
+def replace_section_preferences(user_id, section, section_data):
+    """
+    Replaces a section outright. Unlike [update_section_preferences], keys
+    missing from ``section_data`` are removed rather than kept — for
+    resetting a section, such as closing a business account.
+    """
+    if not user_id or not isinstance(section_data, dict):
+        return get_section_preferences(user_id, section)
+    current = get_user_preferences(user_id)
+    current[section] = dict(section_data)
+    _persist_preferences(user_id, current)
+    return current[section]
 
 
 def is_notifications_muted(user_id):
