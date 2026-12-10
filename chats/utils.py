@@ -670,6 +670,34 @@ def _get_fcm_v1_access_token(service_account):
     return access_token
 
 
+# FCM rejects a whole message (400 INVALID_ARGUMENT) whose data uses one of
+# these keys. Chat code says `message_type`, so it goes out as `msg_type`.
+_FCM_RENAMED_DATA_KEYS = {'message_type': 'msg_type'}
+_FCM_RESERVED_DATA_KEYS = {'from', 'notification', 'message_type', 'collapse_key'}
+
+
+def _fcm_safe_data(data):
+    """[data] with keys FCM refuses renamed or dropped, values as strings."""
+    out = {}
+    for key, value in (data or {}).items():
+        key = _FCM_RENAMED_DATA_KEYS.get(str(key), str(key))
+        low = key.lower()
+        if low in _FCM_RESERVED_DATA_KEYS or low.startswith(('google', 'gcm')):
+            continue
+        out[key] = str(value)
+    return out
+
+
+def _fcm_token_is_dead(status, err_body):
+    """True only when FCM says the token itself is gone. INVALID_ARGUMENT is
+    also what a bad payload gets, and wiping a good token for that silently
+    cuts the device off from every push, calls included."""
+    body = err_body or ''
+    if 'UNREGISTERED' in body or 'registration-token-not-registered' in body:
+        return True
+    return status == 400 and 'registration token' in body.lower()
+
+
 def _send_fcm_v1(
     service_account,
     tokens,
@@ -763,9 +791,7 @@ def _send_fcm_v1(
                 err_body = exc.read().decode('utf-8', errors='ignore')
             except Exception:
                 pass
-            if exc.code in (400, 404) and any(
-                marker in err_body for marker in ('UNREGISTERED', 'INVALID_ARGUMENT', 'registration-token-not-registered')
-            ):
+            if _fcm_token_is_dead(exc.code, err_body):
                 UserDevice.objects.filter(push_token=token).update(push_token='')
             else:
                 logger.warning('FCM v1 send error (%s): %s', exc.code, err_body or exc)
@@ -879,12 +905,12 @@ def send_push_to_user(
     if not tokens and not rich_tokens:
         return 0
 
-    clean_data = {str(k): str(v) for k, v in (data or {}).items()}
+    clean_data = _fcm_safe_data(data)
     clean_data.setdefault('badge_count', str(badge_count))
 
     sent = 0
     if rich_tokens:
-        rich_clean = {**clean_data, **{str(k): str(v) for k, v in rich_data.items()}}
+        rich_clean = {**clean_data, **_fcm_safe_data(rich_data)}
         rich_clean.setdefault('title', str(title or ''))
         rich_clean.setdefault('body', str(body or ''))
         sent += _send_fcm_v1(
