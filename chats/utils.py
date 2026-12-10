@@ -588,11 +588,22 @@ def _load_firebase_service_account():
 
     file_path = (getattr(settings, 'FIREBASE_SERVICE_ACCOUNT_FILE', '') or '').strip()
     if file_path:
+        import os as _os
+        if not _os.path.isabs(file_path):
+            base = str(getattr(settings, 'BASE_DIR', ''))
+            file_path = _os.path.join(base, file_path)
         try:
             with open(file_path, 'r', encoding='utf-8') as fh:
                 info = json.load(fh)
             if isinstance(info, dict) and info.get('project_id') and info.get('private_key'):
                 return info
+            logger.warning(
+                'FIREBASE_SERVICE_ACCOUNT_FILE %s is missing project_id or private_key. '
+                'This looks like google-services.json (the Android client config). '
+                'You need the Admin SDK service account: Firebase Console -> '
+                'Project Settings -> Service Accounts -> Generate new private key.',
+                file_path,
+            )
         except (OSError, ValueError) as exc:
             logger.warning('Could not load FIREBASE_SERVICE_ACCOUNT_FILE %s: %s', file_path, exc)
     return None
