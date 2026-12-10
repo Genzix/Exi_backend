@@ -1,14 +1,36 @@
+
+# Environment variables
 .env
 .env.*
 !.env.example
 
-venv/
-__pycache__/
-*.pyc
+# Firebase Admin SDK private keys
+firebase-service-account.json
+*-firebase-adminsdk-*.json
 
+# Python virtual environment
+venv/
+env/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Django static and media files
 staticfiles/
 media/
 
+# Logs
 *.log
-# Per-user runtime data (preferences, statuses, vault…): never in git.
+
+# Per-user runtime data
 data/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
