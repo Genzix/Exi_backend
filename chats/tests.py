@@ -260,6 +260,82 @@ class SendMessageTests(APITestCase):
         self.assertEqual(res.status_code, 400)
         self.assertFalse(Message.objects.filter(content="hm").exists())
 
+    # --- Forwarding --------------------------------------------------------
+
+    def _forward(self, source, **body):
+        other = _chat(self.me, _user("friend"))
+        url = f"/api/chats/{other.id}/messages/send/"
+        return other, self.client.post(
+            url, {"content": "", "forwarded_from_id": str(source.id), **body}, format="json"
+        )
+
+    def test_a_forwarded_text_keeps_its_words_and_its_origin(self):
+        original = Message.objects.create(conversation=self.chat, sender=self.them, content="Pass it on")
+        other, res = self._forward(original)
+        self.assertEqual(res.status_code, 201)
+        copy = Message.objects.get(conversation=other)
+        self.assertEqual(copy.content, "Pass it on")
+        self.assertEqual(copy.forwarded_from_id, original.id)
+        self.assertEqual(copy.sender, self.me)
+        self.assertIsNotNone(res.json()["forwarded_from"])
+
+    def test_a_forwarded_card_copies_its_type_and_payload(self):
+        payload = '{"name": "Asha", "phone": "+15550100"}'
+        original = Message.objects.create(
+            conversation=self.chat, sender=self.them, content=payload, message_type="contact"
+        )
+        other, res = self._forward(original)
+        self.assertEqual(res.status_code, 201)
+        copy = Message.objects.get(conversation=other)
+        self.assertEqual(copy.message_type, "contact")
+        self.assertEqual(copy.content, payload)
+
+    def test_a_forwarded_photo_shares_the_file_without_uploading_it_again(self):
+        from django.core.files.base import ContentFile
+
+        original = Message(conversation=self.chat, sender=self.them, message_type="image",
+                           attachment_name="beach.jpg", attachment_size=4)
+        original.attachment.save("beach.jpg", ContentFile(b"jpeg"), save=False)
+        original.save()
+        self.addCleanup(original.attachment.storage.delete, original.attachment.name)
+        other, res = self._forward(original)
+        self.assertEqual(res.status_code, 201)
+        copy = Message.objects.get(conversation=other)
+        self.assertEqual(copy.message_type, "image")
+        self.assertEqual(copy.attachment.name, original.attachment.name)
+        self.assertEqual(copy.attachment_name, "beach.jpg")
+
+    def test_a_purged_file_cannot_be_forwarded(self):
+        original = Message.objects.create(
+            conversation=self.chat, sender=self.them, message_type="image",
+            attachment_purged_at=timezone.now(),
+        )
+        other, res = self._forward(original)
+        self.assertEqual(res.status_code, 410)
+        self.assertFalse(Message.objects.filter(conversation=other).exists())
+
+    def test_a_message_from_a_chat_you_are_not_in_cannot_be_forwarded(self):
+        elsewhere = _chat(self.them, _user("stranger"))
+        secret = Message.objects.create(conversation=elsewhere, sender=self.them, content="secret")
+        other, res = self._forward(secret)
+        self.assertEqual(res.status_code, 404)
+        self.assertFalse(Message.objects.filter(conversation=other).exists())
+
+    def test_a_message_you_deleted_for_yourself_cannot_be_forwarded(self):
+        from chats.models import MessageClearance
+
+        original = Message.objects.create(conversation=self.chat, sender=self.them, content="gone")
+        MessageClearance.objects.create(message=original, user=self.me, message_hidden=True)
+        _, res = self._forward(original)
+        self.assertEqual(res.status_code, 404)
+
+    def test_polls_are_not_forwarded(self):
+        poll = Message.objects.create(
+            conversation=self.chat, sender=self.them, content="{}", message_type="poll"
+        )
+        _, res = self._forward(poll)
+        self.assertEqual(res.status_code, 400)
+
 
 @override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
 class CallLifecycleTests(APITestCase):

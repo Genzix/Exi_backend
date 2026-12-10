@@ -1129,6 +1129,87 @@ def _await_idempotent_send(idem_key, wait_seconds=2.0, step=0.1):
         time.sleep(step)
 
 
+# Message types that carry the chat they were made in (votes, a sealed
+# capsule, a call's log) and so are never passed on to another chat.
+_NOT_FORWARDABLE = frozenset({"poll", "capsule", "call"})
+_FILE_TYPES = frozenset({"image", "video", "document", "audio", "voice"})
+
+
+def _forward_source(user, message_id):
+    """The message [user] asked to forward, or an error Response.
+
+    Only a message from a chat they are in (and haven't cleared it from)
+    can be forwarded: otherwise any id would copy another conversation's
+    content, or its file, into a chat of theirs.
+    """
+    from .models import MessageClearance
+
+    source = (
+        Message.objects.select_related("media")
+        .filter(id=message_id)
+        # Deleted for them: gone from their history, so not theirs to pass on.
+        .exclude(
+            id__in=MessageClearance.objects.filter(
+                user=user, message_hidden=True
+            ).values("message_id")
+        )
+        .first()
+    )
+    visible = source is not None and ConversationParticipant.objects.filter(
+        user=user, conversation_id=source.conversation_id
+    ).exists()
+    if not visible:
+        return None, Response(
+            {"forwarded_from_id": "That message can't be forwarded."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    if source.message_type in _NOT_FORWARDABLE:
+        return None, Response(
+            {"forwarded_from_id": "This kind of message can't be forwarded."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if source.message_type in _FILE_TYPES and not source.has_stored_attachment:
+        return None, Response(
+            {"forwarded_from_id": "That file is no longer on the server."},
+            status=status.HTTP_410_GONE,
+        )
+    return source, None
+
+
+def _forwarded_fields(source, payload):
+    """What a forward of [source] is made of.
+
+    Text keeps what the client sent: for an encrypted original that is the
+    only readable copy, and the client re-encrypts it for the new chat. With
+    nothing sent, a plain original's words are used. Everything else is
+    copied whole: its type, its payload (a caption, or the card / place /
+    pop JSON in `content`) and its file. The file is shared, not duplicated:
+    retention keeps a stored file while any message still names it.
+    """
+    if source.message_type == "text":
+        if payload["content"] or payload["ciphertext"]:
+            return {}
+        if source.is_encrypted:
+            return None
+        return {"content": source.content}
+    return {
+        "message_type": source.message_type,
+        "content": source.content,
+        "ciphertext": "",
+        "is_encrypted": False,
+        "encryption_version": 0,
+        "sender_device_id": "",
+        "attachment": source.attachment.name if source.attachment else None,
+        "attachment_name": source.attachment_name,
+        "attachment_mime_type": source.attachment_mime_type,
+        "attachment_size": source.attachment_size,
+        "attachment_thumbnail": source.attachment_thumbnail,
+        "attachment_duration_seconds": source.attachment_duration_seconds,
+        "attachment_waveform": source.attachment_waveform,
+        "media_id": source.media_id,
+    }
+
+
 def _send_response(request, msg, client_id, http_status):
     data = dict(MessageSerializer(msg, context={"request": request}).data)
     if client_id:
@@ -1173,6 +1254,23 @@ class SendMessageView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+        forwarded = {}
+        if payload.get("forwarded_from_id"):
+            source, error = _forward_source(request.user, payload["forwarded_from_id"])
+            if error is not None:
+                return error
+            forwarded = _forwarded_fields(source, payload)
+            if forwarded is None:
+                return Response(
+                    {"content": "Send the text of an encrypted message you forward."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if forwarded.get("message_type") in _FILE_TYPES:
+                from .chat_permissions import check_chat_media_permission
+                allowed, why = check_chat_media_permission(chat_id, request.user.id)
+                if not allowed:
+                    return Response({"detail": why}, status=status.HTTP_403_FORBIDDEN)
+
         # --- Idempotency -----------------------------------------------------
         # Phones on flaky networks retry. Without this every retry is a new
         # row and the other person sees the message twice. The key is claimed
@@ -1193,14 +1291,18 @@ class SendMessageView(APIView):
 
         try:
             with transaction.atomic():
+                fields = {
+                    "content": payload["content"],
+                    "ciphertext": payload["ciphertext"],
+                    "is_encrypted": payload["is_encrypted"],
+                    "encryption_version": payload["encryption_version"],
+                    "sender_device_id": payload.get("sender_device_id") or "",
+                    **forwarded,
+                }
                 msg = Message.objects.create(
                     conversation_id=chat_id,
                     sender=request.user,
-                    content=payload["content"],
-                    ciphertext=payload["ciphertext"],
-                    is_encrypted=payload["is_encrypted"],
-                    encryption_version=payload["encryption_version"],
-                    sender_device_id=payload.get("sender_device_id") or "",
+                    **fields,
                     forwarded_from_id=payload.get("forwarded_from_id"),
                     reply_to=reply_to,
                     scheduled_for=payload.get("scheduled_for"),
