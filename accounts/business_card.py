@@ -294,6 +294,37 @@ def presented_identity(request, user, prefs=None):
     }
 
 
+DAYS_OF_WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def working_hours_of(prefs):
+    """
+    The business's weekly hours, ``{"monday": {"open", "close", "is_closed"}}``.
+
+    ``working_hours`` is what ``PATCH business/profile/`` saves. A business
+    that only went through onboarding has its hours in the onboarding
+    record instead (``onboarding.business_hours``): as its ``working_hours``
+    or, from older records, as ``open_days`` / ``open_at`` / ``closes_at``.
+    Every card others see reads through here, so they show the same hours
+    the owner sees on their own profile.
+    """
+    prefs = prefs or {}
+    saved = prefs.get("working_hours")
+    if isinstance(saved, dict) and saved:
+        return saved
+    record = (prefs.get("onboarding") or {}).get("business_hours") or {}
+    nested = record.get("working_hours")
+    if isinstance(nested, dict) and nested:
+        return nested
+    if _as_bool(record.get("open_24_7"), False):
+        return {d: {"open": "00:00", "close": "23:59", "is_closed": False, "open_24_7": True} for d in DAYS_OF_WEEK}
+    days = [str(d).lower() for d in (record.get("open_days") or [])]
+    opens, closes = record.get("open_at") or "", record.get("closes_at") or ""
+    if not days or not opens or not closes:
+        return {}
+    return {d: {"open": opens, "close": closes, "is_closed": d not in days} for d in DAYS_OF_WEEK}
+
+
 def presented_business_block(request, user, prefs=None, viewer_is_owner=False):
     """
     The business ``user`` presents as, for a card shown inside the app (the
@@ -312,7 +343,7 @@ def presented_business_block(request, user, prefs=None, viewer_is_owner=False):
     fields = public_business_fields(request, user, prefs, viewer_is_owner=viewer_is_owner)
     # The face is the logo or nothing (initials), never the owner's photo.
     logo = logo_url(request, user, prefs, fallback_to_photo=False) or ""
-    hours = prefs.get("working_hours") or {}
+    hours = working_hours_of(prefs)
     show_hours = fields["show_hours"]
     return {
         **fields,

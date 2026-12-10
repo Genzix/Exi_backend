@@ -289,3 +289,45 @@ class AdminActivityLog(models.Model):
 
     def __str__(self):
         return f"{self.action} by {self.actor_id} at {self.created_at}"
+
+
+class BusinessEndorsement(models.Model):
+    """
+    One person vouching for one business: the server side of "Recommend".
+
+    A recommendation is idempotent (you either recommend a place or you
+    don't), so there is at most one row per pair; editing the review updates
+    it in place. Rating 0 means "recommended, not rated". This is what feeds
+    "<friend> recommends" on the home screens of the recommender's contacts.
+    """
+
+    recommender = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='endorsements_given',
+    )
+    business = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='endorsements_received',
+    )
+    rating = models.PositiveSmallIntegerField(default=0)
+    tags = models.JSONField(default=list, blank=True)
+    note = models.CharField(max_length=140, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['recommender', 'business'],
+                name='unique_endorsement_per_business',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['recommender', '-updated_at']),
+            models.Index(fields=['business', '-updated_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.recommender_id} recommends {self.business_id}"

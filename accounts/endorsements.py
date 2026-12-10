@@ -1,0 +1,613 @@
+"""
+Business recommendations from people you know.
+
+When someone recommends a business ("Recommend" on its profile or in its
+chat) the app records a :class:`~accounts.models.BusinessEndorsement`. That
+record does two jobs:
+
+* it is the recommender's own state, so "Recommended" and their review
+  survive a reinstall or a second device, and
+* it feeds "<friend> recommends" on the home screen of everyone who knows the
+  recommender.
+
+Endpoints
+---------
+
+``GET    /api/business/<ident>/endorsement/``   your endorsement, or 404
+``PUT    /api/business/<ident>/endorsement/``   recommend / edit your review
+``DELETE /api/business/<ident>/endorsement/``   withdraw
+``GET    /api/business/endorsements/mine/``     everything you recommend
+``GET    /api/discovery/friend-recommendations/``  the home-screen feed
+
+``<ident>`` is a business's user id or exi ID.
+
+How the feed decides
+--------------------
+
+"People you know" is your address book (matched by saved user id, exi ID or
+the last 10 digits of the number) plus the people you share a direct chat
+with. It has to be mutual, the way statuses work: saving a stranger's number
+is not enough to see what they recommend — they must have saved yours too,
+or you must already chat. Blocks in either direction remove someone entirely.
+
+Each business your contacts recommend becomes one card, however many of them
+recommend it. Cards are ranked by a score summed over those recommenders:
+
+    weight = tie strength × rating factor × recency decay
+
+* tie strength: saved *and* chatted 1.3, saved 1.15, chat only 1.0
+* rating factor: unrated 1.0, 3★ 0.9, 4★ 1.15, 5★ 1.3 — a 1–2★ "recommend"
+  is a complaint, never shown
+* recency: halves every 14 days, nothing older than 90 days
+
+plus a small nudge for a live offer. Businesses you already recommend, your
+own business and closed businesses are left out: the feed is for discovery.
+
+The picture on a card is the business's first available product with a photo,
+else its logo, else nothing (the app draws initials) — never the owner's own
+face standing in for the business.
+"""
+
+import math
+import re
+from datetime import timedelta
+
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.utils import timezone
+from rest_framework import permissions, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from . import business_card
+from .contact_discovery import _owner_saved_requester, phone_key
+from .models import BlockedUser, BusinessEndorsement
+from .user_preferences import get_section_preferences, update_section_preferences
+
+User = get_user_model()
+
+MAX_TAGS = 3
+MAX_TAG_LENGTH = 40
+MAX_NOTE_LENGTH = 140
+#: Ratings from 1 up to (not including) this are private feedback, not a
+#: recommendation; the app enforces the same line before posting anywhere.
+MIN_PUBLIC_RATING = 3
+
+FEED_WINDOW_DAYS = 90
+FEED_HALF_LIFE_DAYS = 14
+FEED_DEFAULT_LIMIT = 10
+FEED_MAX_LIMIT = 30
+#: Recommenders listed per card; the rest are only counted.
+FEED_RECOMMENDERS_SHOWN = 3
+
+TIE_SAVED_AND_CHATTED = 1.3
+TIE_SAVED = 1.15
+TIE_CHATTED = 1.0
+OFFER_BONUS = 0.15
+
+_RATING_FACTOR = {0: 1.0, 3: 0.9, 4: 1.15, 5: 1.3}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_business(ident):
+    ident = str(ident or "").strip()
+    if not ident:
+        return None
+    user = None
+    if ident.isdigit():
+        user = User.objects.filter(id=int(ident)).first()
+    if user is None:
+        user = User.objects.filter(exi_id__iexact=ident).first()
+    if user is None or not user.is_active or not user.is_business:
+        return None
+    return user
+
+
+def _blocked_between(user, other_ids):
+    """Ids among ``other_ids`` with a block either way with ``user``."""
+    if not other_ids:
+        return set()
+    out = set()
+    for a, b in BlockedUser.objects.filter(
+        Q(blocker=user, blocked_id__in=other_ids) | Q(blocked=user, blocker_id__in=other_ids)
+    ).values_list("blocker_id", "blocked_id"):
+        out.add(b if a == user.id else a)
+    return out
+
+
+def _saved_name(entry):
+    name = (entry.get("name") or "").strip()
+    if name:
+        return name
+    return f"{entry.get('first_name') or ''} {entry.get('last_name') or ''}".strip()
+
+
+def known_people(user, keep=None):
+    """
+    Everyone ``user`` knows, as ``{user_id: {"tie": float, "saved_name": str}}``.
+
+    ``keep``, given the candidate ids, returns the ones worth keeping; it runs
+    before the mutual check, which reads each one-sided contact's address
+    book. The feed keeps only contacts who recommend something, so that cost
+    tracks recommenders, not the size of the viewer's address book.
+
+    Address-book entries are matched in batched queries (saved user id, exi
+    ID, last 10 digits of the number); direct chat partners are added on top.
+    A business met only through its chat is not "someone you know": its
+    owner chatting with you as a shop says nothing about their taste.
+    """
+    from chats.models import ConversationParticipant
+
+    saved = {}  # user id -> name as the viewer saved it
+    by_exi, by_phone = {}, {}
+    contacts = get_section_preferences(user.id, "contacts") or {}
+    for c in contacts.get("contact_list", []) or []:
+        if not isinstance(c, dict):
+            continue
+        name = _saved_name(c)
+        uid = c.get("matched_user_id")
+        if uid:
+            try:
+                saved.setdefault(int(uid), name)
+                continue
+            except (TypeError, ValueError):
+                pass
+        exi = (c.get("exi_id") or "").strip().lower()
+        if exi:
+            by_exi.setdefault(exi, name)
+            continue
+        key = phone_key(c.get("phone_number") or c.get("phone"))
+        if key:
+            by_phone.setdefault(key, name)
+
+    if by_exi:
+        q = Q()
+        for e in by_exi:
+            q |= Q(exi_id__iexact=e)
+        for uid, exi in User.objects.filter(q, is_active=True).values_list("id", "exi_id"):
+            saved.setdefault(uid, by_exi.get((exi or "").lower(), ""))
+    if by_phone:
+        from django.db.models.functions import Right
+
+        rows = (
+            User.objects.filter(is_active=True, phone__isnull=False)
+            .exclude(phone="")
+            .annotate(tail=Right("phone", 10))
+            .filter(tail__in=list(by_phone))
+            .values_list("id", "tail")
+        )
+        for uid, tail in rows:
+            saved.setdefault(uid, by_phone.get(tail, ""))
+
+    my_convs = ConversationParticipant.objects.filter(
+        user=user, conversation__type="direct", deleted_at__isnull=True
+    ).values_list("conversation_id", flat=True)
+    chatted = set(
+        ConversationParticipant.objects.filter(conversation_id__in=list(my_convs))
+        .exclude(user=user)
+        .filter(user__is_active=True, user__is_business=False)
+        .values_list("user_id", flat=True)
+    )
+
+    saved.pop(user.id, None)
+    chatted.discard(user.id)
+    if keep is not None:
+        wanted = set(keep(list(set(saved) | chatted)))
+        saved = {uid: n for uid, n in saved.items() if uid in wanted}
+        chatted &= wanted
+
+    # Saved but never chatted: only if they saved you back.
+    my_key = phone_key(user.phone)
+    one_sided = [uid for uid in saved if uid not in chatted]
+    if one_sided:
+        for other in User.objects.filter(id__in=one_sided):
+            if not _owner_saved_requester(other, my_key):
+                saved.pop(other.id, None)
+
+    people = {}
+    for uid in set(saved) | chatted:
+        if uid in saved and uid in chatted:
+            tie = TIE_SAVED_AND_CHATTED
+        elif uid in saved:
+            tie = TIE_SAVED
+        else:
+            tie = TIE_CHATTED
+        people[uid] = {"tie": tie, "saved_name": saved.get(uid, "")}
+
+    for uid in _blocked_between(user, list(people)):
+        people.pop(uid, None)
+    return people
+
+
+def _absolute(request, url):
+    url = (url or "").strip()
+    if not url:
+        return None
+    if url.startswith("/") and request is not None:
+        return request.build_absolute_uri(url)
+    return url
+
+
+def _avatar(request, user):
+    photo = getattr(user, "profile_photo", None)
+    if not photo:
+        return None
+    try:
+        return request.build_absolute_uri(photo.url) if request else photo.url
+    except Exception:
+        return None
+
+
+def _active_offers(prefs, now_iso):
+    offers = [o for o in (prefs.get("offers") or []) if isinstance(o, dict)]
+    return [
+        o for o in offers
+        if (not o.get("expires_at") or str(o["expires_at"]) > now_iso)
+        and (not o.get("valid_from") or str(o["valid_from"]) <= now_iso)
+    ]
+
+
+def _number(value):
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 and math.isfinite(n) else None
+
+
+def offer_label(offer):
+    """"10% off", "₹200 off", or the offer's own title."""
+    pct = _number(offer.get("discount_percent"))
+    if pct:
+        return f"{pct:g}% off"
+    amount = _number(offer.get("discount_amount"))
+    if amount:
+        return f"₹{amount:g} off"
+    return (offer.get("title") or "").strip() or None
+
+
+def _best_offer(prefs, now_iso):
+    offers = _active_offers(prefs, now_iso)
+    if not offers:
+        return None
+    # Biggest percentage first, then biggest flat amount, then newest.
+    offers.sort(
+        key=lambda o: (
+            _number(o.get("discount_percent")) or 0,
+            _number(o.get("discount_amount")) or 0,
+            str(o.get("created_at") or ""),
+        ),
+        reverse=True,
+    )
+    best = offers[0]
+    label = offer_label(best)
+    if not label:
+        return None
+    return {
+        "id": best.get("id"),
+        "title": (best.get("title") or "").strip(),
+        "label": label,
+        "promo_code": best.get("promo_code") or "",
+        "expires_at": best.get("expires_at"),
+    }
+
+
+def card_media(request, user, prefs):
+    """
+    The picture for a business card: a product photo, else the logo.
+
+    Products are taken in the order the owner listed them, skipping ones
+    marked unavailable, so the owner decides which one leads.
+    """
+    for product in prefs.get("products") or []:
+        if not isinstance(product, dict):
+            continue
+        if product.get("is_available") is False:
+            continue
+        url = _absolute(request, product.get("image_url"))
+        if url:
+            return {
+                "kind": "product",
+                "url": url,
+                "product_id": product.get("id"),
+                "product_name": (product.get("name") or "").strip(),
+                "price": str(product.get("price") or ""),
+                "currency": product.get("currency") or "INR",
+            }
+    logo = business_card.logo_url(request, user, prefs, fallback_to_photo=False)
+    if logo:
+        return {"kind": "logo", "url": logo}
+    return {"kind": "none", "url": None}
+
+
+def _business_name(user, prefs):
+    return (
+        business_card.business_name_of(user, prefs)
+        or user.display_name
+        or user.username
+    )
+
+
+def _clean_tags(raw):
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("tags must be a list of strings.")
+    out = []
+    for t in raw:
+        t = str(t or "").strip()[:MAX_TAG_LENGTH]
+        if t and t.lower() not in (x.lower() for x in out):
+            out.append(t)
+    if len(out) > MAX_TAGS:
+        raise ValueError(f"At most {MAX_TAGS} tags.")
+    return out
+
+
+def _clean_rating(raw):
+    if raw in (None, ""):
+        return 0
+    try:
+        rating = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("rating must be a whole number from 0 to 5.")
+    if not 0 <= rating <= 5:
+        raise ValueError("rating must be a whole number from 0 to 5.")
+    return rating
+
+
+def _bump_count(business_id, delta):
+    prefs = get_section_preferences(business_id, "business") or {}
+    prefs["recommendation_count"] = max(0, int(prefs.get("recommendation_count", 0) or 0) + delta)
+    update_section_preferences(business_id, "business", prefs)
+
+
+def serialize_endorsement(request, e, prefs=None):
+    biz = e.business
+    prefs = prefs if prefs is not None else (get_section_preferences(biz.id, "business") or {})
+    return {
+        "business_id": biz.id,
+        "business_exi_id": biz.exi_id,
+        "business_name": _business_name(biz, prefs),
+        "logo_url": business_card.logo_url(request, biz, prefs, fallback_to_photo=False),
+        "rating": e.rating,
+        "tags": list(e.tags or []),
+        "note": e.note,
+        "created_at": e.created_at.isoformat(),
+        "updated_at": e.updated_at.isoformat(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Your own endorsement
+# ---------------------------------------------------------------------------
+
+
+class BusinessEndorsementView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _target(self, request, business_identifier):
+        biz = _resolve_business(business_identifier)
+        if biz is None:
+            return None, Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
+        if biz.id == request.user.id:
+            return None, Response(
+                {"detail": "You can't recommend your own business."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if _blocked_between(request.user, [biz.id]):
+            return None, Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
+        return biz, None
+
+    def get(self, request, business_identifier):
+        biz, error = self._target(request, business_identifier)
+        if error:
+            return error
+        e = BusinessEndorsement.objects.filter(recommender=request.user, business=biz).first()
+        if e is None:
+            return Response({"recommended": False}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"recommended": True, **serialize_endorsement(request, e)})
+
+    def put(self, request, business_identifier):
+        biz, error = self._target(request, business_identifier)
+        if error:
+            return error
+        data = request.data if isinstance(request.data, dict) else {}
+        try:
+            rating = _clean_rating(data.get("rating"))
+            tags = _clean_tags(data.get("tags"))
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        note = str(data.get("note") or "").strip()[:MAX_NOTE_LENGTH]
+
+        created = False
+        try:
+            with transaction.atomic():
+                e, created = BusinessEndorsement.objects.update_or_create(
+                    recommender=request.user,
+                    business=biz,
+                    defaults={"rating": rating, "tags": tags, "note": note},
+                )
+        except IntegrityError:
+            # Two devices recommending at once: the other one won, so update it.
+            e = BusinessEndorsement.objects.get(recommender=request.user, business=biz)
+            e.rating, e.tags, e.note = rating, tags, note
+            e.save(update_fields=["rating", "tags", "note", "updated_at"])
+        if created:
+            _bump_count(biz.id, +1)
+        return Response(
+            {"recommended": True, "created": created, **serialize_endorsement(request, e)},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+    def delete(self, request, business_identifier):
+        biz = _resolve_business(business_identifier)
+        if biz is None:
+            # Withdrawing from a business that has since closed is still a
+            # success from the client's point of view.
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        deleted, _ = BusinessEndorsement.objects.filter(
+            recommender=request.user, business=biz
+        ).delete()
+        if deleted:
+            _bump_count(biz.id, -1)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class MyEndorsementsView(APIView):
+    """``GET /api/business/endorsements/mine/`` — what you recommend."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        rows = (
+            BusinessEndorsement.objects.filter(
+                recommender=request.user, business__is_active=True, business__is_business=True
+            )
+            .select_related("business")
+            .order_by("-updated_at")
+        )
+        results = [serialize_endorsement(request, e) for e in rows]
+        return Response({"count": len(results), "results": results})
+
+
+# ---------------------------------------------------------------------------
+# The home-screen feed
+# ---------------------------------------------------------------------------
+
+
+def _decay(age):
+    days = max(age.total_seconds(), 0) / 86400
+    return 0.5 ** (days / FEED_HALF_LIFE_DAYS)
+
+
+def _display_name(user):
+    return user.display_name or user.full_name or user.username
+
+
+def build_friend_feed(request, viewer, limit=FEED_DEFAULT_LIMIT):
+    now = timezone.now()
+    since = now - timedelta(days=FEED_WINDOW_DAYS)
+    live = (
+        BusinessEndorsement.objects.filter(
+            updated_at__gte=since,
+            business__is_active=True,
+            business__is_business=True,
+            recommender__is_active=True,
+        )
+        .exclude(business=viewer)
+        .exclude(recommender=viewer)
+        .exclude(rating__gte=1, rating__lt=MIN_PUBLIC_RATING)
+    )
+    people = known_people(
+        viewer,
+        keep=lambda ids: live.filter(recommender_id__in=ids)
+        .values_list("recommender_id", flat=True)
+        .distinct(),
+    )
+    if not people:
+        return []
+    rows = list(
+        live.filter(recommender_id__in=list(people)).select_related("recommender", "business")
+    )
+    if not rows:
+        return []
+
+    mine = set(
+        BusinessEndorsement.objects.filter(recommender=viewer).values_list("business_id", flat=True)
+    )
+    blocked_biz = _blocked_between(viewer, list({e.business_id for e in rows}))
+
+    grouped = {}
+    for e in rows:
+        if e.business_id in mine or e.business_id in blocked_biz:
+            continue
+        grouped.setdefault(e.business_id, []).append(e)
+    if not grouped:
+        return []
+
+    from chats.models import ConversationParticipant
+
+    biz_ids = list(grouped)
+    my_convs = ConversationParticipant.objects.filter(
+        user=viewer, conversation__type="direct", deleted_at__isnull=True
+    ).values_list("conversation_id", flat=True)
+    conv_with = dict(
+        ConversationParticipant.objects.filter(
+            conversation_id__in=list(my_convs), user_id__in=biz_ids
+        ).values_list("user_id", "conversation_id")
+    )
+
+    now_iso = now.isoformat()
+    cards = []
+    for biz_id, endorsements in grouped.items():
+        biz = endorsements[0].business
+        prefs = get_section_preferences(biz.id, "business") or {}
+
+        def weight(e):
+            tie = people[e.recommender_id]["tie"]
+            return tie * _RATING_FACTOR.get(e.rating, 1.0) * _decay(now - e.updated_at)
+
+        # Closest, warmest, most recent first: that person leads the card.
+        endorsements.sort(key=lambda e: (weight(e), e.updated_at), reverse=True)
+        offer = _best_offer(prefs, now_iso)
+        score = sum(weight(e) for e in endorsements) + (OFFER_BONUS if offer else 0)
+
+        rated = [e.rating for e in endorsements if e.rating]
+        public = business_card.public_business_fields(request, biz, prefs)
+        recommenders = []
+        for e in endorsements[:FEED_RECOMMENDERS_SHOWN]:
+            r = e.recommender
+            saved = people[r.id]["saved_name"]
+            recommenders.append({
+                "user_id": r.id,
+                "exi_id": r.exi_id,
+                "name": saved or _display_name(r),
+                "avatar_url": _avatar(request, r),
+                "rating": e.rating,
+                "tags": list(e.tags or []),
+                "note": e.note,
+                "recommended_at": e.updated_at.isoformat(),
+            })
+
+        conv = conv_with.get(biz.id)
+        cards.append({
+            "business": {
+                "id": biz.id,
+                "exi_id": biz.exi_id,
+                "name": _business_name(biz, prefs),
+                "category": public["category"],
+                "city": public["city"],
+                "logo_url": business_card.logo_url(request, biz, prefs, fallback_to_photo=False),
+                "is_verified": public["is_verified"],
+            },
+            "media": card_media(request, biz, prefs),
+            "offer": offer,
+            "recommenders": recommenders,
+            "recommender_count": len(endorsements),
+            "average_rating": round(sum(rated) / len(rated), 1) if rated else None,
+            "conversation_id": str(conv) if conv else None,
+            "recommended_at": max(e.updated_at for e in endorsements).isoformat(),
+            "score": round(score, 4),
+        })
+
+    cards.sort(key=lambda c: (c["score"], c["recommended_at"]), reverse=True)
+    return cards[:limit]
+
+
+class FriendRecommendationsView(APIView):
+    """``GET /api/discovery/friend-recommendations/?limit=10``"""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        raw = request.query_params.get("limit")
+        limit = FEED_DEFAULT_LIMIT
+        if raw and re.fullmatch(r"\d{1,3}", raw):
+            limit = max(1, min(int(raw), FEED_MAX_LIMIT))
+        results = build_friend_feed(request, request.user, limit=limit)
+        return Response({"count": len(results), "results": results})

@@ -176,6 +176,11 @@ from .views import (
     VaultHistoryView,
 )
 from .contact_discovery import ContactSyncView
+from .endorsements import (
+    BusinessEndorsementView,
+    FriendRecommendationsView,
+    MyEndorsementsView,
+)
 from .profile_visibility import ProfileVisibilityView
 from .privacy_flow import (
     PrivacyFlowView,
@@ -394,6 +399,7 @@ urlpatterns = [
     path("discovery/events/", DiscoveryEventsView.as_view()),
     path("discovery/offers/", DiscoveryOffersView.as_view()),
     path("discovery/ai-recommendations/", AIRecommendationsView.as_view()),
+    path("discovery/friend-recommendations/", FriendRecommendationsView.as_view()),
 
     # Business
     path("business/onboarding/", BusinessOnboardingOverviewView.as_view()),
@@ -410,6 +416,8 @@ urlpatterns = [
     path("business/recommend/", BusinessRecommendView.as_view()),
     path("business/<int:business_id>/recommend/", BusinessRecommendView.as_view()),
     path("business/recommend/recipients/", RecommendRecipientsView.as_view()),
+    path("business/endorsements/mine/", MyEndorsementsView.as_view()),
+    path("business/<str:business_identifier>/endorsement/", BusinessEndorsementView.as_view()),
     path("business/say-hi/", BusinessSayHiView.as_view()),
     path("business/<str:business_identifier>/say-hi/", BusinessSayHiView.as_view()),
     path("business/<str:business_identifier>/public/", PublicBusinessProfileView.as_view()),

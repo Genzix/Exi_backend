@@ -378,6 +378,16 @@ class BusinessOnboardingTests(APITestCase):
         self.assertIsNone(card["business"])
         self.assertEqual(card["display_name"], "Venkki")
 
+    def test_hours_saved_only_in_onboarding_still_show(self):
+        self._live()
+        prefs = user_preferences.get_section_preferences(self.owner.id, "business")
+        prefs.pop("working_hours", None)
+        user_preferences.replace_section_preferences(self.owner.id, "business", prefs)
+        card = self._chat_card_seen_by_viewer(self._direct_chat())
+        self.assertEqual(card["business"]["working_hours"]["monday"]["open"], "09:00")
+        public = self.client.get(f"/api/business/{self.owner.exi_id}/public/").json()
+        self.assertEqual(public["working_hours"]["tuesday"]["close"], "19:00")
+
     def test_inbox_names_the_business(self):
         self._live()
         chat = self._direct_chat()

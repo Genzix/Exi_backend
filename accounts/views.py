@@ -4660,7 +4660,7 @@ class PublicBusinessProfileView(APIView):
         is_owner = bool(request.user and request.user.is_authenticated and request.user.id == biz_user.id)
         card = business_card.public_business_fields(request, biz_user, biz_prefs, viewer_is_owner=is_owner)
         categories = biz_prefs.get("categories", ["General"])
-        opening_status = _calculate_opening_status(biz_prefs.get("working_hours", {}))
+        opening_status = _calculate_opening_status(business_card.working_hours_of(biz_prefs))
         endorsements = biz_prefs.get("endorsements", [])
         rec_count = biz_prefs.get("recommendation_count", len(endorsements))
         review_count = biz_prefs.get("review_count", 0)
@@ -4701,7 +4701,7 @@ class PublicBusinessProfileView(APIView):
             "review_count": review_count,
             "recommendation_count": rec_count,
             "social_proof": social_proof,
-            "working_hours": biz_prefs.get("working_hours", {}) if card["show_hours"] else {},
+            "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
             "social_links": biz_prefs.get("social_links", {}),
             "catalog": biz_prefs.get("products", []),
             "offers": biz_prefs.get("offers", []),
@@ -5873,7 +5873,7 @@ class UserQRCodeView(APIView):
             # Step 2 & 3: Identified as Business; display profile with catalog, opening status, recommendation count, social proof
             biz_prefs = get_section_preferences(target.id, "business") or {}
             categories = biz_prefs.get("categories", ["General"])
-            opening_status = _calculate_opening_status(biz_prefs.get("working_hours", {}))
+            opening_status = _calculate_opening_status(business_card.working_hours_of(biz_prefs))
             endorsements = biz_prefs.get("endorsements", [])
             rating = biz_prefs.get("rating", 4.9)
             rec_count = biz_prefs.get("recommendation_count", len(endorsements))
@@ -5909,6 +5909,7 @@ class UserQRCodeView(APIView):
                         ] if b
                     ],
                 },
+                "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
                 "catalog": biz_prefs.get("products", []),
                 "share_url": share_url,
             }
