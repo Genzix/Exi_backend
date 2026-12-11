@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from django.contrib.auth import get_user_model
 from rest_framework import generics, permissions, status
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -4157,21 +4158,94 @@ class BusinessSetupView(APIView):
         })
 
 
+_PRODUCT_IMAGE_ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+_PRODUCT_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _save_product_image(user, upload):
+    """Store an uploaded product image and return its absolute-path URL fragment."""
+    name = os.path.basename(str(upload.name or "")).strip() or "image"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext not in _PRODUCT_IMAGE_ALLOWED_EXTENSIONS:
+        raise ValueError("Image must be a JPG, PNG, or WebP file.")
+    if upload.size > _PRODUCT_IMAGE_MAX_BYTES:
+        raise ValueError("Image must be under 10 MB.")
+    path = default_storage.save(
+        f"business/products/{user.id}/{uuid.uuid4().hex}/{name}", upload
+    )
+    return path
+
+
+def _product_image_url(request, path):
+    if not path:
+        return ""
+    return _build_media_url(request, path)
+
+
+def _serialize_product(request, product):
+    """Return the product dict with a resolved image_url."""
+    out = dict(product)
+    out["image_url"] = _product_image_url(request, product.get("image_path") or "") or product.get("image_url", "")
+    out.pop("image_path", None)
+    return out
+
+
 class BusinessProductsView(APIView):
     """
-    GET  /api/business/products/  — List products/services
-    POST /api/business/products/  — Add product/service
+    GET  /api/business/products/           — List products/services
+                                             ?category=  filter by category
+                                             ?available=true/false  filter by availability
+                                             ?limit=20&offset=0  pagination
+    POST /api/business/products/           — Add product/service (multipart or JSON)
+                                             Supports image file upload via `image` field
     """
     permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request):
+        from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
         prefs = get_section_preferences(request.user.id, "business")
+        products = prefs.get("products", [])
+
+        # Filter by category
+        category_filter = (request.query_params.get("category") or "").strip().lower()
+        if category_filter:
+            products = [p for p in products if category_filter in (p.get("category") or "").lower()]
+
+        # Filter by availability
+        available_param = request.query_params.get("available")
+        if available_param in ("true", "1"):
+            products = [p for p in products if p.get("is_available", True)]
+        elif available_param in ("false", "0"):
+            products = [p for p in products if not p.get("is_available", True)]
+
+        total = len(products)
+
+        # Pagination
+        try:
+            limit = max(1, min(100, int(request.query_params.get("limit", 20))))
+            offset = max(0, int(request.query_params.get("offset", 0)))
+        except (TypeError, ValueError):
+            limit, offset = 20, 0
+
+        page = products[offset: offset + limit]
+
+        # Collect distinct categories for the filter UI
+        all_categories = sorted({p.get("category") or "" for p in prefs.get("products", []) if p.get("category")})
+
         return Response({
-            "products": prefs.get("products", []),
-            "total": len(prefs.get("products", [])),
+            "products": [_serialize_product(request, p) for p in page],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + limit < total,
+            "categories": all_categories,
         })
 
     def post(self, request):
+        if not request.user.is_business:
+            return Response({"detail": "Only business accounts can add products."}, status=status.HTTP_403_FORBIDDEN)
+
         name = (request.data.get("name") or "").strip()
         if not name:
             return Response({"detail": "Product/service name is required."}, status=status.HTTP_400_BAD_REQUEST)
@@ -4179,30 +4253,43 @@ class BusinessProductsView(APIView):
         prefs = get_section_preferences(request.user.id, "business")
         products = prefs.get("products", [])
 
-        import uuid
+        image_path = ""
+        image_url = (request.data.get("image_url") or "")[:512]
+        upload = request.FILES.get("image")
+        if upload:
+            try:
+                image_path = _save_product_image(request.user, upload)
+                image_url = ""  # stored path takes precedence
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
         product = {
             "id": str(uuid.uuid4()),
             "name": name[:100],
             "description": (request.data.get("description") or "")[:500],
+            "category": (request.data.get("category") or "")[:50],
             "price": str(request.data.get("price") or "")[:50],
             "currency": (request.data.get("currency") or "INR")[:10],
-            "image_url": (request.data.get("image_url") or "")[:512],
+            "image_path": image_path,
+            "image_url": image_url,
             "is_available": bool(request.data.get("is_available", True)),
             "created_at": timezone.now().isoformat(),
+            "updated_at": timezone.now().isoformat(),
         }
         products.append(product)
         prefs["products"] = products
         update_section_preferences(request.user.id, "business", prefs)
-        return Response(product, status=status.HTTP_201_CREATED)
+        return Response(_serialize_product(request, product), status=status.HTTP_201_CREATED)
 
 
 class BusinessProductDetailView(APIView):
     """
     GET    /api/business/products/<product_id>/  — Get product
-    PATCH  /api/business/products/<product_id>/  — Update product
-    DELETE /api/business/products/<product_id>/  — Delete product
+    PATCH  /api/business/products/<product_id>/  — Update product (supports image upload)
+    DELETE /api/business/products/<product_id>/  — Delete product (also removes stored image)
     """
     permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def _find(self, products, product_id):
         for i, p in enumerate(products):
@@ -4215,36 +4302,142 @@ class BusinessProductDetailView(APIView):
         _, product = self._find(prefs.get("products", []), product_id)
         if product is None:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
-        return Response(product)
+        return Response(_serialize_product(request, product))
 
     def patch(self, request, product_id):
+        if not request.user.is_business:
+            return Response({"detail": "Only business accounts can update products."}, status=status.HTTP_403_FORBIDDEN)
+
         prefs = get_section_preferences(request.user.id, "business")
         products = prefs.get("products", [])
         idx, product = self._find(products, product_id)
         if product is None:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        for field in ("name", "description", "price", "currency", "image_url"):
+        field_limits = {"name": 100, "description": 500, "price": 50, "currency": 10, "image_url": 512, "category": 50}
+        for field, maxlen in field_limits.items():
             if field in request.data:
-                product[field] = str(request.data[field] or "")[:{"name": 100, "description": 500, "price": 50, "currency": 10, "image_url": 512}.get(field, 255)]
+                product[field] = str(request.data[field] or "")[:maxlen]
         if "is_available" in request.data:
             product["is_available"] = bool(request.data["is_available"])
 
+        # Handle new image upload
+        upload = request.FILES.get("image")
+        if upload:
+            try:
+                old_path = product.get("image_path") or ""
+                product["image_path"] = _save_product_image(request.user, upload)
+                product["image_url"] = ""  # stored path takes precedence
+                if old_path:
+                    try:
+                        default_storage.delete(old_path)
+                    except Exception:
+                        pass
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        product["updated_at"] = timezone.now().isoformat()
         products[idx] = product
         prefs["products"] = products
         update_section_preferences(request.user.id, "business", prefs)
-        return Response(product)
+        return Response(_serialize_product(request, product))
 
     def delete(self, request, product_id):
+        if not request.user.is_business:
+            return Response({"detail": "Only business accounts can delete products."}, status=status.HTTP_403_FORBIDDEN)
+
         prefs = get_section_preferences(request.user.id, "business")
         products = prefs.get("products", [])
-        idx, _ = self._find(products, product_id)
+        idx, product = self._find(products, product_id)
         if idx is None:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Clean up stored image file
+        image_path = (product or {}).get("image_path") or ""
+        if image_path:
+            try:
+                default_storage.delete(image_path)
+            except Exception:
+                pass
+
         products.pop(idx)
         prefs["products"] = products
         update_section_preferences(request.user.id, "business", prefs)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class BusinessProductImageView(APIView):
+    """
+    POST  /api/business/products/<product_id>/image/  — Upload or replace product image
+    DELETE /api/business/products/<product_id>/image/ — Remove product image
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def _find(self, products, product_id):
+        for i, p in enumerate(products):
+            if p.get("id") == product_id:
+                return i, p
+        return None, None
+
+    def post(self, request, product_id):
+        if not request.user.is_business:
+            return Response({"detail": "Only business accounts can upload product images."}, status=status.HTTP_403_FORBIDDEN)
+
+        upload = request.FILES.get("image")
+        if not upload:
+            return Response({"detail": "No image file provided."}, status=status.HTTP_400_BAD_REQUEST)
+
+        prefs = get_section_preferences(request.user.id, "business")
+        products = prefs.get("products", [])
+        idx, product = self._find(products, product_id)
+        if product is None:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            old_path = product.get("image_path") or ""
+            product["image_path"] = _save_product_image(request.user, upload)
+            product["image_url"] = ""
+            product["updated_at"] = timezone.now().isoformat()
+            if old_path:
+                try:
+                    default_storage.delete(old_path)
+                except Exception:
+                    pass
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        products[idx] = product
+        prefs["products"] = products
+        update_section_preferences(request.user.id, "business", prefs)
+        return Response({
+            "detail": "Product image uploaded.",
+            "image_url": _product_image_url(request, product["image_path"]),
+        })
+
+    def delete(self, request, product_id):
+        if not request.user.is_business:
+            return Response({"detail": "Only business accounts can remove product images."}, status=status.HTTP_403_FORBIDDEN)
+
+        prefs = get_section_preferences(request.user.id, "business")
+        products = prefs.get("products", [])
+        idx, product = self._find(products, product_id)
+        if product is None:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        old_path = product.get("image_path") or ""
+        if old_path:
+            try:
+                default_storage.delete(old_path)
+            except Exception:
+                pass
+        product["image_path"] = ""
+        product["image_url"] = ""
+        product["updated_at"] = timezone.now().isoformat()
+        products[idx] = product
+        prefs["products"] = products
+        update_section_preferences(request.user.id, "business", prefs)
+        return Response({"detail": "Product image removed."}, status=status.HTTP_200_OK)
 
 
 class BusinessOffersView(APIView):
