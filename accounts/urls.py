@@ -181,6 +181,13 @@ from .views import (
     VaultDocumentDetailView,
     VaultDocumentShareView,
     VaultHistoryView,
+    OfferHelpListCreateView,
+    OfferHelpDetailView,
+    OfferHelpRespondView,
+    GiveawayListCreateView,
+    GiveawayDetailView,
+    GiveawayEnterView,
+    GiveawayDrawView,
 )
 from .contact_discovery import ContactSyncView
 from .endorsements import (
@@ -496,4 +503,13 @@ urlpatterns = [
     path("vault/documents/<str:doc_id>/share/", VaultDocumentShareView.as_view()),
     path("vault/shared-with-me/", VaultDocumentShareView.as_view()),
     path("vault/history/", VaultHistoryView.as_view()),
+
+    # Community: Offer Help & Giveaways
+    path("community/offer-help/", OfferHelpListCreateView.as_view()),
+    path("community/offer-help/<str:offer_id>/", OfferHelpDetailView.as_view()),
+    path("community/offer-help/<str:offer_id>/respond/", OfferHelpRespondView.as_view()),
+    path("giveaways/", GiveawayListCreateView.as_view()),
+    path("giveaways/<str:giveaway_id>/", GiveawayDetailView.as_view()),
+    path("giveaways/<str:giveaway_id>/enter/", GiveawayEnterView.as_view()),
+    path("giveaways/<str:giveaway_id>/draw/", GiveawayDrawView.as_view()),
 ]

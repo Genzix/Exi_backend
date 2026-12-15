@@ -8461,3 +8461,149 @@ class GoogleDriveDisconnectView(APIView):
     delete = post
 
 
+
+
+
+# ============================================================
+# COMMUNITY: OFFER HELP & GIVEAWAYS
+# ============================================================
+
+class OfferHelpListCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .community import list_help_offers
+
+        mine = request.query_params.get("mine", "false").lower() == "true"
+        offers = list_help_offers(
+            request.user,
+            category=request.query_params.get("category"),
+            city=request.query_params.get("city"),
+            q=request.query_params.get("q"),
+            mine=mine,
+        )
+        return Response({"count": len(offers), "offers": offers})
+
+    def post(self, request):
+        from .community import create_help_offer
+
+        rec, err = create_help_offer(request.user, request.data)
+        if err:
+            return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(rec, status=status.HTTP_201_CREATED)
+
+
+class OfferHelpDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, offer_id):
+        from .community import get_help_offer
+
+        rec = get_help_offer(offer_id)
+        if not rec:
+            return Response({"detail": "Offer not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(rec)
+
+    def patch(self, request, offer_id):
+        from .community import update_help_offer
+
+        rec, err, code = update_help_offer(offer_id, request.user, request.data)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(rec)
+
+    def delete(self, request, offer_id):
+        from .community import delete_help_offer
+
+        ok, msg, code = delete_help_offer(offer_id, request.user)
+        if not ok:
+            return Response({"detail": msg}, status=code)
+        return Response({"detail": msg}, status=status.HTTP_200_OK)
+
+
+class OfferHelpRespondView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, offer_id):
+        from .community import respond_help_offer
+
+        rec, err, code = respond_help_offer(offer_id, request.user, request.data.get("message", ""))
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(rec)
+
+
+class GiveawayListCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .community import list_giveaways
+
+        mine = request.query_params.get("mine", "false").lower() == "true"
+        items = list_giveaways(
+            request.user,
+            status_filter=request.query_params.get("status"),
+            mine=mine,
+            chat_id=request.query_params.get("chat_id"),
+        )
+        return Response({"count": len(items), "giveaways": items})
+
+    def post(self, request):
+        from .community import create_giveaway
+
+        rec, err = create_giveaway(request.user, request.data)
+        if err:
+            return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(rec, status=status.HTTP_201_CREATED)
+
+
+class GiveawayDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, giveaway_id):
+        from .community import get_giveaway
+
+        rec = get_giveaway(giveaway_id)
+        if not rec:
+            return Response({"detail": "Giveaway not found."}, status=status.HTTP_404_NOT_FOUND)
+        data = dict(rec)
+        data["entry_count"] = len(rec.get("participants") or [])
+        data["has_entered"] = request.user.id in (rec.get("participants") or [])
+        return Response(data)
+
+    def delete(self, request, giveaway_id):
+        from .community import delete_giveaway
+
+        ok, msg, code = delete_giveaway(giveaway_id, request.user)
+        if not ok:
+            return Response({"detail": msg}, status=code)
+        return Response({"detail": msg}, status=status.HTTP_200_OK)
+
+
+class GiveawayEnterView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, giveaway_id):
+        from .community import enter_giveaway
+
+        rec, err, code = enter_giveaway(giveaway_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response({
+            "detail": "Entered giveaway.",
+            "giveaway_id": giveaway_id,
+            "entry_count": len(rec.get("participants") or []),
+            "has_entered": True,
+        })
+
+
+class GiveawayDrawView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, giveaway_id):
+        from .community import draw_giveaway_winners
+
+        rec, err, code = draw_giveaway_winners(giveaway_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(rec)
