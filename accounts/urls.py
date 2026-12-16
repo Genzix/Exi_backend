@@ -167,6 +167,7 @@ from .views import (
     EXICardView,
     PublicEXICardView,
     EditProfileView,
+    ProfilePhotoUploadView,
     # 2. Share profile Health Card
     HealthCardView,
     HealthEmergencyContactView,
@@ -243,6 +244,8 @@ urlpatterns = [
     path("profile/exi-card/", EXICardView.as_view()),
     path("profile/card/<str:exi_id>/", PublicEXICardView.as_view()),
     path("profile/edit/", EditProfileView.as_view()),
+    path("profile/photo/", ProfilePhotoUploadView.as_view()),
+    path("account/profile/photo/", ProfilePhotoUploadView.as_view()),
     # Must stay above profile/<exi_id>/ or "visibility" is read as an exi ID.
     path("profile/visibility/", ProfileVisibilityView.as_view()),
     path("profile/<str:exi_id>/", ProfileByExiIdView.as_view()),

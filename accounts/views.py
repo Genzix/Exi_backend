@@ -5878,9 +5878,6 @@ class ContactDetailView(APIView):
 
     def delete(self, request, contact_id):
         contacts = self._get_contacts(request.user.id)
-        initial_len = len(contacts)
-        contacts = [c for c in contacts if c.get("id") != contact_id]
-        if len(contacts) == initial_len:
         target_contact = next((c for c in contacts if c.get("id") == contact_id), None)
         if not target_contact:
             return Response({"detail": "Contact not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -6656,7 +6653,9 @@ class EditProfileView(APIView):
 
         photo_file = request.FILES.get("profile_photo") or request.FILES.get("photo") or request.FILES.get("avatar")
         if photo_file:
-            user.profile_photo = photo_file
+            ok, err = _save_validated_profile_photo(user, photo_file)
+            if not ok:
+                return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
 
         user.save()
 
@@ -6692,6 +6691,120 @@ class EditProfileView(APIView):
         }, status=status.HTTP_200_OK)
 
     put = patch
+
+
+def _save_validated_profile_photo(user, photo_file):
+    """
+    Validate an uploaded image with Pillow before touching `user.profile_photo`.
+    Retains the previous image if validation or storage fails.
+    Returns (ok: bool, error_detail: str | None).
+    """
+    from PIL import Image, UnidentifiedImageError
+
+    max_bytes = 5 * 1024 * 1024
+    if getattr(photo_file, "size", 0) > max_bytes:
+        return False, "Profile photo must be 5 MB or smaller."
+
+    try:
+        pos = photo_file.tell()
+    except Exception:
+        pos = 0
+
+    try:
+        img = Image.open(photo_file)
+        img.verify()
+    except (UnidentifiedImageError, Exception):
+        return False, "Invalid image file."
+    finally:
+        try:
+            photo_file.seek(pos)
+        except Exception:
+            pass
+
+    previous_photo_name = user.profile_photo.name if user.profile_photo else None
+    try:
+        user.profile_photo = photo_file
+        user.save(update_fields=["profile_photo"])
+    except Exception as exc:
+        if previous_photo_name:
+            user.profile_photo.name = previous_photo_name
+        return False, f"Failed to store profile photo: {exc}"
+
+    return True, None
+
+
+class ProfilePhotoUploadView(APIView):
+    """
+    POST / PUT / PATCH /api/profile/photo/ - Upload & validate profile photo
+    DELETE /api/profile/photo/               - Remove profile photo
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        photo_file = (
+            request.FILES.get("profile_photo")
+            or request.FILES.get("photo")
+            or request.FILES.get("avatar")
+            or request.FILES.get("file")
+        )
+        if not photo_file:
+            return Response(
+                {"detail": "An image file (profile_photo, photo, avatar, or file) is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ok, err = _save_validated_profile_photo(request.user, photo_file)
+        if not ok:
+            return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+
+        profile_data = ProfileSerializer(request.user, context={"request": request}).data
+        try:
+            from asgiref.sync import async_to_sync
+            from channels.layers import get_channel_layer
+
+            channel_layer = get_channel_layer()
+            if channel_layer is not None:
+                async_to_sync(channel_layer.group_send)(
+                    f"user_calls_{request.user.id}",
+                    {
+                        "type": "notification_event",
+                        "event_type": "profile_photo_updated",
+                        "payload": {
+                            "user_id": request.user.id,
+                            "profile_photo": profile_data.get("profile_photo"),
+                            "profile_photo_thumb": profile_data.get("profile_photo_thumb"),
+                        },
+                        "badge_count": 0,
+                    },
+                )
+        except Exception:
+            pass
+
+        return Response(
+            {
+                "detail": "Profile photo uploaded successfully.",
+                "profile_photo": profile_data.get("profile_photo"),
+                "profile_photo_thumb": profile_data.get("profile_photo_thumb"),
+                "user": profile_data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    put = post
+    patch = post
+
+    def delete(self, request):
+        if request.user.profile_photo:
+            request.user.profile_photo.delete(save=False)
+            request.user.profile_photo = None
+            request.user.save(update_fields=["profile_photo"])
+        return Response(
+            {
+                "detail": "Profile photo removed.",
+                "user": ProfileSerializer(request.user, context={"request": request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 # ============================================================
