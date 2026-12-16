@@ -445,6 +445,7 @@ urlpatterns = [
     path("business/products/", BusinessProductsView.as_view()),
     path("business/products/<str:product_id>/", BusinessProductDetailView.as_view()),
     path("business/products/<str:product_id>/image/", BusinessProductImageView.as_view()),
+    path("business/products/<str:product_id>/images/", BusinessProductImageView.as_view()),
     path("business/offers/", BusinessOffersView.as_view()),
     path("business/customer-chat/", BusinessCustomerChatView.as_view()),
     path("business/ready-to-send/", ReadyToSendListView.as_view()),

@@ -87,6 +87,7 @@ class ProfileSerializer(serializers.ModelSerializer):
     about = serializers.CharField(source="bio", read_only=True)
     google_connected = serializers.SerializerMethodField()
     google_drive_connected = serializers.SerializerMethodField()
+    profile_photo = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -136,6 +137,10 @@ class ProfileSerializer(serializers.ModelSerializer):
         from .user_preferences import get_google_drive_status
         return get_google_drive_status(obj.id)["google_drive_connected"]
 
+    def get_profile_photo(self, obj):
+        from .utils import get_profile_photo_url
+        return get_profile_photo_url(obj, self.context.get("request"))
+
 
 class PrivacyMaskedProfileMixin(serializers.Serializer):
     """Hides online status, last seen, photo, exi_id, and bio per the profile owner's settings."""
@@ -167,9 +172,9 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
     def get_profile_photo(self, obj):
         if not obj.profile_photo or not self._visible(obj)["profile_photo"]:
             return None
-        request = self.context.get("request")
-        url = obj.profile_photo.url
-        return request.build_absolute_uri(url) if request else url
+        from .utils import get_profile_photo_url
+
+        return get_profile_photo_url(obj, self.context.get("request"))
 
     def get_profile_photo_thumb(self, obj):
         if not obj.profile_photo or not self._visible(obj)["profile_photo"]:

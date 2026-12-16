@@ -4182,10 +4182,46 @@ def _product_image_url(request, path):
     return _build_media_url(request, path)
 
 
+def _sync_product_cover(product):
+    images = list(product.get("images") or [])
+    if not images:
+        product["cover_image_id"] = None
+        product["image_path"] = ""
+        return
+    cover_id = product.get("cover_image_id")
+    cover = next((img for img in images if img.get("id") == cover_id), None) or images[0]
+    for img in images:
+        img["is_cover"] = img.get("id") == cover.get("id")
+    product["cover_image_id"] = cover.get("id")
+    product["image_path"] = cover.get("path") or ""
+    product["images"] = images
+
+
 def _serialize_product(request, product):
-    """Return the product dict with a resolved image_url."""
+    """Return the product dict with resolved cover `image_url`, `cover_image_id`, and `images` gallery."""
     out = dict(product)
-    out["image_url"] = _product_image_url(request, product.get("image_path") or "") or product.get("image_url", "")
+    raw_images = list(product.get("images") or [])
+    cover_id = product.get("cover_image_id")
+    gallery = []
+    for img in raw_images:
+        if not isinstance(img, dict):
+            continue
+        url = _product_image_url(request, img.get("path") or "") or img.get("url", "")
+        gallery.append({
+            "id": img.get("id"),
+            "url": url,
+            "is_cover": bool(img.get("id") == cover_id or img.get("is_cover")),
+        })
+
+    cover_url = _product_image_url(request, product.get("image_path") or "") or product.get("image_url", "")
+    if not gallery and cover_url:
+        legacy_id = cover_id or "cover"
+        gallery = [{"id": legacy_id, "url": cover_url, "is_cover": True}]
+        cover_id = legacy_id
+
+    out["image_url"] = cover_url
+    out["cover_image_id"] = cover_id
+    out["images"] = gallery
     out.pop("image_path", None)
     return out
 
@@ -4253,14 +4289,27 @@ class BusinessProductsView(APIView):
         prefs = get_section_preferences(request.user.id, "business")
         products = prefs.get("products", [])
 
+        uploads = request.FILES.getlist("images") or request.FILES.getlist("image") or request.FILES.getlist("file")
+        gallery = []
         image_path = ""
         image_url = (request.data.get("image_url") or "")[:512]
-        upload = request.FILES.get("image")
-        if upload:
+        if uploads:
             try:
-                image_path = _save_product_image(request.user, upload)
-                image_url = ""  # stored path takes precedence
+                for idx_u, upload in enumerate(uploads):
+                    saved_path = _save_product_image(request.user, upload)
+                    gallery.append({
+                        "id": str(uuid.uuid4()),
+                        "path": saved_path,
+                        "is_cover": idx_u == 0,
+                    })
+                image_path = gallery[0]["path"]
+                image_url = ""
             except ValueError as exc:
+                for item in gallery:
+                    try:
+                        default_storage.delete(item["path"])
+                    except Exception:
+                        pass
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         product = {
@@ -4272,6 +4321,8 @@ class BusinessProductsView(APIView):
             "currency": (request.data.get("currency") or "INR")[:10],
             "image_path": image_path,
             "image_url": image_url,
+            "images": gallery,
+            "cover_image_id": gallery[0]["id"] if gallery else None,
             "is_available": bool(request.data.get("is_available", True)),
             "created_at": timezone.now().isoformat(),
             "updated_at": timezone.now().isoformat(),
@@ -4368,11 +4419,12 @@ class BusinessProductDetailView(APIView):
 
 class BusinessProductImageView(APIView):
     """
-    POST  /api/business/products/<product_id>/image/  — Upload or replace product image
-    DELETE /api/business/products/<product_id>/image/ — Remove product image
+    POST   /api/business/products/<product_id>/image(s)/ — Add (or replace) one or multiple gallery images
+    PATCH  /api/business/products/<product_id>/image(s)/ — Select cover_image_id or replace an image_id
+    DELETE /api/business/products/<product_id>/image(s)/ — Remove a specific image_id or all images
     """
     permission_classes = [permissions.IsAuthenticated]
-    parser_classes = [MultiPartParser, FormParser]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def _find(self, products, product_id):
         for i, p in enumerate(products):
@@ -4384,8 +4436,8 @@ class BusinessProductImageView(APIView):
         if not request.user.is_business:
             return Response({"detail": "Only business accounts can upload product images."}, status=status.HTTP_403_FORBIDDEN)
 
-        upload = request.FILES.get("image")
-        if not upload:
+        uploads = request.FILES.getlist("images") or request.FILES.getlist("image") or request.FILES.getlist("file")
+        if not uploads:
             return Response({"detail": "No image file provided."}, status=status.HTTP_400_BAD_REQUEST)
 
         prefs = get_section_preferences(request.user.id, "business")
@@ -4394,26 +4446,89 @@ class BusinessProductImageView(APIView):
         if product is None:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        replace_all = str(request.data.get("replace", "")).lower() in ("true", "1", "yes")
+        set_cover = str(request.data.get("set_cover", "")).lower() in ("true", "1", "yes")
+        existing_images = [] if replace_all else list(product.get("images") or [])
+
+        new_entries = []
         try:
-            old_path = product.get("image_path") or ""
-            product["image_path"] = _save_product_image(request.user, upload)
-            product["image_url"] = ""
-            product["updated_at"] = timezone.now().isoformat()
-            if old_path:
+            for f in uploads:
+                saved_path = _save_product_image(request.user, f)
+                new_entries.append({
+                    "id": str(uuid.uuid4()),
+                    "path": saved_path,
+                    "is_cover": False,
+                })
+        except ValueError as exc:
+            for item in new_entries:
                 try:
-                    default_storage.delete(old_path)
+                    default_storage.delete(item["path"])
                 except Exception:
                     pass
-        except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if replace_all:
+            for old_img in product.get("images") or []:
+                if old_img.get("path"):
+                    try:
+                        default_storage.delete(old_img["path"])
+                    except Exception:
+                        pass
+
+        product["images"] = existing_images + new_entries
+        if set_cover or not product.get("cover_image_id") or replace_all:
+            product["cover_image_id"] = new_entries[0]["id"]
+        product["image_url"] = ""
+        _sync_product_cover(product)
+        product["updated_at"] = timezone.now().isoformat()
 
         products[idx] = product
         prefs["products"] = products
         update_section_preferences(request.user.id, "business", prefs)
-        return Response({
-            "detail": "Product image uploaded.",
-            "image_url": _product_image_url(request, product["image_path"]),
-        })
+        return Response(_serialize_product(request, product), status=status.HTTP_200_OK)
+
+    def patch(self, request, product_id):
+        if not request.user.is_business:
+            return Response({"detail": "Only business accounts can update product images."}, status=status.HTTP_403_FORBIDDEN)
+
+        prefs = get_section_preferences(request.user.id, "business")
+        products = prefs.get("products", [])
+        idx, product = self._find(products, product_id)
+        if product is None:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        images = list(product.get("images") or [])
+        target_image_id = request.data.get("image_id")
+        upload = request.FILES.get("image") or request.FILES.get("file")
+
+        if upload and target_image_id:
+            target = next((img for img in images if img.get("id") == target_image_id), None)
+            if not target:
+                return Response({"detail": "Image not found."}, status=status.HTTP_404_NOT_FOUND)
+            try:
+                old_path = target.get("path") or ""
+                target["path"] = _save_product_image(request.user, upload)
+                if old_path:
+                    try:
+                        default_storage.delete(old_path)
+                    except Exception:
+                        pass
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        cover_id = request.data.get("cover_image_id")
+        if cover_id:
+            if not any(img.get("id") == cover_id for img in images):
+                return Response({"detail": "Cover image not found in product gallery."}, status=status.HTTP_404_NOT_FOUND)
+            product["cover_image_id"] = cover_id
+
+        product["images"] = images
+        _sync_product_cover(product)
+        product["updated_at"] = timezone.now().isoformat()
+        products[idx] = product
+        prefs["products"] = products
+        update_section_preferences(request.user.id, "business", prefs)
+        return Response(_serialize_product(request, product), status=status.HTTP_200_OK)
 
     def delete(self, request, product_id):
         if not request.user.is_business:
@@ -4425,19 +4540,46 @@ class BusinessProductImageView(APIView):
         if product is None:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        old_path = product.get("image_path") or ""
-        if old_path:
-            try:
-                default_storage.delete(old_path)
-            except Exception:
-                pass
-        product["image_path"] = ""
-        product["image_url"] = ""
+        target_id = request.query_params.get("image_id") or (request.data.get("image_id") if isinstance(request.data, dict) else None)
+        images = list(product.get("images") or [])
+
+        if target_id:
+            remaining = []
+            removed = None
+            for img in images:
+                if img.get("id") == target_id:
+                    removed = img
+                else:
+                    remaining.append(img)
+            if not removed:
+                return Response({"detail": "Image not found."}, status=status.HTTP_404_NOT_FOUND)
+            if removed.get("path"):
+                try:
+                    default_storage.delete(removed["path"])
+                except Exception:
+                    pass
+            product["images"] = remaining
+        else:
+            for img in images:
+                if img.get("path"):
+                    try:
+                        default_storage.delete(img["path"])
+                    except Exception:
+                        pass
+            if product.get("image_path"):
+                try:
+                    default_storage.delete(product["image_path"])
+                except Exception:
+                    pass
+            product["images"] = []
+            product["image_url"] = ""
+
+        _sync_product_cover(product)
         product["updated_at"] = timezone.now().isoformat()
         products[idx] = product
         prefs["products"] = products
         update_section_preferences(request.user.id, "business", prefs)
-        return Response({"detail": "Product image removed."}, status=status.HTTP_200_OK)
+        return Response(_serialize_product(request, product), status=status.HTTP_200_OK)
 
 
 class BusinessOffersView(APIView):
@@ -4600,16 +4742,9 @@ class BusinessRecommendView(APIView):
     """
     permission_classes = [permissions.IsAuthenticated]
 
-    def post(self, request, business_id=None):
-        import json
-        import uuid
-        from django.utils import timezone
-        from django.db.models import F
-        from chats.models import Conversation, ConversationParticipant, Message
-        from chats.utils import broadcast_chat_message, notify_new_message
-
-        biz_id = business_id or request.data.get("business_id")
-        biz_exi_id = request.data.get("business_exi_id")
+    def _resolve_business_user(self, request, business_id=None):
+        biz_id = business_id or request.data.get("business_id") or request.query_params.get("business_id")
+        biz_exi_id = request.data.get("business_exi_id") or request.query_params.get("business_exi_id")
 
         biz_user = None
         if biz_id:
@@ -4618,9 +4753,98 @@ class BusinessRecommendView(APIView):
                 biz_user = User.objects.filter(id=biz_id).first()
         if not biz_user and biz_exi_id:
             biz_user = User.objects.filter(exi_id=biz_exi_id).first()
+        if not biz_user and not biz_id and not biz_exi_id and getattr(request.user, "is_business", False):
+            biz_user = request.user
+        return biz_user
+
+    def _active_endorsements(self, biz_prefs):
+        from datetime import datetime
+        from django.utils import timezone
+        from django.utils.dateparse import parse_datetime
+
+        now = timezone.now()
+        active = []
+        for item in (biz_prefs.get("endorsements") or []):
+            exp_raw = item.get("expires_at")
+            if exp_raw:
+                exp_dt = parse_datetime(str(exp_raw))
+                if exp_dt is not None:
+                    if timezone.is_naive(exp_dt):
+                        exp_dt = timezone.make_aware(exp_dt, timezone.get_current_timezone())
+                    if exp_dt <= now:
+                        continue
+            active.append(item)
+        return active
+
+    def get(self, request, business_id=None):
+        biz_user = self._resolve_business_user(request, business_id)
+        if not biz_user:
+            return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        biz_prefs = get_section_preferences(biz_user.id, "business") or {}
+        active_endorsements = self._active_endorsements(biz_prefs)
+        return Response({
+            "business_id": biz_user.id,
+            "business_exi_id": biz_user.exi_id,
+            "recommendations_enabled": bool(biz_prefs.get("recommendations_enabled", True)),
+            "recommendation_topics": list(biz_prefs.get("recommendation_topics") or []),
+            "visibility_duration_days": biz_prefs.get("visibility_duration_days"),
+            "recommendation_count": len(active_endorsements) if active_endorsements else biz_prefs.get("recommendation_count", 0),
+            "endorsements": active_endorsements,
+        })
+
+    def patch(self, request, business_id=None):
+        biz_user = self._resolve_business_user(request, business_id)
+        if not biz_user or biz_user.id != request.user.id:
+            return Response({"detail": "Only the business owner can update recommendation settings."}, status=status.HTTP_403_FORBIDDEN)
+
+        biz_prefs = get_section_preferences(biz_user.id, "business") or {}
+        if "recommendations_enabled" in request.data:
+            biz_prefs["recommendations_enabled"] = bool(request.data.get("recommendations_enabled"))
+        if "recommendation_topics" in request.data:
+            topics = request.data.get("recommendation_topics") or []
+            if not isinstance(topics, list):
+                return Response({"detail": "recommendation_topics must be a list."}, status=status.HTTP_400_BAD_REQUEST)
+            biz_prefs["recommendation_topics"] = [str(t).strip() for t in topics if str(t).strip()]
+        if "visibility_duration_days" in request.data:
+            days = request.data.get("visibility_duration_days")
+            if days is not None:
+                try:
+                    days = int(days)
+                    if days <= 0:
+                        raise ValueError()
+                except (TypeError, ValueError):
+                    return Response({"detail": "visibility_duration_days must be a positive integer or null."}, status=status.HTTP_400_BAD_REQUEST)
+            biz_prefs["visibility_duration_days"] = days
+
+        update_section_preferences(biz_user.id, "business", biz_prefs)
+        return Response({
+            "business_id": biz_user.id,
+            "recommendations_enabled": bool(biz_prefs.get("recommendations_enabled", True)),
+            "recommendation_topics": list(biz_prefs.get("recommendation_topics") or []),
+            "visibility_duration_days": biz_prefs.get("visibility_duration_days"),
+        })
+
+    def post(self, request, business_id=None):
+        import json
+        import uuid
+        from datetime import timedelta
+        from django.utils import timezone
+        from django.db.models import F
+        from chats.models import Conversation, ConversationParticipant, Message
+        from chats.utils import broadcast_chat_message, notify_new_message
+
+        biz_user = self._resolve_business_user(request, business_id)
 
         if not biz_user:
             return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        biz_prefs = get_section_preferences(biz_user.id, "business") or {}
+        if not bool(biz_prefs.get("recommendations_enabled", True)):
+            return Response(
+                {"detail": "Recommendations are disabled for this business."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         conv_ids = request.data.get("conversation_ids") or []
         contact_ids = list(request.data.get("contact_ids") or [])
@@ -4642,23 +4866,45 @@ class BusinessRecommendView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        topic = (request.data.get("topic") or "").strip()
+        configured_topics = list(biz_prefs.get("recommendation_topics") or [])
+        if topic and configured_topics:
+            topic_map = {t.lower(): t for t in configured_topics}
+            if topic.lower() not in topic_map:
+                return Response(
+                    {"detail": "Invalid recommendation topic."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            topic = topic_map[topic.lower()]
+
+        active_endorsements = self._active_endorsements(biz_prefs)
+        if any(e.get("user_id") == request.user.id for e in active_endorsements):
+            return Response(
+                {"detail": "You have already recommended this business."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         note = (request.data.get("personal_message") or request.data.get("note") or "").strip()
+        duration_days = biz_prefs.get("visibility_duration_days")
+        expires_at = (
+            (timezone.now() + timedelta(days=int(duration_days))).isoformat()
+            if duration_days
+            else None
+        )
 
         # Step 6: Increment business recommendation counter AND save the endorsement
-        biz_prefs = get_section_preferences(biz_user.id, "business") or {}
-        biz_prefs["recommendation_count"] = biz_prefs.get("recommendation_count", 0) + 1
-
-        if note:
-            endorsements = biz_prefs.get("endorsements", [])
-            endorsement_record = {
-                "id": f"end-{uuid.uuid4().hex[:8]}",
-                "user_id": request.user.id,
-                "user_name": getattr(request.user, "display_name", None) or request.user.username,
-                "note": note,
-                "created_at": timezone.now().isoformat(),
-            }
-            endorsements.insert(0, endorsement_record)
-            biz_prefs["endorsements"] = endorsements[:50]
+        endorsement_record = {
+            "id": f"end-{uuid.uuid4().hex[:8]}",
+            "user_id": request.user.id,
+            "user_name": getattr(request.user, "display_name", None) or request.user.username,
+            "topic": topic or None,
+            "note": note,
+            "created_at": timezone.now().isoformat(),
+            "expires_at": expires_at,
+        }
+        active_endorsements.insert(0, endorsement_record)
+        biz_prefs["endorsements"] = active_endorsements[:50]
+        biz_prefs["recommendation_count"] = len(active_endorsements)
 
         update_section_preferences(biz_user.id, "business", biz_prefs)
 
@@ -6025,33 +6271,113 @@ class UserQRCodeView(APIView):
         })
 
     def post(self, request):
-        qr_data = (
+        from urllib.parse import urlparse, parse_qs
+
+        raw_input = (
             request.data.get("qr_data")
             or request.data.get("code")
             or request.data.get("image_data")
             or ""
-        ).strip()
+        )
+        if not isinstance(raw_input, str):
+            return Response({"detail": "Malformed EXI code."}, status=status.HTTP_400_BAD_REQUEST)
+
+        qr_data = raw_input.strip()
         if not qr_data:
             return Response({"detail": "qr_data is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Step 2: Resolve the code — parse scanner/gallery EXI URI variations
+        if any(ch.isspace() or ord(ch) < 32 for ch in qr_data):
+            return Response({"detail": "Malformed EXI code."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Parse optional expiration from query string (?exp=... or ?expires_at=...)
+        exp_raw = None
+        if "?" in qr_data:
+            base_part, query_part = qr_data.split("?", 1)
+            qs = parse_qs(query_part)
+            exp_raw = (qs.get("exp") or qs.get("expires_at") or [None])[0]
+            qr_data = base_part
+
+        if exp_raw is not None:
+            from datetime import datetime, timezone as dt_timezone
+            from django.utils.dateparse import parse_datetime
+            exp_dt = None
+            try:
+                exp_ts = float(exp_raw)
+                exp_dt = datetime.fromtimestamp(exp_ts, tz=dt_timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                exp_dt = parse_datetime(str(exp_raw))
+                if exp_dt is not None and timezone.is_naive(exp_dt):
+                    exp_dt = timezone.make_aware(exp_dt, dt_timezone.utc)
+            if exp_dt is None:
+                return Response({"detail": "Malformed EXI code expiration."}, status=status.HTTP_400_BAD_REQUEST)
+            if exp_dt <= timezone.now():
+                return Response({"detail": "EXI code has expired."}, status=status.HTTP_410_GONE)
+
+        # Resolve the code — parse scanner/gallery EXI URI variations
         raw_code = qr_data
         business_code = False
-        for prefix in ("exi://biz/", "exi://business/", "exi://user/", "/biz/", "/invite/", "/business/"):
-            if prefix in raw_code:
-                raw_code = raw_code.split(prefix)[-1]
-                business_code = "biz/" in prefix or "business/" in prefix
-                break
+        if "://" in qr_data:
+            parsed = urlparse(qr_data)
+            scheme = (parsed.scheme or "").lower()
+            if scheme == "exi":
+                host = (parsed.netloc or "").lower()
+                path_parts = [p for p in (parsed.path or "").split("/") if p]
+                if host in ("biz", "business") and len(path_parts) == 1:
+                    business_code = True
+                    raw_code = path_parts[0]
+                elif host == "user" and len(path_parts) == 1:
+                    raw_code = path_parts[0]
+                else:
+                    return Response({"detail": "Malformed EXI code."}, status=status.HTTP_400_BAD_REQUEST)
+            elif scheme in ("http", "https"):
+                path_parts = [p for p in (parsed.path or "").split("/") if p]
+                if len(path_parts) >= 2 and path_parts[-2] in ("biz", "business", "invite"):
+                    business_code = path_parts[-2] in ("biz", "business")
+                    raw_code = path_parts[-1]
+                else:
+                    return Response({"detail": "Malformed EXI code."}, status=status.HTTP_400_BAD_REQUEST)
+            else:
+                return Response({"detail": "Malformed EXI code."}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            for prefix in ("/biz/", "/invite/", "/business/"):
+                if raw_code.startswith(prefix):
+                    raw_code = raw_code[len(prefix):].strip("/")
+                    business_code = prefix in ("/biz/", "/business/")
+                    break
 
-        if "/" in raw_code:
-            raw_code = raw_code.split("/")[-1]
+        if not raw_code or "/" in raw_code or len(raw_code) > 128 or not re.match(r"^[A-Za-z0-9._@-]+$", raw_code):
+            return Response({"detail": "Malformed EXI code."}, status=status.HTTP_400_BAD_REQUEST)
 
         target = _find_user_by_exi_id(raw_code)
         if not target and raw_code.isdigit():
             target = User.objects.filter(id=int(raw_code), is_active=True).first()
 
         if not target:
-            return Response({"detail": "Invalid or expired EXI code."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"detail": "Invalid or unknown EXI code."}, status=status.HTTP_404_NOT_FOUND)
+
+        if target.id != request.user.id:
+            if BlockedUser.objects.filter(
+                Q(blocker=request.user, blocked=target) | Q(blocker=target, blocked=request.user)
+            ).exists():
+                return Response({"detail": "Invalid or unknown EXI code."}, status=status.HTTP_404_NOT_FOUND)
+
+            target_privacy = get_section_preferences(target.id, "privacy") or {}
+            if target_privacy.get("show_qr") is False:
+                return Response(
+                    {"detail": "This user has disabled QR code discovery."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            find_by_id = target_privacy.get("find_by_id", "everyone")
+            if find_by_id == "nobody":
+                return Response(
+                    {"detail": "This user cannot be found by EXI ID."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if find_by_id == "contacts" and not are_contacts(target, request.user):
+                return Response(
+                    {"detail": "This user only allows contacts to find them by EXI ID."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
         # A person's code shows whoever they present as right now, so an
         # owner who switched to their personal self is shown as a person. A
@@ -6725,6 +7051,8 @@ def _save_validated_profile_photo(user, photo_file):
     try:
         user.profile_photo = photo_file
         user.save(update_fields=["profile_photo"])
+        from .utils import bump_profile_photo_version
+        bump_profile_photo_version(user.id)
     except Exception as exc:
         if previous_photo_name:
             user.profile_photo.name = previous_photo_name
@@ -6798,6 +7126,8 @@ class ProfilePhotoUploadView(APIView):
             request.user.profile_photo.delete(save=False)
             request.user.profile_photo = None
             request.user.save(update_fields=["profile_photo"])
+        from .utils import bump_profile_photo_version
+        bump_profile_photo_version(request.user.id)
         return Response(
             {
                 "detail": "Profile photo removed.",

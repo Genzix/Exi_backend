@@ -43,6 +43,27 @@ def register_or_update_device(user, request, data=None):
     if not device_id:
         return None
 
+
+def bump_profile_photo_version(user_id):
+    """Bump cache-busting version for a user's profile photo across all devices."""
+    ver = str(int(time.time() * 1000))
+    cache.set(f"profile_photo_ver:{user_id}", ver, timeout=None)
+    return ver
+
+
+def get_profile_photo_url(user, request=None):
+    """Return authoritative, cache-busted profile_photo URL for `user`."""
+    if not user or not getattr(user, "profile_photo", None):
+        return None
+    url = user.profile_photo.url
+    if request:
+        url = request.build_absolute_uri(url)
+    ver = cache.get(f"profile_photo_ver:{user.id}")
+    if ver and "v=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}v={ver}"
+    return url
+
     defaults = {
         'device_name': data.get('device_name', ''),
         'platform': data.get('platform', 'unknown'),
@@ -195,6 +216,48 @@ def send_security_alert(user, pref_key, title, body, data=None):
         )
     except Exception:
         return None
+
+
+def bump_profile_photo_version(user_id):
+    """Bump cache-busting version for a user's profile photo across all devices."""
+    ver = str(int(time.time() * 1000))
+    cache.set(f"profile_photo_ver:{user_id}", ver, timeout=None)
+    return ver
+
+
+def get_profile_photo_url(user, request=None):
+    """Return authoritative, cache-busted profile_photo URL for `user`."""
+    if not user or not getattr(user, "profile_photo", None):
+        return None
+    url = user.profile_photo.url
+    if request:
+        url = request.build_absolute_uri(url)
+    ver = cache.get(f"profile_photo_ver:{user.id}")
+    if ver and "v=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}v={ver}"
+    return url
+
+
+def bump_profile_photo_version(user_id):
+    """Bump cache-busting version for a user's profile photo across all devices."""
+    ver = str(int(time.time() * 1000))
+    cache.set(f"profile_photo_ver:{user_id}", ver, timeout=None)
+    return ver
+
+
+def get_profile_photo_url(user, request=None):
+    """Return authoritative, cache-busted profile_photo URL for `user`."""
+    if not user or not getattr(user, "profile_photo", None):
+        return None
+    url = user.profile_photo.url
+    if request:
+        url = request.build_absolute_uri(url)
+    ver = cache.get(f"profile_photo_ver:{user.id}")
+    if ver and "v=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}v={ver}"
+    return url
 
 
 # ---------- Privacy controls ----------
@@ -472,6 +535,27 @@ def take_device_key_bundle(device):
     """Build a key bundle for a peer, consuming one one-time prekey if available."""
     if not device.supports_e2ee:
         return None
+
+
+def bump_profile_photo_version(user_id):
+    """Bump cache-busting version for a user's profile photo across all devices."""
+    ver = str(int(time.time() * 1000))
+    cache.set(f"profile_photo_ver:{user_id}", ver, timeout=None)
+    return ver
+
+
+def get_profile_photo_url(user, request=None):
+    """Return authoritative, cache-busted profile_photo URL for `user`."""
+    if not user or not getattr(user, "profile_photo", None):
+        return None
+    url = user.profile_photo.url
+    if request:
+        url = request.build_absolute_uri(url)
+    ver = cache.get(f"profile_photo_ver:{user.id}")
+    if ver and "v=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}v={ver}"
+    return url
 
     prekey = (
         DevicePreKey.objects.filter(device=device, consumed_at__isnull=True)
