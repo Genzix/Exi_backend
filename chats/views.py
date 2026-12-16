@@ -424,13 +424,64 @@ class DeleteChatView(APIView):
 
     def delete(self, request, chat_id):
         try:
-            participant = ConversationParticipant.objects.get(
+            participant = ConversationParticipant.objects.select_related("conversation").get(
                 user=request.user, conversation_id=chat_id
             )
-            participant.deleted_at = timezone.now()
+            conversation = participant.conversation
+            now = timezone.now()
+
+            if conversation.type == "group":
+                from .group_views import _get_group_meta, _save_group_meta, _drop_admin
+                meta = _get_group_meta(conversation.id) or {}
+                is_owner = meta.get("owner_id") == request.user.id
+                is_admin = request.user.id in (meta.get("admin_ids") or [])
+                role = "owner" if is_owner else ("admin" if is_admin else "member")
+
+                dissolve = bool(request.data.get("dissolve") or request.data.get("delete_for_everyone"))
+                if dissolve:
+                    if not (is_owner or is_admin):
+                        return Response(
+                            {"detail": "Only group owners or admins can delete the group."},
+                            status=status.HTTP_403_FORBIDDEN,
+                        )
+                    ConversationParticipant.objects.filter(
+                        conversation=conversation, deleted_at__isnull=True
+                    ).update(deleted_at=now, is_pinned=False, is_archived=False, unread_count=0)
+                    meta["dissolved"] = True
+                    _save_group_meta(conversation.id, meta)
+                    from .media_retention import refresh_purge_schedule
+                    refresh_purge_schedule(conversation.id)
+                    return Response({
+                        "chat_id": str(chat_id),
+                        "detail": "Group deleted successfully.",
+                        "role": role,
+                        "is_deleted": True,
+                        "dissolved": True,
+                        "deleted_at": now.isoformat(),
+                    })
+
+                # Ordinary member (or admin/owner doing local delete): exit group & delete local chat
+                participant.deleted_at = now
+                participant.is_pinned = False
+                participant.is_archived = False
+                participant.unread_count = 0
+                participant.save(update_fields=["deleted_at", "is_pinned", "is_archived", "unread_count"])
+                if is_admin and not is_owner:
+                    _drop_admin(conversation.id, meta, request.user.id)
+                return Response({
+                    "chat_id": str(chat_id),
+                    "detail": "Exited group and deleted local chat.",
+                    "role": role,
+                    "is_deleted": True,
+                    "dissolved": False,
+                    "deleted_at": participant.deleted_at.isoformat(),
+                })
+
+            participant.deleted_at = now
             participant.is_pinned = False
             participant.is_archived = False
-            participant.save(update_fields=["deleted_at", "is_pinned", "is_archived"])
+            participant.unread_count = 0
+            participant.save(update_fields=["deleted_at", "is_pinned", "is_archived", "unread_count"])
             return Response({
                 "chat_id": str(chat_id),
                 "detail": "Chat deleted successfully.",

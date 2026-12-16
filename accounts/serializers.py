@@ -184,7 +184,13 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
         return thumb_url(obj.profile_photo, self.context.get("request"))
 
     def get_is_online(self, obj):
-        return obj.is_online if self._visible(obj)["online_status"] else None
+        if not self._visible(obj)["online_status"]:
+            return None
+        if not obj.is_online or not obj.last_seen:
+            return False
+        from datetime import timedelta
+        from django.utils import timezone
+        return (timezone.now() - obj.last_seen) <= timedelta(minutes=5)
 
     def get_last_seen(self, obj):
         # Return a string, like every other DateTimeField: this data is also

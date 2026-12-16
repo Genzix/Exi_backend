@@ -1326,7 +1326,10 @@ class GroupLeaveView(APIView):
             _save_group_meta(group_id, meta)
 
         participant.deleted_at = timezone.now()
-        participant.save(update_fields=["deleted_at"])
+        participant.is_pinned = False
+        participant.is_archived = False
+        participant.unread_count = 0
+        participant.save(update_fields=["deleted_at", "is_pinned", "is_archived", "unread_count"])
         _drop_admin(group_id, meta, request.user.id)
         _announce_roles_changed(conversation, meta, request.user)
         return Response({"detail": "You have left the group."})
@@ -1353,14 +1356,17 @@ class GroupDismissView(APIView):
 
         ConversationParticipant.objects.filter(
             conversation=conversation, deleted_at__isnull=True
-        ).update(deleted_at=timezone.now())
+        ).update(deleted_at=timezone.now(), is_pinned=False, is_archived=False, unread_count=0)
         # A bulk update sends no signals: let waiting media go explicitly.
         from .media_retention import refresh_purge_schedule
         refresh_purge_schedule(conversation.id)
 
         meta["dissolved"] = True
         _save_group_meta(group_id, meta)
-        return Response({"detail": "Group dissolved successfully."})
+        return Response({"detail": "Group dissolved successfully.", "dissolved": True})
+
+    def post(self, request, group_id):
+        return self.delete(request, group_id)
 
 
 # ==========================================
