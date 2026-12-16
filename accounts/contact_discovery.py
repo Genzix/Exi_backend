@@ -189,6 +189,31 @@ class ContactSyncView(APIView):
             for u in qs:
                 found.setdefault(u.tail, u)
 
+        from accounts.views import _upsert_user_contact, _resolve_matched_user_for_contact
+        from chats.chat_permissions import refresh_direct_chat_connection_state
+
+        sync_removals = bool(request.data.get("sync_removals", False)) if isinstance(request.data, dict) else False
+        if sync_removals:
+            prefs = get_section_preferences(me.id, "contacts") or {}
+            existing_list = list(prefs.get("contact_list", []) or [])
+            kept = []
+            removed_users = []
+            for item in existing_list:
+                if not isinstance(item, dict):
+                    continue
+                item_key = phone_key(item.get("phone_number") or "")
+                if item.get("addition_method") == "phone" and item_key and item_key not in by_key:
+                    u = _resolve_matched_user_for_contact(item)
+                    if u:
+                        removed_users.append(u)
+                    continue
+                kept.append(item)
+            if len(kept) != len(existing_list):
+                from accounts.user_preferences import update_section_preferences
+                update_section_preferences(me.id, "contacts", {"contact_list": kept})
+                for u in removed_users:
+                    refresh_direct_chat_connection_state(me, u)
+
         if not found:
             return Response({"checked": len(numbers), "count": 0, "matches": []})
 
@@ -202,6 +227,7 @@ class ContactSyncView(APIView):
         partners = _direct_chat_partner_ids(me)
 
         save_matches = bool(request.data.get("save_matches", False)) if isinstance(request.data, dict) else False
+        save_matches = bool(request.data.get("save_matches", True)) if isinstance(request.data, dict) else True
         saved_count = 0
 
         matches = []
@@ -216,6 +242,7 @@ class ContactSyncView(APIView):
             if save_matches and not already_saved:
                 from accounts.views import _upsert_user_contact
 
+            if save_matches:
                 _upsert_user_contact(
                     me,
                     first_name=(user.display_name or user.full_name or user.username or "Contact"),
@@ -225,6 +252,9 @@ class ContactSyncView(APIView):
                     addition_method="phone",
                     raw_permissions=None,
                 )
+                refresh_direct_chat_connection_state(me, user)
+                if not already_saved:
+                    saved_count += 1
                 already_saved = True
                 saved_count += 1
             for raw in by_key[key]:
@@ -235,6 +265,7 @@ class ContactSyncView(APIView):
                         "conversation_id": str(conv) if conv else None,
                         "is_contact": conv is not None or already_saved,
                         "addition_method": "phone",
+                        "show_exi_restrictions": False,
                     }
                 )
 

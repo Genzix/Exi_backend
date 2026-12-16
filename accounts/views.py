@@ -5881,9 +5881,18 @@ class ContactDetailView(APIView):
         initial_len = len(contacts)
         contacts = [c for c in contacts if c.get("id") != contact_id]
         if len(contacts) == initial_len:
+        target_contact = next((c for c in contacts if c.get("id") == contact_id), None)
+        if not target_contact:
             return Response({"detail": "Contact not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        matched_user = _resolve_matched_user_for_contact(target_contact)
+        contacts = [c for c in contacts if c.get("id") != contact_id]
         self._save_contacts(request.user.id, contacts)
+
+        if matched_user:
+            from chats.chat_permissions import refresh_direct_chat_connection_state
+            refresh_direct_chat_connection_state(request.user, matched_user)
+
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

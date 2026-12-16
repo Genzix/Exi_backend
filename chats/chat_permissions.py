@@ -236,6 +236,8 @@ def get_chat_permissions_display(conversation_id, user_id=None):
         "can_video_call": perms["video_calls_enabled"],
         "can_media": perms["media_enabled"],
         "connection_source": record.get("connection_source"),
+        "is_exi_id_only": record.get("connection_source") == "exi_id",
+        "show_exi_restrictions": record.get("connection_source") == "exi_id",
     }
 
 
@@ -738,6 +740,8 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
     return {
         "chat_id": cid,
         "connection_source": connection_source,
+        "is_exi_id_only": connection_source == "exi_id",
+        "show_exi_restrictions": connection_source == "exi_id",
         "banner_text": banner_text,
         "chips": chips,
         "info_button": info_button,
@@ -779,6 +783,8 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
             "user_asked_video_calls": user_asked_video_calls,
             "user_asked_media": user_asked_media,
             "connection_source": connection_source,
+            "is_exi_id_only": connection_source == "exi_id",
+            "show_exi_restrictions": connection_source == "exi_id",
         },
         "new_chat_sheet": new_chat_sheet,
         "calls_media_sheet": calls_media_sheet,
@@ -1063,4 +1069,51 @@ def sync_contact_permissions_to_direct_chat(user, other_user, *, source="exi_id"
         user_permissions=permissions,
         other_permissions=other_perms,
     )
+    return conv.id
+
+
+def refresh_direct_chat_connection_state(user, other_user):
+    """
+    Re-evaluate whether `user` and `other_user` have a saved phone-number contact
+    relationship; upgrade their existing direct chat to 'phone' (full access, no EXI
+    restrictions) or revert to 'exi_id' when no saved phone contact remains.
+    Never creates a duplicate conversation.
+    """
+    from chats.models import Conversation
+
+    conv = (
+        Conversation.objects.filter(type="direct", participants=user)
+        .filter(participants=other_user)
+        .distinct()
+        .first()
+    )
+    if not conv:
+        return None
+
+    my_saved = get_saved_contact_connection(user.id, other_user)
+    other_saved = get_saved_contact_connection(other_user.id, user)
+
+    my_has_phone = bool(isinstance(my_saved, dict) and (my_saved.get("phone_number") or "").strip())
+    other_has_phone = bool(isinstance(other_saved, dict) and (other_saved.get("phone_number") or "").strip())
+
+    if my_has_phone or other_has_phone:
+        apply_contact_connection_permissions(
+            conv.id,
+            user.id,
+            other_user.id,
+            source="phone",
+            user_permissions=dict(DEFAULT_PERMISSIONS),
+            other_permissions=dict(DEFAULT_PERMISSIONS),
+        )
+    else:
+        my_perms = my_saved.get("permissions") if isinstance(my_saved, dict) else dict(EXI_ID_DEFAULT_PERMISSIONS)
+        other_perms = other_saved.get("permissions") if isinstance(other_saved, dict) else dict(EXI_ID_DEFAULT_PERMISSIONS)
+        apply_contact_connection_permissions(
+            conv.id,
+            user.id,
+            other_user.id,
+            source="exi_id",
+            user_permissions=my_perms,
+            other_permissions=other_perms,
+        )
     return conv.id
