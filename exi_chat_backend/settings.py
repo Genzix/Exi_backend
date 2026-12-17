@@ -69,6 +69,7 @@ INSTALLED_APPS = [
     # Local
     'accounts',
     'chats',
+    'integrations',
     'channels',
 ]
 
@@ -466,6 +467,8 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'anon': '60/min',
         'user': '600/min',
+        # Per integration client (server API key), see integrations/.
+        'integration': os.environ.get('INTEGRATION_RATE', '3000/min'),
     },
 }
 

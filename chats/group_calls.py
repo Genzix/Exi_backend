@@ -455,6 +455,18 @@ def _leave(call, user, *, ringing_state, event):
     return call
 
 
+def end_group_call(call):
+    """End [call] for everyone at once (a server decision, not one person
+    hanging up). Idempotent. Returns the call as it now is."""
+    with transaction.atomic():
+        call = _lock_call(call.id)
+        if not call.is_terminal:
+            _finalize_locked(call, 'ended' if call.answered_at else 'cancelled', timezone.now())
+    logger.info('group call %s: ended by the server', call.id)
+    call.refresh_from_db()
+    return call
+
+
 def invite_to_group_call(call, inviter, user_ids):
     """Ring more group members into a live call. Returns the ids rung."""
     from django.contrib.auth import get_user_model
