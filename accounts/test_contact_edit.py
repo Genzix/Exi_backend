@@ -1,14 +1,18 @@
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import override_settings
 from rest_framework.test import APITestCase
 
 User = get_user_model()
 
 
+@override_settings(SECURE_SSL_REDIRECT=False)
 class ContactEditTests(APITestCase):
     def setUp(self):
-        self.me = User.objects.create_user(username="me", phone="+919000000001")
-        self.asha = User.objects.create_user(username="asha", phone="+919000000002")
-        self.ravi = User.objects.create_user(username="ravi", phone="+919000000003")
+        cache.clear()
+        self.me = User.objects.create_user(username="me", email="me@example.com", phone="+919000000001")
+        self.asha = User.objects.create_user(username="asha", email="asha@example.com", phone="+919000000002")
+        self.ravi = User.objects.create_user(username="ravi", email="ravi@example.com", phone="+919000000003")
         self.client.force_authenticate(self.me)
         res = self.client.post(
             "/api/contacts/", {"first_name": "Asha", "phone_number": self.asha.phone}, format="json"
