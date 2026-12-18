@@ -456,6 +456,16 @@ def has_call_socket(user_id):
     return bool(_live_call_sockets(user_id))
 
 
+def users_with_call_socket(user_ids):
+    """Those of [user_ids] with a live `ws/calls/` socket, in one lookup."""
+    now = time.time()
+    held = cache.get_many([_call_socket_key(uid) for uid in user_ids])
+    return [
+        uid for uid in user_ids
+        if any(until > now for until in (held.get(_call_socket_key(uid)) or {}).values())
+    ]
+
+
 def mark_call_ringing(call, request=None):
     """The callee's device has this call: tell the caller once, so their UI
     can go from "Calling…" (not delivered yet) to "Ringing…"."""

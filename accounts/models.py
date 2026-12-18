@@ -70,14 +70,16 @@ class User(AbstractUser):
         raise RuntimeError("Could not generate unique EXI ID")
 
     def set_online(self):
-        self.is_online = True
-        self.last_seen = timezone.now()
-        self.save(update_fields=["is_online", "last_seen"])
+        from .presence import mark_online
+
+        mark_online(self.pk)
+        self.refresh_from_db(fields=["is_online", "last_seen"])
 
     def set_offline(self):
-        self.is_online = False
-        self.last_seen = timezone.now()
-        self.save(update_fields=["is_online", "last_seen"])
+        from .presence import mark_offline
+
+        mark_offline(self.pk)
+        self.refresh_from_db(fields=["is_online", "last_seen"])
 
     def revoke_all_sessions(self):
         self.token_version += 1
