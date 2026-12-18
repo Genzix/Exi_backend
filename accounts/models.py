@@ -9,7 +9,7 @@ from django.utils import timezone
 
 def generate_exi_id():
     chars = string.ascii_uppercase + string.digits
-    return "EXI-" + "".join(secrets.choice(chars) for _ in range(6))
+    return "EXI-" + "".join(secrets.choice(chars) for _ in range(6)) + ".exi"
 
 
 def normalize_phone(value):
