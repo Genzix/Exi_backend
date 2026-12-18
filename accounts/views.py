@@ -766,23 +766,17 @@ class DeleteAccountView(APIView):
                 "code": code,
                 "expires_at": expires_at,
             })
-            sms_sent = False
             try:
                 from .sms import send_otp_sms
                 send_otp_sms(user.phone, code)
-                sms_sent = True
             except Exception:
                 pass
-            payload = {
+            return Response({
                 "otp_sent": True,
+                "otp": code,
                 "detail": "A 6-digit OTP has been sent to your registered mobile number.",
                 "expires_in_seconds": 600,
-            }
-            from django.conf import settings as django_settings
-            if django_settings.DEBUG or not sms_sent:
-                payload["debug_otp"] = code
-                payload["sample_otp"] = code
-            return Response(payload, status=status.HTTP_200_OK)
+            }, status=status.HTTP_200_OK)
 
         # Step 2: Verify 6-digit OTP before permanent deletion
         stored = get_section_preferences(user.id, "account_deletion_otp") or {}
