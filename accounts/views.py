@@ -5174,11 +5174,11 @@ class PublicBusinessProfileView(APIView):
             ],
         }
 
+        biz_display_name = biz_user.business_name or "EXI Business"
         return Response({
-            "business_id": biz_user.id,
             "exi_id": biz_user.exi_id,
-            "business_name": biz_user.business_name or biz_user.username,
-            "display_name": biz_user.business_name or biz_user.display_name or biz_user.username,
+            "business_name": biz_display_name,
+            "display_name": biz_display_name,
             **card,
             "business_type": biz_prefs.get("business_type") or "",
             "open_24_7": biz_prefs.get("open_24_7", False) if card["show_hours"] else False,

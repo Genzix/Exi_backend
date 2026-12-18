@@ -1107,13 +1107,13 @@ class ChatPermissionsAskView(APIView):
 
         from .models import Message
         from .utils import broadcast_chat_message
-        sys_content = f"{my_name} requested permission for {perm_type}."
+        sys_content = f"Permission requested for {perm_type}."
         try:
             sys_msg = Message.objects.create(
                 conversation=participant.conversation,
                 sender=request.user,
                 content=sys_content,
-                message_type="text",
+                message_type="system",
             )
             broadcast_chat_message(chat_id, sys_msg)
         except Exception:
