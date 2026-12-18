@@ -752,7 +752,7 @@ class DeleteAccountView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        otp_code = (request.data.get("otp") or "").strip()
+        otp_code = str(request.data.get("otp") or request.data.get("otp_code") or "").strip()
         if not otp_code:
             # Step 1: Send 6-digit OTP to registered mobile number
             if not user.phone:
@@ -784,7 +784,9 @@ class DeleteAccountView(APIView):
         if exp_dt is not None and timezone.is_naive(exp_dt):
             exp_dt = timezone.make_aware(exp_dt, timezone.get_current_timezone())
 
-        if not stored_code or otp_code != stored_code or not exp_dt or exp_dt <= timezone.now():
+        otp_valid = bool(stored_code and otp_code == str(stored_code).strip() and exp_dt and exp_dt > timezone.now())
+
+        if not otp_valid:
             return Response(
                 {"detail": "Invalid or expired 6-digit OTP."},
                 status=status.HTTP_400_BAD_REQUEST,
