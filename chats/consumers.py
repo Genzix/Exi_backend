@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 
@@ -10,6 +11,9 @@ from django.db import models
 from .utils import broadcast_call_signal
 
 call_log = logging.getLogger('chats.calls')
+
+# Dropped `ws/calls/` sockets still within their grace period.
+_drop_watches = set()
 
 
 class _DeviceSessionMixin:
@@ -71,37 +75,30 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         await self._join_session_group()
         await self.accept()
 
-        await sync_to_async(user.set_online)()
-        self.shares_presence = await self._shares_presence(user.id)
-        if self.shares_presence:
-            await self.channel_layer.group_send(
-                self.room_group_name,
-                {
-                    "type": "presence_update",
-                    "user_id": user.id,
-                    "status": "online",
-                },
+        # A device with a session says itself when it enters or leaves the
+        # foreground; a room socket can also reconnect in the background.
+        if not (self.scope.get("login_session") or {}).get("sid"):
+            await sync_to_async(user.set_online)()
+        # The other person as they are now: the screen may have opened from
+        # an inbox loaded a while ago. Changes follow on `ws/calls/`.
+        presence = await self._partner_presence(user)
+        if presence:
+            await self.send(
+                text_data=json.dumps(
+                    {"type": "presence_update", **presence}, cls=DjangoJSONEncoder
+                )
             )
 
     async def disconnect(self, close_code):
         user = self.scope.get("user")
         if user and not user.is_anonymous:
-            # Room leave ≠ global logout; only refresh last_seen
-            await sync_to_async(self._touch_last_seen)(user)
+            # Leaving a room says nothing about presence: they may still be
+            # in the app (accounts/presence.py).
             # Gone mid-sentence (app killed, signal lost, chat closed): the
             # others stop seeing "typing…" now, not when the TTL runs out.
             from .utils import clear_typing_status
 
             await sync_to_async(clear_typing_status)(self.conversation_id, user.id)
-            if getattr(self, "shares_presence", False):
-                await self.channel_layer.group_send(
-                    self.room_group_name,
-                    {
-                        "type": "presence_update",
-                        "user_id": user.id,
-                        "status": "offline",
-                    },
-                )
             await self.channel_layer.group_discard(
                 self.room_group_name, self.channel_name
             )
@@ -367,19 +364,6 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
-    async def presence_update(self, event):
-        if event["user_id"] != self.scope["user"].id:
-            await self.send(
-                text_data=json.dumps(
-                    {
-                        "type": "presence_update",
-                        "user_id": event["user_id"],
-                        "status": event["status"],
-                    },
-                    cls=DjangoJSONEncoder,
-                )
-            )
-
     async def chat_permissions_broadcast(self, event):
         await self.send(
             text_data=json.dumps(
@@ -521,11 +505,6 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
-    @staticmethod
-    def _touch_last_seen(user):
-        user.last_seen = timezone.now()
-        user.save(update_fields=["last_seen"])
-
     @sync_to_async
     def _check_send_allowed(self, user_id, conversation_id):
         from django.contrib.auth import get_user_model
@@ -557,14 +536,14 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         ).exists()
 
     @sync_to_async
-    def _shares_presence(self, user_id):
-        """Honour the user's 'show online status' privacy control."""
-        from django.contrib.auth import get_user_model
+    def _partner_presence(self, user):
+        from accounts.presence import partner_presence
 
-        from accounts.utils import privacy_settings_or_default
-
-        user = get_user_model().objects.get(id=user_id)
-        return privacy_settings_or_default(user).show_online_status
+        try:
+            return partner_presence(self.conversation_id, user)
+        except Exception:  # Never worth refusing the chat for.
+            logging.getLogger(__name__).exception("presence lookup failed")
+            return None
 
     @sync_to_async
     def _create_message(
@@ -949,7 +928,29 @@ class UserCallConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             from .utils import clear_call_socket
 
             await sync_to_async(clear_call_socket)(self.scope['user'].id, self.channel_name)
+            self._watch_drop()
         await self._leave_session_group()
+
+    def _watch_drop(self):
+        """Marks the device offline if it doesn't reconnect shortly. In a task
+        of its own: the server gives `disconnect` little time to finish."""
+        from accounts import sessions
+
+        sid = (self.scope.get('login_session') or {}).get('sid')
+        if not sid:
+            return
+        user_id, channel_name, at = self.scope['user'].id, self.channel_name, timezone.now()
+
+        async def settle():
+            await asyncio.sleep(sessions.DROP_GRACE_SECONDS)
+            try:
+                await sync_to_async(sessions.device_dropped)(user_id, sid, channel_name, at)
+            except Exception:
+                call_log.exception('presence after a dropped socket failed for %s', user_id)
+
+        task = asyncio.create_task(settle())
+        _drop_watches.add(task)  # The loop itself keeps only a weak reference.
+        task.add_done_callback(_drop_watches.discard)
 
     async def receive(self, text_data=None, bytes_data=None):
         try:
@@ -1030,7 +1031,7 @@ class UserCallConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         user_id = self.scope['user'].id
         await sync_to_async(mark_call_socket)(user_id, self.channel_name)
         sid = (self.scope.get('login_session') or {}).get('sid')
-        await sync_to_async(keep_device_online)(user_id, sid)
+        await sync_to_async(keep_device_online)(user_id, sid, self.channel_name)
 
     @sync_to_async
     def _deliver_pending_calls(self, user_id):
@@ -1056,6 +1057,10 @@ class UserCallConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             delivered.append(_serialize_call(call))
             report_ringing(call, user)
         return delivered
+
+    async def presence_update(self, event):
+        """Someone you chat with came online or left (accounts/presence.py)."""
+        await self.send(text_data=json.dumps(event, cls=DjangoJSONEncoder))
 
     async def profile_updated(self, event):
         """Someone you chat with changed their profile or who may see it."""

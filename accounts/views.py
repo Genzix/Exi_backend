@@ -8919,11 +8919,25 @@ class GoogleDriveDisconnectView(APIView):
 # COMMUNITY: OFFER HELP & GIVEAWAYS
 # ============================================================
 
+def _community_viewer(request):
+    """The caller, with their position from ``lat``/``lng`` in the query or
+    body, for the distances in the answer."""
+    from .community import Viewer, parse_position
+
+    position = parse_position(request.query_params) or parse_position(request.data)
+    return Viewer(request.user, request, position)
+
+
+def _community_photos(request):
+    """Every file sent, in the order of their field names (photo_1, photo_2…)."""
+    return [f for key in sorted(request.FILES) for f in request.FILES.getlist(key)]
+
+
 class OfferHelpListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        from .community import list_help_offers
+        from .community import list_help_offers, present_help_offer
 
         mine = request.query_params.get("mine", "false").lower() == "true"
         offers = list_help_offers(
@@ -8932,36 +8946,46 @@ class OfferHelpListCreateView(APIView):
             city=request.query_params.get("city"),
             q=request.query_params.get("q"),
             mine=mine,
+            board=request.query_params.get("board", "false").lower() == "true",
         )
-        return Response({"count": len(offers), "offers": offers})
+        viewer = _community_viewer(request)
+        viewer.load(o.get("creator_id") for o in offers)
+        return Response({
+            "count": len(offers),
+            "offers": [present_help_offer(o, viewer) for o in offers],
+        })
 
     def post(self, request):
-        from .community import create_help_offer
+        from .community import create_help_offer, present_help_offer
 
-        rec, err = create_help_offer(request.user, request.data)
+        rec, err = create_help_offer(request.user, request.data, _community_photos(request))
         if err:
             return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(rec, status=status.HTTP_201_CREATED)
+        return Response(present_help_offer(rec, _community_viewer(request)), status=status.HTTP_201_CREATED)
 
 
 class OfferHelpDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, offer_id):
-        from .community import get_help_offer
+        from .community import _blocked, get_help_offer, help_offer_helpers, present_help_offer
 
         rec = get_help_offer(offer_id)
-        if not rec:
+        if not rec or _blocked(request.user, rec.get("creator_id")):
             return Response({"detail": "Offer not found."}, status=status.HTTP_404_NOT_FOUND)
-        return Response(rec)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_help_offer(rec, viewer),
+            "helpers": help_offer_helpers(rec, viewer),
+        })
 
     def patch(self, request, offer_id):
-        from .community import update_help_offer
+        from .community import present_help_offer, update_help_offer
 
         rec, err, code = update_help_offer(offer_id, request.user, request.data)
         if err:
             return Response({"detail": err}, status=code)
-        return Response(rec)
+        return Response(present_help_offer(rec, _community_viewer(request)))
 
     def delete(self, request, offer_id):
         from .community import delete_help_offer
@@ -8976,19 +9000,44 @@ class OfferHelpRespondView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, offer_id):
-        from .community import respond_help_offer
+        from .community import parse_position, present_help_offer, respond_help_offer
 
-        rec, err, code = respond_help_offer(offer_id, request.user, request.data.get("message", ""))
+        rec, err, code = respond_help_offer(
+            offer_id,
+            request.user,
+            request.data.get("message", ""),
+            position=parse_position(request.data),
+        )
         if err:
             return Response({"detail": err}, status=code)
-        return Response(rec)
+        return Response(present_help_offer(rec, _community_viewer(request)))
+
+
+class OfferHelpResponderView(APIView):
+    """POST {"action": "accept" | "decline"} — the person who asked answers
+    someone who offered to help. Answers with the remaining ``helpers``."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, offer_id, user_id):
+        from .community import decide_help_responder, help_offer_helpers, present_help_offer
+
+        action = str(request.data.get("action") or "").strip().lower()
+        rec, err, code = decide_help_responder(offer_id, request.user, user_id, action)
+        if err:
+            return Response({"detail": err}, status=code)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_help_offer(rec, viewer),
+            "helpers": help_offer_helpers(rec, viewer),
+        })
 
 
 class GiveawayListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        from .community import list_giveaways
+        from .community import list_giveaways, present_giveaway
 
         mine = request.query_params.get("mine", "false").lower() == "true"
         items = list_giveaways(
@@ -8996,31 +9045,45 @@ class GiveawayListCreateView(APIView):
             status_filter=request.query_params.get("status"),
             mine=mine,
             chat_id=request.query_params.get("chat_id"),
+            kind=request.query_params.get("kind"),
         )
-        return Response({"count": len(items), "giveaways": items})
+        viewer = _community_viewer(request)
+        viewer.load(i.get("host_id") for i in items)
+        return Response({
+            "count": len(items),
+            "giveaways": [present_giveaway(i, viewer) for i in items],
+        })
 
     def post(self, request):
-        from .community import create_giveaway
+        from .community import create_giveaway, present_giveaway
 
-        rec, err = create_giveaway(request.user, request.data)
+        rec, err = create_giveaway(request.user, request.data, _community_photos(request))
         if err:
             return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(rec, status=status.HTTP_201_CREATED)
+        return Response(present_giveaway(rec, _community_viewer(request)), status=status.HTTP_201_CREATED)
 
 
 class GiveawayDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, giveaway_id):
-        from .community import get_giveaway
+        from .community import _blocked, get_giveaway, present_giveaway
 
         rec = get_giveaway(giveaway_id)
-        if not rec:
+        if not rec or _blocked(request.user, rec.get("host_id")):
             return Response({"detail": "Giveaway not found."}, status=status.HTTP_404_NOT_FOUND)
-        data = dict(rec)
-        data["entry_count"] = len(rec.get("participants") or [])
-        data["has_entered"] = request.user.id in (rec.get("participants") or [])
-        return Response(data)
+        return Response(present_giveaway(rec, _community_viewer(request)))
+
+    def patch(self, request, giveaway_id):
+        """{"status": "given" | "active"} — the owner hands an item over."""
+        from .community import present_giveaway, update_giveaway_status
+
+        rec, err, code = update_giveaway_status(
+            giveaway_id, request.user, request.data.get("status")
+        )
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(present_giveaway(rec, _community_viewer(request)))
 
     def delete(self, request, giveaway_id):
         from .community import delete_giveaway
@@ -9052,9 +9115,9 @@ class GiveawayDrawView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, giveaway_id):
-        from .community import draw_giveaway_winners
+        from .community import draw_giveaway_winners, present_giveaway
 
         rec, err, code = draw_giveaway_winners(giveaway_id, request.user)
         if err:
             return Response({"detail": err}, status=code)
-        return Response(rec)
+        return Response(present_giveaway(rec, _community_viewer(request)))
