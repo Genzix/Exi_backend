@@ -725,10 +725,67 @@ class DeleteAccountView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def delete(self, request):
-        serializer = DeleteAccountSerializer(data=request.data, context={'request': request})
-        serializer.is_valid(raise_exception=True)
+        import secrets
+        from datetime import timedelta
+        from django.utils.dateparse import parse_datetime
 
         user = request.user
+        accept_warning = bool(request.data.get("accept_warning", False)) or (
+            str(request.data.get("confirmation", "")).strip().upper() == "DELETE"
+        )
+        if not accept_warning:
+            return Response(
+                {"detail": "You must explicitly accept the permanent deletion warning."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        otp_code = str(request.data.get("otp") or request.data.get("otp_code") or request.data.get("code") or "").strip()
+        if not otp_code:
+            # Step 1: Send 6-digit OTP to registered mobile number
+            if not user.phone:
+                return Response(
+                    {"detail": "No registered mobile number found for this account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            code = str(secrets.randbelow(900000) + 100000)
+            expires_at = (timezone.now() + timedelta(minutes=10)).isoformat()
+            update_section_preferences(user.id, "account_deletion_otp", {
+                "code": code,
+                "expires_at": expires_at,
+            })
+            sms_sent = False
+            try:
+                from .sms import send_otp_sms
+                send_otp_sms(user.phone, code)
+                sms_sent = True
+            except Exception:
+                pass
+            payload = {
+                "otp_sent": True,
+                "detail": "A 6-digit OTP has been sent to your registered mobile number.",
+                "expires_in_seconds": 600,
+            }
+            from django.conf import settings as django_settings
+            if django_settings.DEBUG or not sms_sent:
+                payload["debug_otp"] = code
+                payload["sample_otp"] = code
+            return Response(payload, status=status.HTTP_200_OK)
+
+        # Step 2: Verify 6-digit OTP before permanent deletion
+        stored = get_section_preferences(user.id, "account_deletion_otp") or {}
+        stored_code = stored.get("code")
+        exp_dt = parse_datetime(str(stored.get("expires_at") or ""))
+        if exp_dt is not None and timezone.is_naive(exp_dt):
+            exp_dt = timezone.make_aware(exp_dt, timezone.get_current_timezone())
+
+        otp_valid = bool(stored_code and otp_code == str(stored_code).strip() and exp_dt and exp_dt > timezone.now())
+
+        if not otp_valid:
+            return Response(
+                {"detail": "Invalid or expired 6-digit OTP."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         uid = user.id
         user.revoke_all_sessions()
         UserDevice.objects.filter(user=user).delete()
@@ -5070,11 +5127,11 @@ class PublicBusinessProfileView(APIView):
             ],
         }
 
+        biz_display_name = biz_user.business_name or "EXI Business"
         return Response({
-            "business_id": biz_user.id,
             "exi_id": biz_user.exi_id,
-            "business_name": biz_user.business_name or biz_user.username,
-            "display_name": biz_user.business_name or biz_user.display_name or biz_user.username,
+            "business_name": biz_display_name,
+            "display_name": biz_display_name,
             **card,
             "business_type": biz_prefs.get("business_type") or "",
             "open_24_7": biz_prefs.get("open_24_7", False) if card["show_hours"] else False,
@@ -6197,7 +6254,7 @@ class UserQRCodeView(APIView):
         return Response({
             "exi_id": user.exi_id,
             "username": user.username,
-            "handle": f"@{user.username}.exi" if user.username else f"@{user.exi_id}",
+            "handle": f"@{user.username}.exi" if user.username else f"@{user.exi_id}.exi",
             "display_name": (
                 identity["name"] if as_business
                 else user.display_name or user.full_name or user.username

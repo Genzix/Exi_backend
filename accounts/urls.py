@@ -1,6 +1,17 @@
 from django.urls import path
 # pyrefly: ignore[missing-import]
 
+from .exi_ai import (
+    ExiControlsView,
+    ExiTodayView,
+    INoticedActionView,
+    INoticedListView,
+    PromiseAutoCompleteView,
+    PromiseConfirmView,
+    PromiseDetectView,
+    ReminderDispatchView,
+)
+
 from chats.status_replies import StatusReplyView
 from .ready_to_send import (
     ReadyToSendDetailView,
@@ -516,4 +527,14 @@ urlpatterns = [
     path("giveaways/<str:giveaway_id>/", GiveawayDetailView.as_view()),
     path("giveaways/<str:giveaway_id>/enter/", GiveawayEnterView.as_view()),
     path("giveaways/<str:giveaway_id>/draw/", GiveawayDrawView.as_view()),
+
+    # EXI AI Assist Hub (Phase 0: Promise Keeper + I Noticed + Today + EXI Controls)
+    path("exi-ai/promises/detect/", PromiseDetectView.as_view()),
+    path("exi-ai/promises/confirm/", PromiseConfirmView.as_view()),
+    path("exi-ai/promises/check-completion/", PromiseAutoCompleteView.as_view()),
+    path("exi-ai/noticed/", INoticedListView.as_view()),
+    path("exi-ai/noticed/<str:item_id>/action/", INoticedActionView.as_view()),
+    path("exi-ai/today/", ExiTodayView.as_view()),
+    path("exi-ai/controls/", ExiControlsView.as_view()),
+    path("exi-ai/reminders/dispatch/", ReminderDispatchView.as_view()),
 ]

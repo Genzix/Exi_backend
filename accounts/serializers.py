@@ -587,11 +587,12 @@ class RegisterSerializer(serializers.Serializer):
 
 class ProfileSetupSerializer(serializers.ModelSerializer):
     display_name = serializers.CharField(max_length=50, required=True)
+    exi_id = serializers.CharField(max_length=16, required=True)
     is_online = serializers.BooleanField(required=False, default=True)
 
     class Meta:
         model = User
-        fields = ["display_name", "profile_photo", "is_online"]
+        fields = ["display_name", "exi_id", "profile_photo", "is_online"]
 
     def validate_display_name(self, value):
         value = value.strip()
@@ -599,8 +600,26 @@ class ProfileSetupSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Display name is required.")
         return value
 
+    def validate_exi_id(self, value):
+        import re
+        val = (value or "").strip().lstrip("@")
+        if val.lower().endswith(".exi"):
+            val = val[:-4]
+        val = val.strip()
+        if not val:
+            raise serializers.ValidationError("EXI ID is required.")
+        if not re.match(r"^[A-Za-z0-9._-]+$", val):
+            raise serializers.ValidationError("EXI ID may only contain letters, numbers, dots, underscores, and hyphens.")
+        qs = User.objects.filter(exi_id__iexact=val)
+        if self.instance is not None:
+            qs = qs.exclude(id=self.instance.id)
+        if qs.exists():
+            raise serializers.ValidationError("This EXI ID is already taken.")
+        return val
+
     def update(self, user, data):
         user.display_name = data["display_name"]
+        user.exi_id = data["exi_id"]
         if "profile_photo" in data:
             user.profile_photo = data["profile_photo"]
         user.is_online = data.get("is_online", True)
