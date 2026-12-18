@@ -6253,7 +6253,7 @@ class UserQRCodeView(APIView):
         return Response({
             "exi_id": user.exi_id,
             "username": user.username,
-            "handle": f"@{user.username}.exi" if user.username else f"@{user.exi_id}",
+            "handle": f"@{user.username}.exi" if user.username else f"@{user.exi_id}.exi",
             "display_name": (
                 identity["name"] if as_business
                 else user.display_name or user.full_name or user.username
