@@ -193,14 +193,14 @@ class RecentConversationSerializer(serializers.ModelSerializer):
         return len(self._active_users(obj))
 
     def get_last_message(self, obj):
+        from django.db.models import Q
         from django.utils import timezone
-        from datetime import timedelta
         qs = obj.conversation.messages.all()
         if obj.cleared_at:
             qs = qs.filter(created_at__gt=obj.cleared_at)
-        if obj.conversation.disappearing_duration:
-            expired_time = timezone.now() - timedelta(seconds=obj.conversation.disappearing_duration)
-            qs = qs.filter(created_at__gte=expired_time)
+        # Same rule as history.visible_messages: each message's own expiry,
+        # not its age, as ones sent before the timer was on never expire.
+        qs = qs.filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
         # Not one this person deleted for themselves.
         from django.db.models import Exists, OuterRef
         from .models import MessageClearance

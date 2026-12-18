@@ -651,16 +651,10 @@ class SetDisappearingMessagesView(APIView):
             conv.disappearing_duration = new_duration
             conv.save(update_fields=['disappearing_duration'])
 
-            # Apply expires_at to all existing messages in the conversation
-            from django.utils import timezone
-            from datetime import timedelta
-            if new_duration:
-                new_expires_at = timezone.now() + timedelta(seconds=new_duration)
-                Message.objects.filter(
-                    conversation_id=chat_id,
-                    expires_at__isnull=True,
-                ).update(expires_at=new_expires_at)
-            else:
+            # The timer covers new messages only: Message.save() stamps each
+            # one as it is sent. Messages already here must not be stamped, or
+            # turning the timer on would delete the chat's whole history.
+            if not new_duration:
                 # Timer turned off: clear expires_at on all messages
                 Message.objects.filter(
                     conversation_id=chat_id,

@@ -6077,6 +6077,7 @@ class ContactDetailView(APIView):
         if not c:
             return Response({"detail": "Contact not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        previous_user = None
         if "first_name" in request.data:
             val = (request.data["first_name"] or "").strip()
             if not val:
@@ -6090,6 +6091,18 @@ class ContactDetailView(APIView):
             phone_val = (request.data["phone_number"] or "").strip()
             if not phone_val and c.get("addition_method", "phone") == "phone" and not c.get("exi_id"):
                 return Response({"detail": "Phone number cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
+            number_changed = normalize_phone(phone_val) != normalize_phone(c.get("phone_number") or "")
+            if number_changed and c.get("addition_method") == "phone":
+                # A different number is a different person: drop the old match.
+                previous_user = _resolve_matched_user_for_contact(c)
+                new_user = _find_user_by_phone(phone_val) if phone_val else None
+                if new_user and new_user.id == request.user.id:
+                    return Response(
+                        {"detail": "Cannot add yourself as a contact."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                c["matched_user_id"] = new_user.id if new_user else None
+                c["exi_id"] = new_user.exi_id if new_user else ""
             c["phone_number"] = phone_val
 
         addition_method = c.get("addition_method") or ("phone" if c.get("phone_number") else "exi_id")
@@ -6103,6 +6116,9 @@ class ContactDetailView(APIView):
         self._save_contacts(request.user.id, contacts)
 
         matched_user = _resolve_matched_user_for_contact(c)
+        if previous_user and (not matched_user or matched_user.id != previous_user.id):
+            from chats.chat_permissions import refresh_direct_chat_connection_state
+            refresh_direct_chat_connection_state(request.user, previous_user)
         if matched_user:
             from chats.chat_permissions import sync_contact_permissions_to_direct_chat
             sync_contact_permissions_to_direct_chat(
