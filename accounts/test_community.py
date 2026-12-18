@@ -110,6 +110,14 @@ class CommunityTests(APITestCase):
         community._write_json(path, rec)
         self.assertEqual(self.help.get(HELP, NEAR).data["offers"][0]["photo_urls"], [])
 
+    def test_a_category_can_be_the_posters_own(self):
+        own = self.request_help(category="other", category_label="  Pet \n grooming ")
+        self.assertEqual(own["category_label"], "Pet grooming")
+        listed = self.request_help(category="blood", category_label="ignored")
+        self.assertEqual((listed["category"], listed["category_label"]), ("blood", ""))
+        item = self.give(photo_1=photo(), category="other", category_label="x" * 99).data
+        self.assertEqual(item["category_label"], "x" * community.MAX_CATEGORY_LABEL)
+
     def test_bad_photos_are_refused(self):
         bad = SimpleUploadedFile("x.jpg", b"not a picture", content_type="image/jpeg")
         for extra in (

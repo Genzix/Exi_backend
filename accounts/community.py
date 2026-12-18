@@ -17,14 +17,22 @@ GIVEAWAYS_DIR = os.path.join(settings.BASE_DIR, "data", "giveaways")
 os.makedirs(OFFER_HELP_DIR, exist_ok=True)
 os.makedirs(GIVEAWAYS_DIR, exist_ok=True)
 
-HELP_CATEGORIES = ("errands", "tech", "tutoring", "medical", "transport", "fuel_bike", "other")
+HELP_CATEGORIES = (
+    "errands", "tech", "tutoring", "medical", "transport", "fuel_bike", "blood",
+    "home_repair", "food", "lost_found", "pets", "care", "moving", "other",
+)
+# A category someone typed themselves: "other", with their name for it.
+MAX_CATEGORY_LABEL = 30
 HELP_URGENCIES = ("flexible", "today", "soon", "now")
 HELP_STATUSES = ("open", "in_progress", "completed", "cancelled")
 GIVEAWAY_ELIGIBILITY = ("everyone", "contacts", "group")
 # "raffle" is a prize draw; "item" is one thing a neighbour hands on for free
 # (the app's Give Away board).
 GIVEAWAY_KINDS = ("raffle", "item")
-ITEM_CATEGORIES = ("books", "clothes", "electronics", "home", "other")
+ITEM_CATEGORIES = (
+    "books", "clothes", "electronics", "home", "toys", "baby", "sports",
+    "stationery", "food", "plants", "medical", "pets", "bags", "other",
+)
 ITEM_STATUSES = ("active", "given")
 
 MAX_HELP_PHOTOS = 4
@@ -90,6 +98,13 @@ def distance_km(a, b):
         + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2
     )
     return round(6371.0 * 2 * math.asin(min(1.0, math.sqrt(h))), 1)
+
+
+def category_label(data, category):
+    """The poster's own name for a category that isn't on the list."""
+    if category != "other":
+        return ""
+    return " ".join(str(data.get("category_label") or "").split())[:MAX_CATEGORY_LABEL]
 
 
 def _truthy(value):
@@ -378,6 +393,7 @@ def create_help_offer(user, data, photos=()):
         "title": title[:150],
         "description": str(data.get("description") or "").strip()[:2000],
         "category": category,
+        "category_label": category_label(data, category),
         "city": str(data.get("city") or "").strip()[:100],
         "location": str(data.get("location") or "").strip()[:255],
         "position": parse_position(data),
@@ -437,6 +453,7 @@ def update_help_offer(offer_id, user, data):
         rec["description"] = str(data["description"] or "").strip()[:2000]
     if "category" in data and str(data["category"]).strip().lower() in HELP_CATEGORIES:
         rec["category"] = str(data["category"]).strip().lower()
+        rec["category_label"] = category_label(data, rec["category"])
     if "city" in data:
         rec["city"] = str(data["city"] or "").strip()[:100]
     if "location" in data:
@@ -578,6 +595,8 @@ def create_giveaway(user, data, photos=()):
     if err:
         return None, err
     category = str(data.get("category") or "").strip().lower()
+    if category not in ITEM_CATEGORIES:
+        category = "other"
 
     now_iso = timezone.now().isoformat()
     giveaway_id = str(uuid.uuid4())
@@ -593,7 +612,8 @@ def create_giveaway(user, data, photos=()):
         "conversation_id": str(data["conversation_id"]) if data.get("conversation_id") else None,
         "ends_at": ends_at,
         "kind": kind,
-        "category": category if category in ITEM_CATEGORIES else "other",
+        "category": category,
+        "category_label": category_label(data, category),
         "condition": str(data.get("condition") or "").strip()[:40],
         "location": str(data.get("location") or "").strip()[:255],
         "position": parse_position(data),
