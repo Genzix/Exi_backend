@@ -738,10 +738,58 @@ class DeleteAccountView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def delete(self, request):
-        serializer = DeleteAccountSerializer(data=request.data, context={'request': request})
-        serializer.is_valid(raise_exception=True)
+        import secrets
+        from datetime import timedelta
+        from django.utils.dateparse import parse_datetime
 
         user = request.user
+        accept_warning = bool(request.data.get("accept_warning", False)) or (
+            str(request.data.get("confirmation", "")).strip().upper() == "DELETE"
+        )
+        if not accept_warning:
+            return Response(
+                {"detail": "You must explicitly accept the permanent deletion warning."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        otp_code = (request.data.get("otp") or "").strip()
+        if not otp_code:
+            # Step 1: Send 6-digit OTP to registered mobile number
+            if not user.phone:
+                return Response(
+                    {"detail": "No registered mobile number found for this account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            code = str(secrets.randbelow(900000) + 100000)
+            expires_at = (timezone.now() + timedelta(minutes=10)).isoformat()
+            update_section_preferences(user.id, "account_deletion_otp", {
+                "code": code,
+                "expires_at": expires_at,
+            })
+            try:
+                from .sms import send_otp_sms
+                send_otp_sms(user.phone, code)
+            except Exception:
+                pass
+            return Response({
+                "otp_sent": True,
+                "detail": "A 6-digit OTP has been sent to your registered mobile number.",
+                "expires_in_seconds": 600,
+            }, status=status.HTTP_200_OK)
+
+        # Step 2: Verify 6-digit OTP before permanent deletion
+        stored = get_section_preferences(user.id, "account_deletion_otp") or {}
+        stored_code = stored.get("code")
+        exp_dt = parse_datetime(str(stored.get("expires_at") or ""))
+        if exp_dt is not None and timezone.is_naive(exp_dt):
+            exp_dt = timezone.make_aware(exp_dt, timezone.get_current_timezone())
+
+        if not stored_code or otp_code != stored_code or not exp_dt or exp_dt <= timezone.now():
+            return Response(
+                {"detail": "Invalid or expired 6-digit OTP."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         uid = user.id
         user.revoke_all_sessions()
         UserDevice.objects.filter(user=user).delete()
