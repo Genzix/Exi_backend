@@ -12,8 +12,9 @@ from .utils import broadcast_call_signal
 call_log = logging.getLogger('chats.calls')
 
 
-class _SingleSessionMixin:
-    """Subscribe socket to user_session_<user_id> and kick stale connections on new login."""
+class _DeviceSessionMixin:
+    """Close (4001) a socket once its device is logged out. Sockets of the
+    person's other devices stay open (accounts/sessions.py)."""
 
     async def _join_session_group(self):
         user = self.scope.get("user")
@@ -26,22 +27,32 @@ class _SingleSessionMixin:
             await self.channel_layer.group_discard(self.session_group_name, self.channel_name)
 
     async def session_revoked(self, event):
-        current_ver = self.scope.get("token_version", 0)
-        new_ver = event.get("new_token_version", 0)
-        if new_ver and current_ver < new_ver:
+        sid = (self.scope.get("login_session") or {}).get("sid")
+        if sid and sid == event.get("keep_sid"):
+            return
+        if not await self._session_is_live():
             await self.send(
                 text_data=json.dumps(
                     {
                         "type": "session_revoked",
-                        "detail": event.get("detail", "Logged in on another device."),
+                        "detail": "This device was logged out.",
                     },
                     cls=DjangoJSONEncoder,
                 )
             )
             await self.close(code=4001)
 
+    @sync_to_async
+    def _session_is_live(self):
+        from django.contrib.auth import get_user_model
 
-class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
+        from accounts.sessions import session_is_live
+
+        user = get_user_model().objects.filter(id=self.scope["user"].id, is_active=True).first()
+        return user is not None and session_is_live(user, self.scope.get("login_session") or {})
+
+
+class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
     async def connect(self):
         self.conversation_id = self.scope["url_route"]["kwargs"]["chat_id"]
         self.room_group_name = f"chat_{self.conversation_id}"
@@ -866,7 +877,12 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
 
         from .models import ConversationParticipant, Message
         from .serializers import MessageSerializer
-        from .utils import broadcast_badge_update, get_badge_count, read_receipts_enabled
+        from .utils import (
+            broadcast_badge_update,
+            broadcast_inbox_event,
+            get_badge_count,
+            read_receipts_enabled,
+        )
 
         try:
             msg = Message.objects.get(id=message_id)
@@ -892,6 +908,8 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
                 user_id=user_id, conversation_id=msg.conversation_id
             ).update(unread_count=0)
             broadcast_badge_update(user_id, get_badge_count(user))
+            # Their other devices clear the chat's unread count too.
+            broadcast_inbox_event(user_id, "chat_read", msg.conversation_id, sender_id=user_id)
 
         if not share_receipt:
             return None
@@ -899,7 +917,7 @@ class ChatConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         return MessageSerializer(msg).data
 
 
-class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
+class UserCallConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
     """Receive incoming/outgoing call notifications for the authenticated user."""
 
     async def connect(self):
@@ -1007,7 +1025,12 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
     async def _mark_socket(self):
         from .utils import mark_call_socket
 
-        await sync_to_async(mark_call_socket)(self.scope['user'].id, self.channel_name)
+        from accounts.sessions import keep_device_online
+
+        user_id = self.scope['user'].id
+        await sync_to_async(mark_call_socket)(user_id, self.channel_name)
+        sid = (self.scope.get('login_session') or {}).get('sid')
+        await sync_to_async(keep_device_online)(user_id, sid)
 
     @sync_to_async
     def _deliver_pending_calls(self, user_id):
@@ -1129,7 +1152,7 @@ class UserCallConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         )
 
 
-class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
+class CallSignalingConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
     """WebRTC signaling: offer, answer, ICE candidates."""
 
     async def connect(self):
@@ -1248,7 +1271,7 @@ class CallSignalingConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
         ).exists()
 
 
-class LiveNotesConsumer(_SingleSessionMixin, AsyncWebsocketConsumer):
+class LiveNotesConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
     """Real-time WebSocket for Live Notes updates, setting, clearing, and feed."""
 
     async def connect(self):

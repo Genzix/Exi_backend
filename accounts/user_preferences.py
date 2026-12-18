@@ -200,7 +200,7 @@ DEFAULT_PREFERENCES = {
         "two_step_last_changed_at": None,
 
         # Encryption
-        "e2ee_enabled": True,
+        "e2ee_enabled": False,
 
         # Security Alerts
         "show_security_notifications": True,
@@ -2751,7 +2751,7 @@ def update_storage_data_flow(user, data):
 # SECURITY SETTINGS BACKEND FLOW
 # 1. App Security (App Lock, Change Passcode, Use Biometrics)
 # 2. Two-Step Verification (Enable Two-Step Verification)
-# 3. Encryption (End-to-End Encryption)
+# 3. Encryption (in transit, not end-to-end)
 # 4. Active Sessions (Manage Devices)
 # 5. Security Alerts (Show Security Notifications)
 # ===========================================================================
@@ -2823,7 +2823,7 @@ def get_security_flow_data(user, request=None):
     Returns complete Security Settings flow:
     1. App Security (App Lock, Change Passcode, Use Biometrics)
     2. Two-Step Verification (Enable Two-Step Verification)
-    3. Encryption (End-to-End Encryption)
+    3. Encryption (in transit, not end-to-end)
     4. Active Sessions (Manage Devices)
     5. Security Alerts (Show Security Notifications)
     """
@@ -2841,10 +2841,10 @@ def get_security_flow_data(user, request=None):
     lock_on_background = bool(prefs.get("lock_on_background", True))
 
     # 2. Two-Step Verification
-    two_step_enabled = bool(prefs.get("two_step_enabled", prefs.get("two_step_verification", False)))
-    two_step_pin_set = bool(prefs.get("two_step_pin_hash"))
-    two_step_email = prefs.get("two_step_email", "")
-    two_step_last_changed = prefs.get("two_step_last_changed_at")
+    from .two_step import get_two_step
+    two_step = get_two_step(user)
+    two_step_enabled = two_step_pin_set = two_step is not None
+    two_step_last_changed = two_step.changed_at.isoformat() if two_step else None
 
     # 3. Encryption
     safety_number = get_user_safety_number(user)
@@ -2885,17 +2885,16 @@ def get_security_flow_data(user, request=None):
                 "title": "Two-Step Verification",
                 "enabled": two_step_enabled,
                 "pin_set": two_step_pin_set,
-                "recovery_email": two_step_email,
                 "last_changed_at": two_step_last_changed,
                 "description": "For extra security, require a PIN when registering your phone number with EXI again.",
             },
             "encryption": {
                 "title": "Encryption",
-                "status": "enabled",
-                "protocol": "Signal Protocol / Double Ratchet (Curve25519, AES-256-GCM, HMAC-SHA256)",
-                "description": "Messages and calls are end-to-end encrypted. No one outside of this chat, not even EXI, can read or listen to them.",
+                "status": "in_transit",
+                "protocol": "TLS",
+                "description": "Messages are encrypted on the way between your device and EXI. They are not end-to-end encrypted.",
                 "safety_number": safety_number,
-                "verified": True,
+                "verified": False,
                 "prekeys_available": prekeys_count,
             },
             "active_sessions": {
@@ -2909,7 +2908,7 @@ def get_security_flow_data(user, request=None):
                 "title": "Security Alerts",
                 "show_security_notifications": {
                     "enabled": show_security_notifs,
-                    "description": "Get notified when a contact's security code changes, or when your account logs in on a new device.",
+                    "description": "Get notified when your account logs in on a new device or its security changes. PIN reset requests are always sent.",
                 },
                 "new_login_alert": new_login_alert,
                 "security_code_change_alert": security_code_change_alert,
@@ -2925,7 +2924,7 @@ def get_security_flow_data(user, request=None):
         "two_step_enabled": two_step_enabled,
         "two_step_verification": two_step_enabled,
         "two_step_pin_set": two_step_pin_set,
-        "e2ee_enabled": True,
+        "e2ee_enabled": False,
         "show_security_notifications": show_security_notifs,
         "security_notifications": show_security_notifs,
         "new_login_alert": new_login_alert,
@@ -3006,31 +3005,8 @@ def update_security_flow_data(user, data, request=None):
         else:
             prefs["app_lock_method"] = "pin"
 
-    # 2. Two-Step Verification
-    two_step_data = data.get("two_step_verification") if isinstance(data.get("two_step_verification"), dict) else {}
-    two_step_val = None
-    if "two_step_enabled" in data:
-        two_step_val = data["two_step_enabled"]
-    elif "two_step_verification" in data:
-        two_step_val = data["two_step_verification"]
-    elif "enabled" in two_step_data:
-        two_step_val = two_step_data["enabled"]
-    if two_step_val is not None:
-        b = _to_b(two_step_val)
-        prefs["two_step_enabled"] = b
-        prefs["two_step_verification"] = b
-
-    two_step_pin = data.get("two_step_pin") or two_step_data.get("pin")
-    if two_step_pin:
-        tsp = str(two_step_pin).strip()
-        if tsp.isdigit() and (4 <= len(tsp) <= 8):
-            prefs["two_step_pin_hash"] = hashlib.sha256(f"2sv:{user.id}:{tsp}".encode()).hexdigest()
-            prefs["two_step_enabled"] = True
-            prefs["two_step_verification"] = True
-            prefs["two_step_last_changed_at"] = timezone.now().isoformat()
-
-    if "two_step_email" in data:
-        prefs["two_step_email"] = str(data["two_step_email"]).strip()[:254]
+    # 2. Two-Step Verification is changed only through security/two-step/,
+    # which asks for the current PIN (accounts/two_step.py).
 
     # 5. Security Alerts
     alerts_data = data.get("security_alerts") if isinstance(data.get("security_alerts"), dict) else {}

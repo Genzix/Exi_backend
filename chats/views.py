@@ -514,6 +514,7 @@ class MarkChatReadView(APIView):
             from .utils import (
                 get_badge_count,
                 broadcast_badge_update,
+                broadcast_inbox_event,
                 read_receipts_enabled,
                 broadcast_message_status,
             )
@@ -533,6 +534,10 @@ class MarkChatReadView(APIView):
 
             badge = get_badge_count(request.user)
             broadcast_badge_update(request.user.id, badge)
+            # Their other devices clear the chat's unread count too.
+            broadcast_inbox_event(
+                request.user.id, "chat_read", chat_id, sender_id=request.user.id
+            )
             return Response(
                 {
                     "detail": "Chat messages marked as read.",

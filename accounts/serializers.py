@@ -15,7 +15,8 @@ from rest_framework_simplejwt.exceptions import InvalidToken
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer as BaseTokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import OTPVerification, normalize_phone
+from .models import OTPVerification, UserDevice, normalize_phone
+from .sessions import session_is_live, start_session, was_logged_out
 
 User = get_user_model()
 reset_tokens = PasswordResetTokenGenerator()
@@ -23,11 +24,14 @@ reset_tokens = PasswordResetTokenGenerator()
 MAX_RESET_CODE_ATTEMPTS = 5
 
 
-def get_tokens(user):
+def get_tokens(user, device=None):
+    """JWTs for the session on [device] (see accounts/sessions.py)."""
     refresh = RefreshToken.for_user(user)
     refresh["exi_id"] = user.exi_id
     refresh["display_name"] = user.display_name
     refresh["token_version"] = user.token_version
+    if device is not None and device.session_id:
+        refresh["sid"] = device.session_id
     return {
         "access": str(refresh.access_token),
         "refresh": str(refresh),
@@ -35,16 +39,34 @@ def get_tokens(user):
 
 
 class VersionedTokenRefreshSerializer(BaseTokenRefreshSerializer):
-    """Reject refresh tokens issued before the user's latest token_version."""
+    """Reject refresh tokens of a session that has ended. A token from before
+    per-device sessions is tied to the `device_id` sent along."""
+
+    device_id = serializers.CharField(max_length=64, required=False, allow_blank=True)
 
     def validate(self, attrs):
         refresh = self.token_class(attrs["refresh"])
         user_id = refresh.get("user_id")
-        token_version = refresh.get("token_version", 0)
         user = User.objects.filter(id=user_id, is_active=True).first()
-        if not user or token_version != user.token_version:
+        if not user or not session_is_live(user, refresh):
             raise InvalidToken("Token has been revoked.")
+        device_id = attrs.pop("device_id", "").strip()
+        if device_id and not refresh.get("sid"):
+            refresh["sid"] = self._bind(user, device_id).session_id
+            attrs["refresh"] = str(refresh)
         return super().validate(attrs)
+
+    def _bind(self, user, device_id):
+        if was_logged_out(user, device_id):
+            raise InvalidToken("Token has been revoked.")
+        device = UserDevice.objects.filter(user=user, device_id=device_id).first()
+        if device is None or not device.is_active:
+            from .utils import register_or_update_device
+
+            device = register_or_update_device(
+                user, self.context["request"], self.context["request"].data
+            )
+        return device if device.session_id else start_session(device)
 
 
 def split_email_or_phone(value):
