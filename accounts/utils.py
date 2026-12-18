@@ -37,13 +37,6 @@ def log_admin_action(
         ip_address=get_client_ip(request),
     )
 
-def register_or_update_device(user, request, data=None):
-    data = data or {}
-    device_id = data.get('device_id')
-    if not device_id:
-        return None
-
-
 def bump_profile_photo_version(user_id):
     """Bump cache-busting version for a user's profile photo across all devices."""
     ver = str(int(time.time() * 1000))
@@ -64,10 +57,18 @@ def get_profile_photo_url(user, request=None):
         url = f"{url}{sep}v={ver}"
     return url
 
+
+def register_or_update_device(user, request, data=None):
+    data = data or {}
+    device_id = str(data.get('device_id') or '').strip()[:64]
+    if not device_id:
+        return None
+
     defaults = {
-        'device_name': data.get('device_name', ''),
-        'platform': data.get('platform', 'unknown'),
-        'app_version': data.get('app_version', ''),
+        # Log in passes these on unchecked: cut to what the columns hold.
+        'device_name': str(data.get('device_name') or '')[:100],
+        'platform': str(data.get('platform') or 'unknown')[:10],
+        'app_version': str(data.get('app_version') or '')[:32],
         'ip_address': get_client_ip(request),
         'user_agent': request.META.get('HTTP_USER_AGENT', '')[:512],
         'is_active': True,
@@ -100,38 +101,28 @@ def get_profile_photo_url(user, request=None):
     return device
 
 
-def enforce_single_device_session(user, request, data=None):
-    """Revoke prior JWTs, devices, and open WebSockets when SINGLE_DEVICE_LOGIN is enabled."""
+def open_device_session(user, request, data=None):
+    """Log [user] in on the device in [data]: its own session, next to the
+    ones on their other devices. Returns the device, or None without a
+    `device_id`. With SINGLE_DEVICE_LOGIN on, the other devices are logged out."""
     from django.conf import settings as django_settings
+
+    from .sessions import close_ended_sockets, end_sessions, start_session
 
     data = data or {}
     device_id = str(data.get("device_id") or "").strip()
 
-    if getattr(django_settings, "SINGLE_DEVICE_LOGIN", True):
+    if getattr(django_settings, "SINGLE_DEVICE_LOGIN", False):
         user.revoke_all_sessions()
-        other_devices = UserDevice.objects.filter(user=user, is_active=True)
-        if device_id:
-            other_devices = other_devices.exclude(device_id=device_id)
-        other_devices.update(is_active=False, push_token="", voip_token="")
+        end_sessions(
+            UserDevice.objects.filter(user=user, is_active=True).exclude(device_id=device_id)
+        )
 
-        try:
-            from asgiref.sync import async_to_sync
-            from channels.layers import get_channel_layer
-
-            channel_layer = get_channel_layer()
-            if channel_layer is not None:
-                async_to_sync(channel_layer.group_send)(
-                    f"user_session_{user.id}",
-                    {
-                        "type": "session_revoked",
-                        "new_token_version": user.token_version,
-                        "detail": "Logged in on another device.",
-                    },
-                )
-        except Exception:
-            pass
-
-    return register_or_update_device(user, request, data)
+    device = register_or_update_device(user, request, data)
+    if device is not None:
+        start_session(device)
+    close_ended_sockets(user.id)
+    return device
 
 
 def get_or_create_privacy_settings(user):
@@ -198,14 +189,28 @@ def clear_login_failures(identifier):
     cache.delete(_login_failure_key(identifier))
 
 
-def send_security_alert(user, pref_key, title, body, data=None):
-    """Send an in-app + push security alert if the user has that alert preference enabled."""
+def wants_security_alert(sec_prefs, pref_key):
+    """Whether security alerts are on at all ("Show Security Notifications")
+    and this kind of alert with them."""
+    sec_prefs = sec_prefs or {}
+    shown = sec_prefs.get(
+        "show_security_notifications", sec_prefs.get("security_notifications", True)
+    )
+    return bool(shown) and bool(sec_prefs.get(pref_key, True))
+
+
+def send_security_alert(user, pref_key, title, body, data=None, always=False):
+    """Send an in-app + push security alert if the user has that alert preference enabled.
+
+    `always` is for alerts the account's safety depends on (a PIN reset by
+    someone logging in): they go out whatever the preferences say.
+    """
     try:
         from accounts.user_preferences import get_section_preferences
         from chats.utils import create_notification
 
         sec_prefs = get_section_preferences(user.id, "security") or {}
-        if not sec_prefs.get(pref_key, True):
+        if not always and not wants_security_alert(sec_prefs, pref_key):
             return None
         return create_notification(
             recipient=user,

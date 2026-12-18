@@ -425,21 +425,35 @@ CALL_RINGING_TTL = 120
 
 
 def _call_socket_key(user_id):
-    return f'call_socket:{user_id}'
+    return f'call_sockets:{user_id}'
+
+
+def _live_call_sockets(user_id):
+    """{channel name: when it goes stale}, one per device connected now."""
+    now = time.time()
+    sockets = cache.get(_call_socket_key(user_id)) or {}
+    return {name: until for name, until in sockets.items() if until > now}
 
 
 def mark_call_socket(user_id, channel_name):
-    cache.set(_call_socket_key(user_id), channel_name, CALL_SOCKET_TTL)
+    sockets = _live_call_sockets(user_id)
+    sockets[channel_name] = time.time() + CALL_SOCKET_TTL
+    cache.set(_call_socket_key(user_id), sockets, CALL_SOCKET_TTL)
 
 
 def clear_call_socket(user_id, channel_name):
-    # Only our own socket's key: another device may have taken it over.
-    if cache.get(_call_socket_key(user_id)) == channel_name:
+    # Only this socket: the person's other devices can still be rung.
+    sockets = _live_call_sockets(user_id)
+    if sockets.pop(channel_name, None) is None:
+        return
+    if sockets:
+        cache.set(_call_socket_key(user_id), sockets, CALL_SOCKET_TTL)
+    else:
         cache.delete(_call_socket_key(user_id))
 
 
 def has_call_socket(user_id):
-    return bool(cache.get(_call_socket_key(user_id)))
+    return bool(_live_call_sockets(user_id))
 
 
 def mark_call_ringing(call, request=None):
@@ -1160,6 +1174,12 @@ def notify_new_message(message):
         .exclude(user_id=sender.id)
         .select_related('user')
     )
+
+    # The sender's other devices show what was sent from this one.
+    try:
+        broadcast_chat_activity(sender.id, conversation.id, message)
+    except Exception:
+        logger.exception("sender inbox update for message %s failed", message.pk)
 
     for participant in participants:
         # One recipient's failure (stale push token, bad prefs row) must not

@@ -447,9 +447,10 @@ GOOGLE_DRIVE_SCOPES = [
     'https://www.googleapis.com/auth/drive.appdata',
 ]
 
-# Enforce strict 1-device session for mobile: logging in on a new device
-# automatically revokes previous device JWTs, push tokens, and open sockets.
-SINGLE_DEVICE_LOGIN = os.environ.get('SINGLE_DEVICE_LOGIN', 'True').lower() in ('true', '1', 'yes')
+# Off: an account can be logged in on many devices at once, each with its own
+# session (accounts/sessions.py). On: logging in on a new device logs out the
+# others (their JWTs, push tokens and open sockets).
+SINGLE_DEVICE_LOGIN = os.environ.get('SINGLE_DEVICE_LOGIN', 'False').lower() in ('true', '1', 'yes')
 
 
 # Django REST Framework
@@ -473,9 +474,12 @@ REST_FRAMEWORK = {
 }
 
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=10080),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
-    'ROTATE_REFRESH_TOKENS': False,
+    'ACCESS_TOKEN_LIFETIME': timedelta(days=1),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=90),
+    # Each refresh hands back a new 90-day refresh token, so people who keep
+    # using the app stay logged in. Logging out a device ends its
+    # session, refresh token included (accounts/sessions.py).
+    'ROTATE_REFRESH_TOKENS': True,
     'AUTH_HEADER_TYPES': ('Bearer',),
     'UPDATE_LAST_LOGIN': True,
 }

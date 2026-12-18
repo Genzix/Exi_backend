@@ -11,14 +11,16 @@ User = get_user_model()
 
 
 @database_sync_to_async
-def get_user(user_id, token_version):
-    """Resolve the socket user, rejecting disabled accounts and revoked tokens."""
+def get_user(user_id, claims):
+    """Resolve the socket user, rejecting disabled accounts and ended sessions."""
     try:
         user = User.objects.get(id=user_id)
     except User.DoesNotExist:
         return AnonymousUser()
 
-    if not user.is_active or user.token_version != token_version:
+    from accounts.sessions import session_is_live
+
+    if not user.is_active or not session_is_live(user, claims):
         return AnonymousUser()
     return user
 
@@ -39,20 +41,23 @@ def get_token_from_scope(scope):
 class JWTAuthMiddleware(BaseMiddleware):
     async def __call__(self, scope, receive, send):
         scope["user"] = AnonymousUser()
-        scope["token_version"] = 0
+        scope["login_session"] = {}
         token = get_token_from_scope(scope)
 
         if token:
             try:
                 # Validates signature, expiry, and token type (access, not refresh).
                 access_token = AccessToken(token)
-                scope["token_version"] = access_token.get("token_version", 0)
+                scope["login_session"] = {
+                    "token_version": access_token.get("token_version", 0),
+                    "sid": access_token.get("sid") or "",
+                }
                 scope["user"] = await get_user(
                     access_token["user_id"],
-                    scope["token_version"],
+                    scope["login_session"],
                 )
             except (TokenError, KeyError):
                 scope["user"] = AnonymousUser()
-                scope["token_version"] = 0
+                scope["login_session"] = {}
 
         return await super().__call__(scope, receive, send)

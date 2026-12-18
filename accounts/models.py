@@ -174,6 +174,11 @@ class UserDevice(models.Model):
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.CharField(max_length=512, blank=True)
     is_active = models.BooleanField(default=True)
+    # The login this device holds; its JWTs carry it as `sid`
+    # (accounts/sessions.py). Blank until it logs in.
+    session_id = models.CharField(max_length=32, blank=True, default='', db_index=True)
+    # Set while the app is in the foreground on this device.
+    online_at = models.DateTimeField(null=True, blank=True)
     last_active = models.DateTimeField(auto_now=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -331,3 +336,19 @@ class BusinessEndorsement(models.Model):
 
     def __str__(self):
         return f"{self.recommender_id} recommends {self.business_id}"
+
+
+class TwoStepPin(models.Model):
+    """The PIN asked for after the SMS code at login. A row means two-step
+    verification is on (accounts/two_step.py)."""
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='two_step')
+    pin_hash = models.CharField(max_length=128)
+    changed_at = models.DateTimeField()
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
+    # "Forgot PIN?" was asked at login: from then on the PIN can be dropped.
+    reset_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"Two-step PIN of {self.user_id}"

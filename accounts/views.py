@@ -21,11 +21,26 @@ from rest_framework.views import APIView
 
 from .utils import (
     clear_login_failures,
-    enforce_single_device_session,
     get_login_lockout,
+    open_device_session,
     record_login_failure,
     register_or_update_device,
     throttle_request,
+)
+from .sessions import (
+    close_ended_sockets,
+    current_device,
+    end_sessions,
+    set_device_online,
+    was_logged_out,
+)
+from .two_step import (
+    check_login,
+    check_pin,
+    get_two_step,
+    is_valid_pin,
+    pending_reset,
+    set_pin,
 )
 from .serializers import (
     ForgotPasswordSerializer,
@@ -42,14 +57,15 @@ from .serializers import (
     VersionedTokenRefreshSerializer,
     get_tokens,
 )
+from rest_framework_simplejwt.exceptions import InvalidToken
 from rest_framework_simplejwt.views import TokenRefreshView as BaseTokenRefreshView
 
 User = get_user_model()
 
 
-def auth_payload(user, request):
+def auth_payload(user, request, device=None):
     return {
-        **get_tokens(user),
+        **get_tokens(user, device),
         "user": ProfileSerializer(user, context={"request": request}).data,
     }
 
@@ -97,34 +113,17 @@ class LoginView(APIView):
 
         user = serializer.validated_data["user"]
 
-        # 1. Enforce Two-Step Verification PIN when enabled (with rate limiting)
+        # 1. Two-step verification: the PIN, after the code. The code is kept
+        # until the PIN is right, so the app can send both again.
+        refused = check_login(user, request.data)
+        if refused is not None:
+            return refused
+
         from .user_preferences import get_section_preferences
         sec_prefs = get_section_preferences(user.id, "security") or {}
-        if sec_prefs.get("two_step_enabled") and sec_prefs.get("two_step_pin_hash"):
-            pin = str(request.data.get("two_step_pin") or request.data.get("pin") or "").strip()
-            if not pin:
-                return Response(
-                    {"detail": "Two-step verification PIN required.", "two_step_required": True},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-            pin_allowed, pin_retry = throttle_request(
-                request, "two-step-pin", limit=5, window_seconds=900, identifier=str(user.id)
-            )
-            if not pin_allowed:
-                return too_many_requests(
-                    "Too many incorrect two-step verification attempts. Try again later.", pin_retry
-                )
-            pin_hash = hashlib.sha256(f"2sv:{user.id}:{pin}".encode()).hexdigest()
-            if pin_hash != sec_prefs["two_step_pin_hash"]:
-                if identifier:
-                    record_login_failure(identifier)
-                return Response(
-                    {"detail": "Incorrect two-step verification PIN.", "two_step_required": True},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
 
         # 2. Detect new device before registering session, for New Device Login Alert
-        from .utils import get_client_ip
+        from .utils import get_client_ip, wants_security_alert
         device_id = str(request.data.get("device_id") or "").strip()
         is_new_device = (
             bool(device_id)
@@ -134,10 +133,10 @@ class LoginView(APIView):
         serializer.validated_data["otp_obj"].delete()
         if identifier:
             clear_login_failures(identifier)
-        user.set_online()
-        enforce_single_device_session(user, request, request.data)
+        device = open_device_session(user, request, request.data)
+        set_device_online(user, device, True)
 
-        if is_new_device and sec_prefs.get("new_login_alert", True):
+        if is_new_device and wants_security_alert(sec_prefs, "new_login_alert"):
             try:
                 from chats.utils import create_notification
 
@@ -161,11 +160,11 @@ class LoginView(APIView):
             except Exception:
                 pass
 
-        return Response(auth_payload(user, request))
+        return Response(auth_payload(user, request, device))
 
 
 class VersionedTokenRefreshView(BaseTokenRefreshView):
-    """Refresh JWT access token while enforcing token_version checks."""
+    """Refresh a JWT access token while its device is still logged in."""
     serializer_class = VersionedTokenRefreshSerializer
 
 
@@ -174,38 +173,27 @@ class LogoutView(APIView):
     POST /api/auth/logout/
     POST /api/account/logout/
     POST /api/logout/
-    Logs out the current user session:
-    - Sets user offline (user.set_offline())
-    - Deactivates device session if device_id provided
-    - Revokes all sessions if all_devices=true
-    - Blacklists refresh token if passed
+    Logs out this device only; the account stays logged in on its others:
+    - Ends the device's session (its access and refresh tokens, pushes, sockets)
+    - Sets the user offline unless another device is in use
+    - Ends every session if all_devices=true
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        request.user.set_offline()
-        device_id = request.data.get('device_id')
-        if device_id:
-            from .models import UserDevice
-            UserDevice.objects.filter(
-                user=request.user,
-                device_id=device_id,
-            ).update(is_active=False, push_token='', voip_token='')
+        from .models import UserDevice
 
+        user = request.user
+        device = current_device(request, request.data.get('device_id'))
+        set_device_online(user, device, False)
+        mine = UserDevice.objects.filter(user=user)
         if request.data.get('all_devices') or request.data.get('revoke_all'):
-            request.user.revoke_all_sessions()
-            from .models import UserDevice
-            UserDevice.objects.filter(user=request.user).update(is_active=False, push_token='', voip_token='')
-
-        refresh_token = request.data.get('refresh') or request.data.get('refresh_token')
-        if refresh_token:
-            try:
-                from rest_framework_simplejwt.tokens import RefreshToken
-                token = RefreshToken(refresh_token)
-                token.blacklist()
-            except Exception:
-                pass
-
+            user.revoke_all_sessions()
+            user.set_offline()
+            end_sessions(mine)
+        elif device is not None:
+            end_sessions(mine.filter(pk=device.pk))
+        close_ended_sockets(user.id)
         return Response({"detail": "Logged out successfully."})
 
 
@@ -255,8 +243,8 @@ class RegisterView(APIView):
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
-        register_or_update_device(user, request, request.data)
-        return Response(auth_payload(user, request), status=status.HTTP_201_CREATED)
+        device = open_device_session(user, request, request.data)
+        return Response(auth_payload(user, request, device), status=status.HTTP_201_CREATED)
 
 
 # ---------- Screen 3: Profile Setup ----------
@@ -306,10 +294,11 @@ class OnlineStatusView(APIView):
         serializer = OnlineStatusSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        if serializer.validated_data["is_online"]:
-            request.user.set_online()
-        else:
-            request.user.set_offline()
+        set_device_online(
+            request.user,
+            current_device(request, request.data.get("device_id")),
+            serializer.validated_data["is_online"],
+        )
 
         return Response(ProfileSerializer(request.user, context={"request": request}).data)
 
@@ -437,19 +426,13 @@ class PhoneChangeVerifyView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        from .user_preferences import get_section_preferences
         from .utils import send_security_alert
 
-        sec_prefs = get_section_preferences(request.user.id, "security") or {}
-        if sec_prefs.get("two_step_enabled") and sec_prefs.get("two_step_pin_hash"):
-            pin = str(request.data.get("two_step_pin") or request.data.get("pin") or "").strip()
-            if not pin:
-                return Response(
-                    {"detail": "Two-step verification PIN required to change phone number.", "two_step_required": True},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-            if hashlib.sha256(f"2sv:{request.user.id}:{pin}".encode()).hexdigest() != sec_prefs["two_step_pin_hash"]:
-                return Response({"detail": "Incorrect two-step verification PIN."}, status=status.HTTP_403_FORBIDDEN)
+        refused = check_pin(
+            request.user, request.data.get("two_step_pin") or request.data.get("pin")
+        )
+        if refused is not None:
+            return refused
 
         old_phone = request.user.phone
         serializer = PhoneChangeVerifySerializer(data=request.data, context={"request": request})
@@ -469,6 +452,11 @@ class ChangePhoneView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        refused = check_pin(
+            request.user, request.data.get("two_step_pin") or request.data.get("pin")
+        )
+        if refused is not None:
+            return refused
         if "otp_code" in request.data:
             serializer = PhoneChangeVerifySerializer(data=request.data, context={"request": request})
         else:
@@ -492,6 +480,10 @@ class DeviceRegisterView(APIView):
         serializer = DeviceRegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         dev_id = serializer.validated_data.get("device_id")
+        if not (request.auth or {}).get("sid") and was_logged_out(request.user, dev_id):
+            # A token from before per-device sessions, on a device that was
+            # logged out since: it must not bring itself back.
+            raise InvalidToken("Token has been revoked.")
         is_new_link = bool(dev_id) and not UserDevice.objects.filter(
             user=request.user, device_id=dev_id
         ).exists()
@@ -554,10 +546,9 @@ class DeviceRemoveView(APIView):
         except UserDevice.DoesNotExist:
             return Response({'detail': 'Device not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        device.is_active = False
-        device.push_token = ''
-        device.voip_token = ''
-        device.save(update_fields=['is_active', 'push_token', 'voip_token'])
+        set_device_online(request.user, device, False)
+        end_sessions(UserDevice.objects.filter(pk=device.pk))
+        close_ended_sockets(request.user.id)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -565,22 +556,17 @@ class LogoutOtherDevicesView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        current_device_id = request.data.get('device_id', '')
+        # Also ends tokens from before per-device sessions, so this device
+        # needs the new ones in the answer.
+        device = current_device(request, request.data.get('device_id'))
         request.user.revoke_all_sessions()
+        others = UserDevice.objects.filter(user=request.user, is_active=True)
+        if device is not None:
+            others = others.exclude(pk=device.pk)
+        end_sessions(others)
+        close_ended_sockets(request.user.id, keep_sid=device.session_id if device else None)
 
-        qs = UserDevice.objects.filter(user=request.user, is_active=True)
-        if current_device_id:
-            qs.exclude(device_id=current_device_id).update(is_active=False, push_token='', voip_token='')
-        else:
-            qs.update(is_active=False, push_token='', voip_token='')
-
-        if current_device_id:
-            UserDevice.objects.filter(
-                user=request.user,
-                device_id=current_device_id,
-            ).update(is_active=True)
-
-        tokens = get_tokens(request.user)
+        tokens = get_tokens(request.user, device)
         return Response(
             {
                 'detail': 'Logged out from all other devices.',
@@ -596,7 +582,7 @@ class ChangePasswordView(APIView):
         serializer = ChangePasswordSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        tokens = get_tokens(request.user)
+        tokens = get_tokens(request.user, current_device(request))
         return Response(
             {
                 'detail': 'Password changed successfully. Other sessions have been revoked.',
@@ -722,7 +708,8 @@ class DeactivateAccountView(APIView):
         user.set_offline()
         user.revoke_all_sessions()
         user.save(update_fields=['is_active', 'token_version'])
-        UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
+        end_sessions(UserDevice.objects.filter(user=user))
+        close_ended_sockets(user.id)
         return Response({'detail': 'Account deactivated successfully.'})
 
 
@@ -881,7 +868,8 @@ def _admin_ban_user(user, reason=''):
     user.set_offline()
     user.revoke_all_sessions()
     user.save(update_fields=['is_active', 'is_online', 'last_seen', 'token_version'])
-    UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
+    end_sessions(UserDevice.objects.filter(user=user))
+    close_ended_sockets(user.id)
     return user
 
 
@@ -984,7 +972,8 @@ class AdminUserDetailView(APIView):
             changes['is_active'] = data['is_active']
             if not data['is_active']:
                 user.revoke_all_sessions()
-                UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
+                end_sessions(UserDevice.objects.filter(user=user))
+        close_ended_sockets(user.id)
 
         for field in ('display_name', 'full_name'):
             if field in data:
@@ -1078,7 +1067,8 @@ class AdminUserForceLogoutView(APIView):
             return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         user.revoke_all_sessions()
-        UserDevice.objects.filter(user=user).update(is_active=False, push_token='', voip_token='')
+        end_sessions(UserDevice.objects.filter(user=user))
+        close_ended_sockets(user.id)
         log_admin_action(
             request,
             action='user_force_logout',
@@ -1459,8 +1449,8 @@ class ExiSettingsHubView(APIView):
             "endpoint": "/api/security/flow/",
             "app_lock": bool(sec_prefs.get("app_lock", False)),
             "use_biometrics": bool(sec_prefs.get("use_biometrics", False)),
-            "two_step_verification": bool(sec_prefs.get("two_step_verification", False)),
-            "e2ee_enabled": bool(sec_prefs.get("e2ee_enabled", True)),
+            "two_step_verification": get_two_step(request.user) is not None,
+            "e2ee_enabled": False,  # messages are stored readable by the server
             "security_notifications": bool(sec_prefs.get("security_notifications", True)),
         }
 
@@ -2962,7 +2952,7 @@ class SecurityFlowView(APIView):
     Security settings master flow:
     1. App Security (App Lock, Change Passcode, Use Biometrics)
     2. Two-Step Verification (Enable Two-Step Verification)
-    3. Encryption (End-to-End Encryption)
+    3. Encryption (in transit, not end-to-end)
     4. Active Sessions (Manage Devices)
     5. Security Alerts (Show Security Notifications)
 
@@ -3065,8 +3055,8 @@ class ChangePasscodeView(APIView):
 
 class EncryptionInfoView(APIView):
     """
-    End-to-End Encryption:
-    GET /api/security/encryption/ — Status, protocol, safety numbers, verified keys
+    Encryption:
+    GET /api/security/encryption/ — How messages and calls are protected
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -3093,9 +3083,11 @@ class SecurityDevicesManageView(APIView):
         from accounts.models import UserDevice
         current_device_id = request.data.get("current_device_id") or request.query_params.get("device_id")
         qs = UserDevice.objects.filter(user=request.user, is_active=True)
-        if current_device_id:
-            qs = qs.exclude(device_id=current_device_id)
-        terminated_count = qs.update(is_active=False)
+        device = current_device(request, current_device_id)
+        if device is not None:
+            qs = qs.exclude(pk=device.pk)
+        terminated_count = end_sessions(qs)
+        close_ended_sockets(request.user.id)
         return Response({
             "detail": f"Successfully logged out {terminated_count} other session(s).",
             "terminated_count": terminated_count,
@@ -3248,129 +3240,81 @@ class AppLockPinVerifyView(APIView):
 
 class TwoStepVerificationView(APIView):
     """
-    GET  /api/security/two-step/  — Get 2SV status
-    POST /api/security/two-step/  — Enable/disable 2SV or set PIN
+    GET  /api/security/two-step/  — whether it is on, and any PIN reset under way
+    POST /api/security/two-step/  — {"action": ...}:
+        enable       {"pin"}                     turn on (only while off)
+        check        {"pin"}                     whether it is the PIN
+        change_pin   {"current_pin", "new_pin"}
+        disable      {"pin"}
+        cancel_reset                             keep the PIN after "Forgot PIN?"
     """
     permission_classes = [permissions.IsAuthenticated]
 
-    def _hash_pin(self, pin, user_id):
-        return hashlib.sha256(f"2sv:{user_id}:{pin}".encode()).hexdigest()
-
-    def get(self, request):
-        prefs = get_section_preferences(request.user.id, "security")
+    def _status(self, user, detail=None):
+        row = get_two_step(user)
+        reset_at = pending_reset(row)
         return Response({
-            "two_step_enabled": prefs.get("two_step_enabled", False),
-            "two_step_pin_set": bool(prefs.get("two_step_pin_hash")),
-            "two_step_email": prefs.get("two_step_email", ""),
-            "last_changed_at": prefs.get("two_step_last_changed_at"),
+            **({"detail": detail} if detail else {}),
+            "two_step_enabled": row is not None,
+            "two_step_pin_set": row is not None,
+            "last_changed_at": row.changed_at.isoformat() if row else None,
+            "two_step_reset_at": reset_at.isoformat() if reset_at else None,
         })
 
+    def get(self, request):
+        return self._status(request.user)
+
     def post(self, request):
-        action = request.data.get("action", "update")
-        prefs = get_section_preferences(request.user.id, "security")
+        from .utils import send_security_alert
+
+        user = request.user
+        action = request.data.get("action")
+        row = get_two_step(user)
+
+        def bad(detail):
+            return Response({"detail": detail}, status=status.HTTP_400_BAD_REQUEST)
+
+        def alert(title, body):
+            send_security_alert(user, "two_step_change_alert", title, body)
 
         if action == "enable":
+            # Never replaces a PIN: that takes the current one (change_pin).
+            if row is not None:
+                return bad("Two-step verification is already on.")
             pin = str(request.data.get("pin") or "").strip()
-            if not pin.isdigit() or len(pin) != 6:
-                return Response({"detail": "PIN must be a 6-digit number."}, status=status.HTTP_400_BAD_REQUEST)
-            email = (request.data.get("email") or "").strip()
-            prefs["two_step_pin_hash"] = self._hash_pin(pin, request.user.id)
-            prefs["two_step_email"] = email[:254]
-            prefs["two_step_enabled"] = True
-            prefs["two_step_last_changed_at"] = timezone.now().isoformat()
-            update_section_preferences(request.user.id, "security", prefs)
-            return Response({"detail": "Two-step verification enabled.", "two_step_enabled": True})
+            if not is_valid_pin(pin):
+                return bad("PIN must be a 6-digit number.")
+            set_pin(user, pin)
+            alert("Two-step verification turned on", "Logging in to your account now takes your PIN.")
+            return self._status(user, "Two-step verification enabled.")
 
-        elif action == "disable":
-            from .utils import send_security_alert
+        if action not in ("check", "disable", "change_pin", "cancel_reset"):
+            return bad("Invalid action.")
+        if row is None:
+            return bad("Two-step verification is off.")
 
-            allowed, retry_after = throttle_request(
-                request, "two-step-pin", limit=5, window_seconds=900, identifier=str(request.user.id)
-            )
-            if not allowed:
-                return too_many_requests("Too many incorrect PIN attempts. Try again later.", retry_after)
+        if action == "cancel_reset":
+            row.reset_at = None
+            row.save(update_fields=["reset_at"])
+            return self._status(user, "PIN reset cancelled.")
 
-            pin = str(request.data.get("pin") or "").strip()
-            stored_hash = prefs.get("two_step_pin_hash")
-            if stored_hash and self._hash_pin(pin, request.user.id) != stored_hash:
-                return Response({"detail": "Incorrect PIN."}, status=status.HTTP_400_BAD_REQUEST)
-            prefs["two_step_enabled"] = False
-            update_section_preferences(request.user.id, "security", prefs)
-            send_security_alert(
-                request.user,
-                "two_step_change_alert",
-                "Two-step verification disabled",
-                "Two-step verification was disabled on your EXI account.",
-            )
-            return Response({"detail": "Two-step verification disabled.", "two_step_enabled": False})
-
-        elif action == "request_recovery":
-            from django.contrib.auth.hashers import make_password
-            from .models import OTPVerification
-
-            recovery_email = prefs.get("two_step_email") or request.user.email
-            if not recovery_email:
-                return Response({"detail": "No recovery email configured."}, status=status.HTTP_400_BAD_REQUEST)
-            code = f"{secrets.randbelow(1_000_000):06d}"
-            OTPVerification.objects.update_or_create(
-                email_or_phone=f"2sv_recovery:{request.user.id}",
-                defaults={
-                    "otp_code": make_password(code),
-                    "expires_at": timezone.now() + timedelta(minutes=15),
-                    "is_verified": False,
-                    "attempts": 0,
-                },
-            )
-            from django.conf import settings as django_settings
-            resp = {"detail": "Recovery code sent to your recovery email."}
-            if getattr(django_settings, "DEBUG", False) or getattr(django_settings, "RETURN_DEBUG_OTP", False):
-                resp["recovery_code"] = code
-            return Response(resp)
-
-        elif action == "recover":
-            from django.contrib.auth.hashers import check_password
-            from .models import OTPVerification
-
-            allowed, retry_after = throttle_request(
-                request, "two-step-recovery", limit=5, window_seconds=900, identifier=str(request.user.id)
-            )
-            if not allowed:
-                return too_many_requests("Too many recovery attempts. Try again later.", retry_after)
-
-            code = str(request.data.get("recovery_code") or "").strip()
-            otp_obj = OTPVerification.objects.filter(email_or_phone=f"2sv_recovery:{request.user.id}").first()
-            if not otp_obj or otp_obj.expires_at < timezone.now() or not check_password(code, otp_obj.otp_code):
-                return Response({"detail": "Invalid or expired recovery code."}, status=status.HTTP_400_BAD_REQUEST)
-
-            otp_obj.delete()
-            new_pin = str(request.data.get("new_pin") or "").strip()
-            if new_pin:
-                if not new_pin.isdigit() or len(new_pin) != 6:
-                    return Response({"detail": "New PIN must be a 6-digit number."}, status=status.HTTP_400_BAD_REQUEST)
-                prefs["two_step_pin_hash"] = self._hash_pin(new_pin, request.user.id)
-                prefs["two_step_enabled"] = True
-            else:
-                prefs["two_step_enabled"] = False
-            prefs["two_step_last_changed_at"] = timezone.now().isoformat()
-            update_section_preferences(request.user.id, "security", prefs)
-            return Response({"detail": "Two-step verification recovered.", "two_step_enabled": prefs["two_step_enabled"]})
-
-        elif action == "change_pin":
-            current_pin = str(request.data.get("current_pin") or "").strip()
-            new_pin = str(request.data.get("new_pin") or "").strip()
-            stored_hash = prefs.get("two_step_pin_hash")
-
-            if stored_hash and self._hash_pin(current_pin, request.user.id) != stored_hash:
-                return Response({"detail": "Incorrect current PIN."}, status=status.HTTP_400_BAD_REQUEST)
-            if not new_pin.isdigit() or not (4 <= len(new_pin) <= 8):
-                return Response({"detail": "New PIN must be 4–8 digits."}, status=status.HTTP_400_BAD_REQUEST)
-
-            prefs["two_step_pin_hash"] = self._hash_pin(new_pin, request.user.id)
-            prefs["two_step_last_changed_at"] = timezone.now().isoformat()
-            update_section_preferences(request.user.id, "security", prefs)
-            return Response({"detail": "Two-step verification PIN changed."})
-
-        return Response({"detail": "Invalid action."}, status=status.HTTP_400_BAD_REQUEST)
+        new_pin = str(request.data.get("new_pin") or "").strip()
+        if action == "change_pin" and not is_valid_pin(new_pin):
+            return bad("PIN must be a 6-digit number.")
+        refused = check_pin(
+            user, request.data.get("current_pin") or request.data.get("pin")
+        )
+        if refused is not None:
+            return refused
+        if action == "check":
+            return self._status(user, "PIN is correct.")
+        if action == "change_pin":
+            set_pin(user, new_pin)
+            alert("PIN changed", "Your two-step verification PIN was changed.")
+            return self._status(user, "Two-step verification PIN changed.")
+        row.delete()
+        alert("Two-step verification turned off", "Logging in no longer takes a PIN.")
+        return self._status(user, "Two-step verification disabled.")
 
 
 # ----------------------------------------
@@ -5537,7 +5481,7 @@ Last updated: October 2026
 WHAT WE COLLECT
 - Account info (email/phone, name, profile photo)
 - Device identifiers for push notifications
-- Messages (end-to-end encrypted, we cannot read them)
+- Messages and media (stored on our servers to deliver them to your devices)
 - Usage data (anonymised analytics)
 
 HOW WE USE IT
@@ -8690,6 +8634,10 @@ class GoogleLoginView(APIView):
             is_new_user = True
         elif not user.is_active:
             return Response({"detail": "This account is disabled."}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            refused = check_login(user, request.data)
+            if refused is not None:
+                return refused
 
         tokens = None
         drive_connected = False
@@ -8705,13 +8653,13 @@ class GoogleLoginView(APIView):
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         save_google_drive_connection(user, profile_info, tokens=tokens, drive_connected=drive_connected)
-        user.set_online()
-        enforce_single_device_session(user, request, request.data)
+        device = open_device_session(user, request, request.data)
+        set_device_online(user, device, True)
         gdrive = get_google_drive_status(user.id)
 
         return Response(
             {
-                **auth_payload(user, request),
+                **auth_payload(user, request, device),
                 "is_new_user": is_new_user,
                 **gdrive,
             },
