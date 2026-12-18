@@ -778,7 +778,8 @@ class DeleteAccountView(APIView):
                 "detail": "A 6-digit OTP has been sent to your registered mobile number.",
                 "expires_in_seconds": 600,
             }
-            if settings.DEBUG or not sms_sent:
+            from django.conf import settings as django_settings
+            if django_settings.DEBUG or not sms_sent:
                 payload["debug_otp"] = code
                 payload["sample_otp"] = code
             return Response(payload, status=status.HTTP_200_OK)
