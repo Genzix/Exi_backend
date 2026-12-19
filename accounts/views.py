@@ -4940,7 +4940,7 @@ class BusinessRecommendView(APIView):
             "recommended_by_name": getattr(request.user, "display_name", None) or request.user.username,
             "recommended_at": timezone.now().isoformat(),
             "can_view_catalog": len(biz_prefs.get("products", [])) > 0,
-            "products_preview": biz_prefs.get("products", [])[:3],
+            "products_preview": business_card.public_catalog(request, biz_prefs, limit=3),
         }
 
         delivered_chats = []
@@ -5137,7 +5137,7 @@ class PublicBusinessProfileView(APIView):
             "social_proof": social_proof,
             "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
             "social_links": biz_prefs.get("social_links", {}),
-            "catalog": biz_prefs.get("products", []),
+            "catalog": business_card.public_catalog(request, biz_prefs),
             "offers": biz_prefs.get("offers", []),
             "share_url": share_url,
             "actions": {
@@ -6446,7 +6446,7 @@ class UserQRCodeView(APIView):
                     ],
                 },
                 "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
-                "catalog": biz_prefs.get("products", []),
+                "catalog": business_card.public_catalog(request, biz_prefs),
                 "share_url": share_url,
             }
 

@@ -319,9 +319,7 @@ def card_media(request, user, prefs):
     Products are taken in the order the owner listed them, skipping ones
     marked unavailable, so the owner decides which one leads.
     """
-    for product in prefs.get("products") or []:
-        if not isinstance(product, dict):
-            continue
+    for product in business_card.public_catalog(request, prefs):
         if product.get("is_available") is False:
             continue
         url = _absolute(request, product.get("image_url"))

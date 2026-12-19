@@ -355,8 +355,23 @@ def presented_business_block(request, user, prefs=None, viewer_is_owner=False):
         "open_24_7": bool(prefs.get("open_24_7")) if show_hours else False,
         "working_hours": hours if show_hours else {},
         "opening_status": _calculate_opening_status(hours) if show_hours else None,
-        "catalog": prefs.get("products") or [],
+        "catalog": public_catalog(request, prefs),
     }
+
+
+def public_catalog(request, prefs, limit=None):
+    """
+    The business's products as other people see them: each with its picture
+    links (``image_url`` and ``images[].url``) resolved from where storage
+    keeps them, never the raw stored entry, whose pictures are only storage
+    paths no client can load.
+    """
+    from .views import _serialize_product  # local: views imports this module
+
+    products = [p for p in (prefs.get("products") or []) if isinstance(p, dict)]
+    if limit is not None:
+        products = products[:limit]
+    return [_serialize_product(request, p) for p in products]
 
 
 def presented_name(user):
