@@ -99,6 +99,7 @@ from .views import (
     NotificationBadgeView,
     MarkNotificationReadView,
     MarkAllNotificationsReadView,
+    ClearNotificationsView,
     DeleteNotificationView,
     MessageReactionView,
     MessageStarView,
@@ -273,6 +274,7 @@ urlpatterns = [
     path("notifications/", NotificationListView.as_view()),
     path("notifications/badge/", NotificationBadgeView.as_view()),
     path("notifications/read-all/", MarkAllNotificationsReadView.as_view()),
+    path("notifications/clear/", ClearNotificationsView.as_view()),
     path("notifications/<uuid:notification_id>/read/", MarkNotificationReadView.as_view()),
     path("notifications/<uuid:notification_id>/", DeleteNotificationView.as_view()),
 

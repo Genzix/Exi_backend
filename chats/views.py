@@ -5164,21 +5164,181 @@ class MarkNotificationReadView(APIView):
         )
 
 
+#: Most ids one bulk request may name; the app keeps at most 200 rows.
+NOTIFICATION_BATCH_LIMIT = 500
+
+
+class _NotificationScopeError(ValueError):
+    pass
+
+
+def _notification_scope(user, data):
+    """The rows a bulk notification request is about.
+
+    ``ids``: exactly these rows (the ones the user saw). ``before``: every
+    row created at or before this ISO time, which also reaches rows the
+    device never loaded but never one that arrived after the user looked.
+    Given both, a row matching either is in scope. Given neither, every
+    row is. ``types`` narrows to those ``notification_type`` values;
+    ``read_only`` to rows already read. Always only the user's own.
+    """
+    from django.db.models import Q
+    from django.utils.dateparse import parse_datetime
+    from django.utils import timezone as dj_tz
+    import datetime as _dt
+
+    data = data if hasattr(data, "get") else {}
+    qs = Notification.objects.filter(recipient=user)
+
+    raw_ids = data.get("ids")
+    ids = None
+    if raw_ids is not None:
+        if not isinstance(raw_ids, (list, tuple)):
+            raise _NotificationScopeError("ids must be a list.")
+        if len(raw_ids) > NOTIFICATION_BATCH_LIMIT:
+            raise _NotificationScopeError(
+                f"At most {NOTIFICATION_BATCH_LIMIT} ids per request."
+            )
+        ids = set()
+        for raw in raw_ids:
+            try:
+                ids.add(uuid.UUID(str(raw)))
+            except (TypeError, ValueError):
+                # A row this server never issued (a local placeholder) is
+                # simply not here; it must not fail the rest of the batch.
+                continue
+
+    before = None
+    raw_before = data.get("before")
+    if raw_before not in (None, ""):
+        before = parse_datetime(str(raw_before))
+        if before is None:
+            raise _NotificationScopeError("before must be an ISO 8601 time.")
+        if dj_tz.is_naive(before):
+            before = dj_tz.make_aware(before, _dt.timezone.utc)
+
+    if ids is not None or before is not None:
+        match = Q(pk__in=[])
+        if ids:
+            match |= Q(pk__in=ids)
+        if before is not None:
+            match |= Q(created_at__lte=before)
+        qs = qs.filter(match)
+
+    raw_types = data.get("types")
+    if raw_types:
+        if isinstance(raw_types, str):
+            raw_types = [raw_types]
+        valid = {t for t, _ in Notification.NOTIFICATION_TYPES}
+        types = [t for t in raw_types if t in valid]
+        if not types:
+            raise _NotificationScopeError("No known notification types given.")
+        qs = qs.filter(notification_type__in=types)
+
+    read_only = str(data.get("read_only", "")).lower() in ("1", "true", "yes")
+    if read_only:
+        qs = qs.filter(is_read=True)
+    return qs
+
+
+def _broadcast_notification_sync(user_id, event_type, payload, badge_count):
+    """Tells the user's other devices, so their lists follow this one."""
+    from asgiref.sync import async_to_sync
+    from channels.layers import get_channel_layer
+
+    layer = get_channel_layer()
+    if layer is None:
+        return
+    async_to_sync(layer.group_send)(
+        f"user_calls_{user_id}",
+        {
+            "type": "notification_event",
+            "event_type": event_type,
+            "payload": payload,
+            "badge_count": badge_count,
+        },
+    )
+    broadcast_badge_update(user_id, badge_count)
+
+
 class MarkAllNotificationsReadView(APIView):
+    """``POST notifications/read-all/``: marks unread rows read.
+
+    An empty body marks every row (as it always has); ``ids`` / ``before``
+    / ``types`` narrow it, see :func:`_notification_scope`.
+    """
+
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        updated = Notification.objects.filter(
-            recipient=request.user, is_read=False
-        ).update(is_read=True)
+        try:
+            scope = _notification_scope(request.user, request.data)
+        except _NotificationScopeError as e:
+            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            target = scope.filter(is_read=False)
+            ids = [str(pk) for pk in target.values_list("pk", flat=True)[:NOTIFICATION_BATCH_LIMIT]]
+            updated = target.update(is_read=True)
+
         badge = get_badge_count(request.user)
-        broadcast_badge_update(request.user.id, badge)
+        unread = get_notification_unread_count(request.user)
+        if updated:
+            transaction.on_commit(
+                lambda: _broadcast_notification_sync(
+                    request.user.id,
+                    "notifications_read",
+                    {"ids": ids, "all": updated > len(ids), "notification_unread_count": unread},
+                    badge,
+                )
+            )
         return Response(
             {
-                "detail": "All notifications marked as read.",
+                "detail": "Notifications marked as read.",
                 "updated": updated,
                 "badge_count": badge,
-                "notification_unread_count": 0,
+                "notification_unread_count": unread,
+            }
+        )
+
+
+class ClearNotificationsView(APIView):
+    """``POST notifications/clear/``: deletes rows in bulk.
+
+    Scoped like read-all (``ids`` / ``before`` / ``types`` / ``read_only``);
+    an empty body clears everything. Idempotent: rows already gone just
+    aren't counted, so a retried request is safe.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        try:
+            scope = _notification_scope(request.user, request.data)
+        except _NotificationScopeError as e:
+            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            ids = [str(pk) for pk in scope.values_list("pk", flat=True)[:NOTIFICATION_BATCH_LIMIT]]
+            cleared, _ = scope.delete()
+
+        badge = get_badge_count(request.user)
+        unread = get_notification_unread_count(request.user)
+        if cleared:
+            transaction.on_commit(
+                lambda: _broadcast_notification_sync(
+                    request.user.id,
+                    "notifications_cleared",
+                    {"ids": ids, "all": cleared > len(ids), "notification_unread_count": unread},
+                    badge,
+                )
+            )
+        return Response(
+            {
+                "detail": "Notifications cleared.",
+                "cleared": cleared,
+                "badge_count": badge,
+                "notification_unread_count": unread,
             }
         )
 
@@ -5195,6 +5355,17 @@ class DeleteNotificationView(APIView):
                 {"detail": "Notification not found."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        badge = get_badge_count(request.user)
+        _broadcast_notification_sync(
+            request.user.id,
+            "notifications_cleared",
+            {
+                "ids": [str(notification_id)],
+                "all": False,
+                "notification_unread_count": get_notification_unread_count(request.user),
+            },
+            badge,
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
