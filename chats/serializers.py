@@ -24,7 +24,7 @@ class ParticipantUserSerializer(PrivacyMaskedProfileMixin, serializers.ModelSeri
         model = User
         # `id` is the stable key clients need to act on a participant
         # (e.g. `POST groups/` member_ids); `exi_id` may be privacy-masked.
-        fields = ['id', 'exi_id', 'full_name', 'display_name', 'profile_photo', 'profile_photo_thumb', 'is_online', 'last_seen', 'live_note', 'identity']
+        fields = ['id', 'exi_id', 'chosen_exi_id', 'handle', 'full_name', 'display_name', 'profile_photo', 'profile_photo_thumb', 'is_online', 'last_seen', 'live_note', 'identity']
 
     def get_live_note(self, obj):
         from accounts.live_notes import get_live_note

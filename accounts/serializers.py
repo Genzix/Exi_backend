@@ -174,6 +174,10 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
     is_online = serializers.SerializerMethodField()
     last_seen = serializers.SerializerMethodField()
     exi_id = serializers.SerializerMethodField()
+    # The exi ID they picked (``madhu.exi``) and how to show them
+    # (``@madhu.exi``, else ``@EXI-UBR2A8``). Hidden with exi_id.
+    chosen_exi_id = serializers.SerializerMethodField()
+    handle = serializers.SerializerMethodField()
     bio = serializers.SerializerMethodField()
     # Who this person is to the viewer: their business while they present
     # as it, otherwise themselves. See business_card.presented_identity.
@@ -223,6 +227,12 @@ class PrivacyMaskedProfileMixin(serializers.Serializer):
     def get_exi_id(self, obj):
         return obj.exi_id if self._visible(obj).get("exi_id", True) else None
 
+    def get_chosen_exi_id(self, obj):
+        return obj.chosen_exi_id if self._visible(obj).get("exi_id", True) else None
+
+    def get_handle(self, obj):
+        return obj.public_handle if self._visible(obj).get("exi_id", True) else None
+
     def get_bio(self, obj):
         return obj.bio if self._visible(obj).get("bio", True) else ""
 
@@ -250,6 +260,8 @@ class PublicProfileSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerial
             "profile_photo",
             "profile_photo_thumb",
             "exi_id",
+            "chosen_exi_id",
+            "handle",
             "is_online",
             "last_seen",
             "bio",

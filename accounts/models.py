@@ -62,6 +62,36 @@ class User(AbstractUser):
             self.username = str(self.email or self.phone or self.exi_id)[:150]
         super().save(*args, **kwargs)
 
+    # A username the person picked: 3–30 letters, numbers and ``_``.
+    _CHOSEN_USERNAME = re.compile(r"^[a-z0-9_]{3,30}$")
+
+    @property
+    def chosen_username(self):
+        """The username the person picked, or None while it is still the
+        placeholder ``save()`` fills in (their phone, email or exi_id)."""
+        name = (self.username or "").strip().lower()
+        if not name or not self._CHOSEN_USERNAME.match(name) or name.isdigit():
+            return None
+        placeholders = {
+            (self.phone or "").lower(),
+            normalize_phone(self.phone or "").lstrip("+"),
+            (self.email or "").lower(),
+            (self.exi_id or "").lower(),
+        }
+        return None if name in placeholders else name
+
+    @property
+    def chosen_exi_id(self):
+        """The exi ID the person picked, as shown: ``madhu.exi``. None until
+        they pick one; ``exi_id`` (``EXI-UBR2A8``) never changes."""
+        name = self.chosen_username
+        return f"{name}.exi" if name else None
+
+    @property
+    def public_handle(self):
+        """``@madhu.exi``, else ``@EXI-UBR2A8``."""
+        return f"@{self.chosen_exi_id or self.exi_id}"
+
     def _make_exi_id(self):
         for _ in range(20):
             exi_id = generate_exi_id()

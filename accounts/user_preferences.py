@@ -4571,7 +4571,8 @@ def get_user_exi_card(user, request=None, viewer=None):
     security_chip = hashlib.sha256(f"exi_chip:{user.id}:{user.exi_id}".encode()).hexdigest()[:16].upper()
 
     # Formatted handle
-    handle = f"@{user.username}.exi" if user.username else f"@{user.exi_id}"
+    # The exi ID they picked; their server one until they have.
+    handle = user.public_handle
 
     # Phone & email privacy handling
     phone_display = user.phone or ""
@@ -4614,6 +4615,7 @@ def get_user_exi_card(user, request=None, viewer=None):
         "business": business,
         "exi_id": user.exi_id,
         "username": user.username,
+        "chosen_exi_id": user.chosen_exi_id,
         "handle": handle,
         "display_name": user.display_name or user.full_name or user.username,
         "full_name": user.full_name or user.display_name or user.username,
