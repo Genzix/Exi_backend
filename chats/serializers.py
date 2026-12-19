@@ -538,6 +538,13 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
         return bool(obj.expires_at)
 
 
+class CommunityPostRefSerializer(serializers.Serializer):
+    """Which Exi Help post a message is about; the server looks up the rest."""
+
+    kind = serializers.ChoiceField(choices=["help", "giveaway"])
+    post_id = serializers.UUIDField()
+
+
 class SendMessageSerializer(serializers.Serializer):
     """Accepts either a plaintext message or a client-encrypted payload."""
 
@@ -550,6 +557,7 @@ class SendMessageSerializer(serializers.Serializer):
     # Older app builds send the time as `scheduled_at`; same meaning.
     scheduled_at = serializers.DateTimeField(required=False, allow_null=True, write_only=True)
     reply_to = serializers.UUIDField(required=False, allow_null=True)
+    community_post = CommunityPostRefSerializer(required=False, allow_null=True)
     # Idempotency key minted by the sending device. A retry carrying the same
     # one gets the message already saved back instead of a second copy.
     client_id = serializers.CharField(

@@ -57,6 +57,33 @@ def community_post_payload(snapshot, request=None):
     return out
 
 
+def tag_for_message(ref, conversation):
+    """The snapshot for a message sent in [conversation] about the post [ref]
+    names, or None to send it untagged.
+
+    Only a post of one of the two people talking can be tagged: the board
+    hides posts from people who are blocked, and a tag must not be a way
+    around that. A post that is gone costs the message its tag, never the
+    message itself.
+    """
+    if not ref or conversation.type != "direct":
+        return None
+    from accounts.community import get_giveaway, get_help_offer
+
+    from .models import ConversationParticipant
+
+    kind = ref["kind"]
+    find, owner_key = (
+        (get_help_offer, "creator_id") if kind == KIND_HELP else (get_giveaway, "host_id")
+    )
+    post = find(str(ref["post_id"]))
+    if not post or not ConversationParticipant.objects.filter(
+        conversation=conversation, user_id=post.get(owner_key)
+    ).exists():
+        return None
+    return snapshot_of(post, kind)
+
+
 def send_about_post(request, recipient, post, kind, text, client_id=""):
     """Sends [text] to [recipient], tagged with [post].
 

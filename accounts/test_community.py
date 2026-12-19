@@ -338,6 +338,41 @@ class CommunityTests(APITestCase):
         card = self.ask.get(f"{HELP}{made['id']}/").data["helpers"][0]
         self.assertEqual((card["message"], card["exi_id"]), ("On my way", self.helper.exi_id))
 
+    def test_a_later_message_can_be_tagged_with_the_post(self):
+        item = self.give(photo_1=photo()).data
+        res = self.help.post(f"{GIVE}{item['id']}/enter/", {"message": "Mine?"}, format="json")
+        url = f"/api/chats/{res.data['chat_id']}/messages/send/"
+        ref = {"kind": "giveaway", "post_id": item["id"]}
+
+        def send(client, **body):
+            return client.post(url, {"content": "Hi", **body}, format="json")
+
+        # The owner writes back about it, then so does the person who asked.
+        for client in (self.ask, self.help):
+            sent = send(client, community_post=ref)
+            self.assertEqual(sent.status_code, 201, sent.data)
+            tag = sent.data["community_post"]
+            self.assertEqual((tag["post_id"], tag["title"]), (item["id"], "Desk lamp"))
+            self.assertTrue(tag["photo_url"])
+        # A reply quotes its message, not the post.
+        reply = send(self.help, community_post=ref, reply_to=sent.data["id"])
+        self.assertIsNone(reply.data["community_post"])
+        self.assertIsNone(send(self.ask).data["community_post"])
+        self.assertEqual(
+            send(self.ask, community_post={"kind": "x", "post_id": "../x"}).status_code, 400
+        )
+
+        # Someone else's post isn't theirs to tag, and one that is gone
+        # doesn't stop the message.
+        theirs = self.look.post(
+            HELP, {"title": "Private", "category": "other"}, format="json"
+        ).data
+        other = send(self.ask, community_post={"kind": "help", "post_id": theirs["id"]})
+        self.assertEqual((other.status_code, other.data["community_post"]), (201, None))
+        self.ask.delete(f"{GIVE}{item['id']}/")
+        gone = send(self.ask, community_post=ref)
+        self.assertEqual((gone.status_code, gone.data["community_post"]), (201, None))
+
     def test_an_offer_counts_even_when_they_take_no_messages(self):
         oid = self.request_help()["id"]
         with mock.patch("accounts.utils.can_message", return_value=False):

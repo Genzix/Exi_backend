@@ -1397,6 +1397,15 @@ class SendMessageView(APIView):
                 from .albums import album_fields
                 forwarded.update(album_fields(request.data))
 
+        # Written about an Exi Help post. A message quotes one thing, so a
+        # reply (or a forward) keeps its own quote.
+        community_post = None
+        if reply_to is None and not forwarded:
+            from .community_posts import tag_for_message
+            community_post = tag_for_message(
+                payload.get("community_post"), participant.conversation
+            )
+
         # --- Idempotency -----------------------------------------------------
         # Phones on flaky networks retry. Without this every retry is a new
         # row and the other person sees the message twice. The key is claimed
@@ -1431,6 +1440,7 @@ class SendMessageView(APIView):
                     **fields,
                     forwarded_from_id=payload.get("forwarded_from_id"),
                     reply_to=reply_to,
+                    community_post=community_post,
                     scheduled_for=payload.get("scheduled_for"),
                     is_scheduled=bool(payload.get("scheduled_for")),
                     status='scheduled' if bool(payload.get("scheduled_for")) else 'sent',
