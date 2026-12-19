@@ -1,3 +1,4 @@
+import fcntl
 import io
 import json
 import logging
@@ -5,6 +6,7 @@ import math
 import os
 import secrets
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 
 from django.conf import settings
@@ -36,9 +38,11 @@ ITEM_CATEGORIES = (
 ITEM_STATUSES = ("active", "given")
 
 MAX_HELP_PHOTOS = 4
+MAX_ITEM_PHOTOS = 4
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 PHOTO_EDGE = 2048
 BOARD_LIMIT = 200
+MAX_ANSWER_MESSAGE = 500
 
 
 def _read_json(path):
@@ -57,6 +61,17 @@ def _write_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
+
+
+@contextmanager
+def _locked(directory):
+    """Holds [directory]'s posts still between reading one and writing it, so
+    two people answering the same post at once are both kept. Keep it short,
+    never nest it, and notify after it."""
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, ".lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def _list_dir_records(directory):
@@ -154,6 +169,58 @@ def _delete_photos(rec):
             logger.warning("community photo not deleted: %s", path, exc_info=True)
 
 
+def _edit_record(path, data, files, limit, check, apply):
+    """Saves an edit to the post at [path]; returns ``(record, error, status)``.
+
+    [check] says why a record can't be edited, as ``(error, status)``, or
+    None. [apply] puts the new text on it.
+
+    Photos: ``keep_photos`` names the ones to keep (file names, comma
+    separated, in order; empty keeps none) and [files] are added after them.
+    Without ``keep_photos`` every photo stays.
+    """
+    rec = _read_json(path)
+    refused = check(rec)
+    if refused:
+        return None, *refused
+
+    def kept(record):
+        photos = record.get("photos") or []
+        if "keep_photos" not in data:
+            return list(photos)
+        # Only ever this post's own photos, whatever is asked for.
+        own = {os.path.basename(p): p for p in photos}
+        names = [n.strip() for n in str(data.get("keep_photos") or "").split(",")]
+        return [own[n] for n in dict.fromkeys(names) if n in own]
+
+    files = list(files)
+    if len(kept(rec)) + len(files) > limit:
+        return None, f"Up to {limit} photos can be added.", 400
+    added, err = save_photos(files, limit)
+    if err:
+        return None, err, 400
+
+    with _locked(os.path.dirname(path)):
+        # Storing photos takes a while. Read the post again, so an offer to
+        # help (or a status change) made meanwhile isn't written over.
+        rec = _read_json(path)
+        refused = check(rec)
+        if refused is None and len(kept(rec)) + len(added) > limit:
+            refused = (f"Up to {limit} photos can be added.", 400)
+        if refused is None:
+            before = rec.get("photos") or []
+            rec["photos"] = kept(rec) + added
+            apply(rec)
+            rec["updated_at"] = timezone.now().isoformat()
+            _write_json(path, rec)
+    if refused:
+        _delete_photos({"photos": added})
+        return None, *refused
+    # Last, so a failed save never leaves a post without its photos.
+    _delete_photos({"photos": [p for p in before if p not in rec["photos"]]})
+    return rec, None, 200
+
+
 def _blocked(user, other_id):
     from .endorsements import _blocked_between
 
@@ -210,6 +277,11 @@ class Viewer:
             }
         return self._cards[user_id]
 
+    def exi_id(self, user_id):
+        self.load([user_id])
+        u = self._people.get(user_id)
+        return (u.exi_id or "") if u is not None else ""
+
     def photos(self, rec):
         from exi_chat_backend.media_storage import media_url
 
@@ -220,9 +292,11 @@ class Viewer:
         return distance_km(self.position, rec.get("position"))
 
 
-def _notify(recipient_id, sender, title, body, data):
+def _notify(recipient_id, sender, title, body, data, push=True):
     """In-app and push notification; opens the chat with [sender] in the app.
-    Never raises: the action it reports has already been saved."""
+    Without [push] it only joins the list: a chat message sent along with it
+    has alerted them already. Never raises: the action it reports has already
+    been saved."""
     try:
         from django.contrib.auth import get_user_model
         from chats.utils import create_notification
@@ -236,9 +310,94 @@ def _notify(recipient_id, sender, title, body, data):
                 title=title[:120],
                 body=body[:255],
                 data={**data, "sender_exi_id": sender.exi_id or ""},
+                send_push=push,
             )
     except Exception:
         logger.exception("community notification failed")
+
+
+# People answer both boards the same way: they offer to help with a request,
+# or ask for an item. Each is a row on the post ({"user_id", "message",
+# "position", "status"}); the poster accepts one, and the post remembers whom.
+
+def _answer_state(row, accepted_id):
+    """``pending``, ``accepted``, ``declined``, or None without a [row]. Who
+    is accepted is the post's to say, not the row's: it changes hands."""
+    if row is None:
+        return None
+    if row.get("user_id") == accepted_id:
+        return "accepted"
+    return "declined" if row.get("status") == "declined" else "pending"
+
+
+def _row_of(rows, user_id):
+    return next((r for r in rows if str(r.get("user_id")) == str(user_id)), None)
+
+
+def _standing(rows):
+    """The rows of those still in the running."""
+    return [r for r in rows if r.get("status") != "declined"]
+
+
+def _new_row(user, message, position):
+    return {
+        "user_id": user.id,
+        "name": _name(user),
+        "message": str(message or "").strip()[:MAX_ANSWER_MESSAGE],
+        "position": position,
+    }
+
+
+def _answer_cards(rec, rows, accepted_id, viewer, owner):
+    """The people in [rows] for a post's "Requests" sheet. The poster
+    ([owner]) sees everyone still in the running, with what helps them
+    choose. Anyone else sees only themselves."""
+    from chats.models import Report
+
+    from .endorsements import _blocked_between, known_people
+
+    me = viewer.user.id
+    rows = [r for r in _standing(rows) if owner or r.get("user_id") == me]
+    if not rows:
+        return []
+    ids = [r["user_id"] for r in rows]
+    blocked = _blocked_between(viewer.user, ids)
+    viewer.load(ids)
+
+    completed = {}
+    for item in _list_dir_records(OFFER_HELP_DIR):
+        if item.get("status") == "completed" and item.get("accepted_helper_id"):
+            uid = item["accepted_helper_id"]
+            completed[uid] = completed.get(uid, 0) + 1
+    mine = set(known_people(viewer.user)) if owner else set()
+
+    out = []
+    for r in rows:
+        uid = r["user_id"]
+        person = viewer._people.get(uid)
+        if uid in blocked or person is None:
+            continue
+        mutual = 0
+        if owner:
+            mutual = len((mine & set(known_people(person))) - {me, uid})
+        out.append({
+            "user_id": uid,
+            **viewer.person(uid),
+            "exi_id": viewer.exi_id(uid),
+            "message": r.get("message", ""),
+            "responded_at": r.get("responded_at"),
+            "accepted": accepted_id == uid,
+            # How far they were from the post when they answered it.
+            "distance_km": distance_km(r.get("position"), rec.get("position")),
+            # Phone numbers are proven by OTP at sign-up.
+            "is_verified": bool(person.phone),
+            "completed_helps": completed.get(uid, 0),
+            "mutual_contacts": mutual,
+            "unresolved_reports": Report.objects.filter(
+                reported_user_id=uid, status="pending"
+            ).count() if owner else 0,
+        })
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -252,9 +411,12 @@ def present_help_offer(rec, viewer):
     responders = rec.get("responders") or []
     who = viewer.person(rec.get("creator_id"), rec.get("creator_name", ""))
     out = {k: v for k, v in rec.items() if k not in ("position", "photos")}
+    # What someone wrote when offering is between them and the poster.
     out["responders"] = [
-        {k: v for k, v in r.items() if k != "position"} for r in responders
+        {k: v for k, v in r.items() if k != "position"}
+        for r in responders if mine or r.get("user_id") == me
     ]
+    my_offer = _answer_state(_row_of(responders, me), rec.get("accepted_helper_id"))
     out.update(
         creator_name=who["name"],
         creator_avatar_url=who["avatar_url"],
@@ -263,110 +425,89 @@ def present_help_offer(rec, viewer):
         urgency=rec.get("urgency"),
         is_urgent=rec.get("urgency") == "now",
         is_mine=mine,
-        has_responded=any(r.get("user_id") == me for r in responders),
+        has_responded=my_offer is not None,
+        my_offer=my_offer,
         accepted_helper_id=rec.get("accepted_helper_id"),
+        response_count=len(_standing(responders)) if mine else 0,
+        # Only for someone the two of them now have a reason to talk.
+        creator_exi_id=(
+            viewer.exi_id(rec.get("creator_id"))
+            if my_offer in ("pending", "accepted") else ""
+        ),
     )
     return out
 
 
 def help_offer_helpers(rec, viewer):
-    """The people who offered to help on [rec], for its "Requests" sheet.
-
-    The person who asked sees everyone still in the running, with what helps
-    them choose. Anyone else sees only their own offer.
-    """
-    from chats.models import Report
-
-    from .endorsements import _blocked_between, known_people
-
-    me = viewer.user.id
-    owner = rec.get("creator_id") == me
-    rows = [
-        r for r in rec.get("responders") or []
-        if r.get("status") != "declined" and (owner or r.get("user_id") == me)
-    ]
-    ids = [r["user_id"] for r in rows]
-    blocked = _blocked_between(viewer.user, ids)
-    viewer.load(ids)
-
-    completed = {}
-    for item in _list_dir_records(OFFER_HELP_DIR) if rows else []:
-        if item.get("status") == "completed" and item.get("accepted_helper_id"):
-            uid = item["accepted_helper_id"]
-            completed[uid] = completed.get(uid, 0) + 1
-    mine = set(known_people(viewer.user)) if owner and rows else set()
-
-    out = []
-    for r in rows:
-        uid = r["user_id"]
-        helper = viewer._people.get(uid)
-        if uid in blocked or helper is None:
-            continue
-        mutual = 0
-        if owner:
-            mutual = len((mine & set(known_people(helper))) - {me, uid})
-        out.append({
-            "user_id": uid,
-            **viewer.person(uid),
-            "message": r.get("message", ""),
-            "responded_at": r.get("responded_at"),
-            "accepted": rec.get("accepted_helper_id") == uid,
-            # How far they were from the person asking when they offered.
-            "distance_km": distance_km(r.get("position"), rec.get("position")),
-            # Phone numbers are proven by OTP at sign-up.
-            "is_verified": bool(helper.phone),
-            "completed_helps": completed.get(uid, 0),
-            "mutual_contacts": mutual,
-            "unresolved_reports": Report.objects.filter(
-                reported_user_id=uid, status="pending"
-            ).count() if owner else 0,
-        })
-    return out
+    """The people who offered to help on [rec], for its "Requests" sheet."""
+    return _answer_cards(
+        rec, rec.get("responders") or [], rec.get("accepted_helper_id"), viewer,
+        owner=rec.get("creator_id") == viewer.user.id,
+    )
 
 
 def decide_help_responder(offer_id, user, responder_id, action):
     """The person who asked takes ([action] ``accept``) or turns down
     (``decline``) someone's offer to help."""
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
-    rec = _read_json(path)
-    if not rec:
-        return None, "Offer not found.", 404
-    if rec.get("creator_id") != user.id:
-        return None, "Only the person who asked can do this.", 403
-    if action not in ("accept", "decline"):
-        return None, "action must be 'accept' or 'decline'.", 400
-    if rec.get("status") not in ("open", "in_progress"):
-        return None, "This request is already closed.", 400
-    row = next(
-        (r for r in rec.get("responders") or [] if str(r.get("user_id")) == str(responder_id)),
-        None,
-    )
-    if row is None:
-        return None, "This person hasn't offered to help.", 404
+    with _locked(OFFER_HELP_DIR):
+        rec = _read_json(path)
+        if not rec:
+            return None, "Offer not found.", 404
+        if rec.get("creator_id") != user.id:
+            return None, "Only the person who asked can do this.", 403
+        if action not in ("accept", "decline"):
+            return None, "action must be 'accept' or 'decline'.", 400
+        if rec.get("status") not in ("open", "in_progress"):
+            return None, "This request is already closed.", 400
+        before = rec.get("accepted_helper_id")
+        row = _row_of(rec.get("responders") or [], responder_id)
+        if row is None:
+            return None, "This person hasn't offered to help.", 404
+        after = _decide(rec.get("responders") or [], row, before, action)
+        rec["accepted_helper_id"] = after
+        if after != before:
+            rec["status"] = "in_progress" if after else "open"
+        rec["updated_at"] = timezone.now().isoformat()
+        _write_json(path, rec)
 
+    if after != before:
+        if after:
+            _notify(
+                after,
+                user,
+                "Your help was accepted",
+                f"{_name(user)} accepted your help with '{rec['title']}'.",
+                {"type": "offer_help_accepted", "offer_id": offer_id},
+            )
+        if before:
+            _notify_help_closed([before], user, rec)
+    return rec, None, 200
+
+
+def _decide(rows, row, accepted_id, action):
+    """Puts the poster's [action] on [row]; returns who is accepted now."""
     uid = row["user_id"]
-    newly_accepted = action == "accept" and rec.get("accepted_helper_id") != uid
     if action == "accept":
+        previous = _row_of(rows, accepted_id)
+        if previous is not None:
+            previous["status"] = "pending"
         row["status"] = "accepted"
-        rec["accepted_helper_id"] = uid
-        rec["status"] = "in_progress"
-    else:
-        row["status"] = "declined"
-        if rec.get("accepted_helper_id") == uid:
-            rec["accepted_helper_id"] = None
-            rec["status"] = "open"
-    rec["updated_at"] = timezone.now().isoformat()
-    _write_json(path, rec)
+        return uid
+    row["status"] = "declined"
+    return None if accepted_id == uid else accepted_id
 
-    if newly_accepted:
+
+def _notify_help_closed(user_ids, user, rec):
+    for uid in user_ids:
         _notify(
             uid,
             user,
-            "Your help was accepted",
-            f"{_name(user)} accepted your help with '{rec['title']}'.",
-            {"type": "offer_help_accepted", "offer_id": offer_id},
+            "Your help isn't needed now",
+            f"{_name(user)} is sorted with '{rec['title']}'. Thanks for offering.",
+            {"type": "offer_help_closed", "offer_id": rec["id"]},
         )
-    return rec, None, 200
+
 
 def create_help_offer(user, data, photos=()):
     title = (data.get("title") or "").strip()
@@ -415,13 +556,14 @@ def get_help_offer(offer_id):
 
 def list_help_offers(user, *, category=None, city=None, q=None, mine=False, board=False):
     """Newest first. With [board], only what belongs on the app's board: open
-    requests, plus the user's own until they are closed."""
+    requests, plus the ones the user asked or is helping with, until closed."""
     items = _without_blocked(_list_dir_records(OFFER_HELP_DIR), user, "creator_id")
     if board:
         items = [
             i for i in items
             if i.get("status") == "open"
-            or (i.get("status") == "in_progress" and i.get("creator_id") == user.id)
+            or (i.get("status") == "in_progress"
+                and user.id in (i.get("creator_id"), i.get("accepted_helper_id")))
         ]
     out = []
     for item in items:
@@ -439,75 +581,151 @@ def list_help_offers(user, *, category=None, city=None, q=None, mine=False, boar
     return out[:BOARD_LIMIT] if board else out
 
 
-def update_help_offer(offer_id, user, data):
+def update_help_offer(offer_id, user, data, photos=()):
+    """Edits a request, or moves it to another status. Only what is in [data]
+    changes; see _edit_record for photos.
+
+    Closing one as ``completed`` can say who helped: ``helped_by``, the id of
+    someone who offered (it counts towards their completed helps), or empty
+    for nobody on the list. Without it, whoever was accepted gets the credit.
+    """
+    new_status = str(data.get("status") or "").strip().lower()
+    helped_by = str(data.get("helped_by") or "").strip()
+    was = {}
+
+    def check(rec):
+        if not rec:
+            return "Offer not found.", 404
+        if rec.get("creator_id") != user.id:
+            return "Only the creator can update this offer.", 403
+        if rec.get("status") in ("completed", "cancelled") and "status" not in data:
+            return "This request is already closed.", 400
+        if "helped_by" in data and new_status != "completed":
+            return "Say who helped when you close the request.", 400
+        if helped_by and not _row_of(_standing(rec.get("responders") or []), helped_by):
+            return "This person hasn't offered to help.", 400
+        was["status"] = rec.get("status")
+        return None
+
+    def apply(rec):
+        if "title" in data and str(data["title"]).strip():
+            rec["title"] = str(data["title"]).strip()[:150]
+        if "description" in data:
+            rec["description"] = str(data["description"] or "").strip()[:2000]
+        if "category" in data and str(data["category"]).strip().lower() in HELP_CATEGORIES:
+            rec["category"] = str(data["category"]).strip().lower()
+            rec["category_label"] = category_label(data, rec["category"])
+        if "urgency" in data:
+            urgency = str(data["urgency"] or "").strip().lower()
+            if not urgency or urgency in HELP_URGENCIES:
+                rec["urgency"] = urgency or None
+        if "city" in data:
+            rec["city"] = str(data["city"] or "").strip()[:100]
+        if "location" in data:
+            rec["location"] = str(data["location"] or "").strip()[:255]
+        if new_status in HELP_STATUSES:
+            rec["status"] = new_status
+        if "helped_by" in data:
+            row = _row_of(rec.get("responders") or [], helped_by) if helped_by else None
+            rec["accepted_helper_id"] = row["user_id"] if row else None
+
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
-    rec = _read_json(path)
-    if not rec:
-        return None, "Offer not found.", 404
-    if rec.get("creator_id") != user.id:
-        return None, "Only the creator can update this offer.", 403
-
-    if "title" in data and str(data["title"]).strip():
-        rec["title"] = str(data["title"]).strip()[:150]
-    if "description" in data:
-        rec["description"] = str(data["description"] or "").strip()[:2000]
-    if "category" in data and str(data["category"]).strip().lower() in HELP_CATEGORIES:
-        rec["category"] = str(data["category"]).strip().lower()
-        rec["category_label"] = category_label(data, rec["category"])
-    if "city" in data:
-        rec["city"] = str(data["city"] or "").strip()[:100]
-    if "location" in data:
-        rec["location"] = str(data["location"] or "").strip()[:255]
-    if "status" in data and str(data["status"]).strip().lower() in HELP_STATUSES:
-        rec["status"] = str(data["status"]).strip().lower()
-
-    rec["updated_at"] = timezone.now().isoformat()
-    _write_json(path, rec)
-    return rec, None, 200
+    rec, err, code = _edit_record(path, data, photos, MAX_HELP_PHOTOS, check, apply)
+    closed = ("completed", "cancelled")
+    if not err and rec["status"] in closed and was["status"] not in closed:
+        helper = rec.get("accepted_helper_id") if rec["status"] == "completed" else None
+        if helper:
+            _notify(
+                helper,
+                user,
+                "Thanks for helping",
+                f"{_name(user)} marked '{rec['title']}' as resolved with your help.",
+                {"type": "offer_help_completed", "offer_id": offer_id},
+            )
+        _notify_help_closed(
+            [r["user_id"] for r in _standing(rec.get("responders") or [])
+             if r["user_id"] != helper],
+            user, rec,
+        )
+    return rec, err, code
 
 
 def delete_help_offer(offer_id, user):
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
-    rec = _read_json(path)
-    if not rec:
-        return False, "Offer not found.", 404
-    if rec.get("creator_id") != user.id:
-        return False, "Only the creator can delete this offer.", 403
-    os.remove(path)
+    with _locked(OFFER_HELP_DIR):
+        rec = _read_json(path)
+        if not rec:
+            return False, "Offer not found.", 404
+        if rec.get("creator_id") != user.id:
+            return False, "Only the creator can delete this offer.", 403
+        os.remove(path)
     _delete_photos(rec)
     return True, "Offer deleted.", 200
 
 
-def respond_help_offer(offer_id, user, message="", position=None):
+def respond_help_offer(offer_id, user, message="", position=None, deliver=None):
+    """[user] offers to help. [deliver], given the request, sends what they
+    wrote into the chat with the person who asked; true when it got there."""
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
-    rec = _read_json(path)
-    if not rec or _blocked(user, rec.get("creator_id")):
-        return None, "Offer not found.", 404
-    if rec.get("creator_id") == user.id:
-        return None, "Cannot respond to your own offer.", 400
-    if rec.get("status") not in ("open", "in_progress"):
-        return None, "This offer is no longer open.", 400
+    with _locked(OFFER_HELP_DIR):
+        rec = _read_json(path)
+        if not rec or _blocked(user, rec.get("creator_id")):
+            return None, "Offer not found.", 404
+        if rec.get("creator_id") == user.id:
+            return None, "Cannot respond to your own offer.", 400
+        if rec.get("status") not in ("open", "in_progress"):
+            return None, "This offer is no longer open.", 400
+        responders = rec.setdefault("responders", [])
+        row = _row_of(responders, user.id)
+        if row is not None and row.get("status") == "declined":
+            return None, "They've already found other help.", 400
+        if row is None:
+            now_iso = timezone.now().isoformat()
+            responders.append({**_new_row(user, message, position), "responded_at": now_iso})
+            rec["updated_at"] = now_iso
+            _write_json(path, rec)
 
-    responders = rec.setdefault("responders", [])
-    if not any(r.get("user_id") == user.id for r in responders):
-        responders.append({
-            "user_id": user.id,
-            "name": user.display_name or user.full_name or user.username,
-            "message": str(message or "").strip()[:500],
-            "position": position,
-            "responded_at": timezone.now().isoformat(),
-        })
-        rec["updated_at"] = timezone.now().isoformat()
-        _write_json(path, rec)
-
+    delivered = deliver(rec) if deliver else False
+    if row is None:
         _notify(
             rec["creator_id"],
             user,
             "New response to your help offer",
             f"{_name(user)} responded to '{rec['title']}'.",
             {"type": "offer_help_response", "offer_id": offer_id},
+            push=not delivered,
         )
+    return rec, None, 200
 
+
+def withdraw_help_response(offer_id, user):
+    """[user] can't help after all. A request they were accepted for opens
+    again, and the person who asked is told."""
+    path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
+    with _locked(OFFER_HELP_DIR):
+        rec = _read_json(path)
+        if not rec or _blocked(user, rec.get("creator_id")):
+            return None, "Offer not found.", 404
+        row = _row_of(_standing(rec.get("responders") or []), user.id)
+        if row is None:
+            return None, "You haven't offered to help.", 400
+        if rec.get("status") not in ("open", "in_progress"):
+            return None, "This request is already closed.", 400
+        rec["responders"].remove(row)
+        was_accepted = rec.get("accepted_helper_id") == user.id
+        if was_accepted:
+            rec["accepted_helper_id"] = None
+            rec["status"] = "open"
+        rec["updated_at"] = timezone.now().isoformat()
+        _write_json(path, rec)
+    if was_accepted:
+        _notify(
+            rec["creator_id"],
+            user,
+            "Your helper can't make it",
+            f"{_name(user)} can't help with '{rec['title']}' any more. It's open again.",
+            {"type": "offer_help_withdrawn", "offer_id": offer_id},
+        )
     return rec, None, 200
 
 
@@ -515,41 +733,191 @@ def respond_help_offer(offer_id, user, message="", position=None):
 # Giveaway
 # ---------------------------------------------------------------------------
 
+def _askers(rec):
+    """Who asked for the item [rec], a row each. Ones from before requests
+    were kept are known by id alone."""
+    rows = rec.get("requests") or []
+    known = {r.get("user_id") for r in rows}
+    return rows + [
+        {"user_id": uid} for uid in rec.get("participants") or [] if uid not in known
+    ]
+
+
 def present_giveaway(rec, viewer):
     """[rec] as [viewer] may see it."""
     me = viewer.user.id
+    mine = rec.get("host_id") == me
     entered = rec.get("participants") or []
     who = viewer.person(rec.get("host_id"), rec.get("host_name", ""))
-    out = {k: v for k, v in rec.items() if k not in ("position", "photos")}
+    private = {"position", "photos", "requests", "accepted_user_id", "given_to"}
+    out = {k: v for k, v in rec.items() if k not in private}
     out.update(
         kind=rec.get("kind") or "raffle",
         host_name=who["name"],
         host_avatar_url=who["avatar_url"],
         photo_urls=viewer.photos(rec),
         distance_km=viewer.distance_to(rec),
-        is_mine=rec.get("host_id") == me,
+        is_mine=mine,
         entry_count=len(entered),
         has_entered=me in entered,
     )
+    if rec.get("kind") == "item":
+        rows = _askers(rec)
+        my_request = _answer_state(_row_of(rows, me), rec.get("accepted_user_id"))
+        out.update(
+            # Who asked for an item is between each of them and its owner.
+            participants=[uid for uid in entered if mine or uid == me],
+            my_request=my_request,
+            is_reserved=bool(rec.get("accepted_user_id")),
+            request_count=len(_standing(rows)) if mine else 0,
+            host_exi_id=(
+                viewer.exi_id(rec.get("host_id"))
+                if my_request in ("pending", "accepted") else ""
+            ),
+        )
     return out
 
 
-def update_giveaway_status(giveaway_id, user, new_status):
-    """Marks an item as given away, or available again."""
-    path = os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json")
-    rec = _read_json(path)
-    if not rec:
-        return None, "Giveaway not found.", 404
-    if rec.get("host_id") != user.id:
-        return None, "Only the host can update this giveaway.", 403
+def giveaway_requesters(rec, viewer):
+    """The people who asked for the item [rec], for its "Requests" sheet."""
     if rec.get("kind") != "item":
-        return None, "Only items can be marked as given.", 400
-    new_status = str(new_status or "").strip().lower()
-    if new_status not in ITEM_STATUSES:
-        return None, "status must be 'active' or 'given'.", 400
-    rec["status"] = new_status
-    _write_json(path, rec)
+        return []
+    return _answer_cards(
+        rec, _askers(rec), rec.get("accepted_user_id"), viewer,
+        owner=rec.get("host_id") == viewer.user.id,
+    )
+
+
+def _notify_item_gone(user_ids, user, rec):
+    for uid in user_ids:
+        _notify(
+            uid,
+            user,
+            "This item went to someone else",
+            f"{_name(user)} is giving '{rec['title']}' to someone else.",
+            {"type": "giveaway_closed", "giveaway_id": rec["id"]},
+        )
+
+
+def decide_giveaway_requester(giveaway_id, user, requester_id, action):
+    """The owner promises an item to someone who asked (``accept``), or turns
+    them down (``decline``). It stays on the board, reserved, until given."""
+    path = os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json")
+    with _locked(GIVEAWAYS_DIR):
+        rec = _read_json(path)
+        if not rec or rec.get("kind") != "item":
+            return None, "Giveaway not found.", 404
+        if rec.get("host_id") != user.id:
+            return None, "Only the host can do this.", 403
+        if action not in ("accept", "decline"):
+            return None, "action must be 'accept' or 'decline'.", 400
+        if rec.get("status") != "active":
+            return None, "This item has already been given away.", 400
+        rows = rec["requests"] = _askers(rec)
+        row = _row_of(rows, requester_id)
+        if row is None:
+            return None, "This person hasn't asked for it.", 404
+        before = rec.get("accepted_user_id")
+        after = rec["accepted_user_id"] = _decide(rows, row, before, action)
+        _write_json(path, rec)
+
+    if after != before:
+        if after:
+            _notify(
+                after,
+                user,
+                "It's yours",
+                f"{_name(user)} is keeping '{rec['title']}' for you.",
+                {"type": "giveaway_accepted", "giveaway_id": giveaway_id},
+            )
+        if before:
+            _notify_item_gone([before], user, rec)
     return rec, None, 200
+
+
+def update_giveaway(giveaway_id, user, data, photos=()):
+    """Edits an item, or marks it as given away or available again. Only what
+    is in [data] changes; see _edit_record for photos.
+
+    Marking it ``given`` can say to whom: ``given_to``, the id of someone who
+    asked, or empty for anyone else. Without it, whoever it was promised to.
+    """
+    photos = list(photos)
+    new_status = str(data.get("status") or "").strip().lower()
+    given_to = str(data.get("given_to") or "").strip()
+    was = {}
+
+    def check(rec):
+        if not rec:
+            return "Giveaway not found.", 404
+        if rec.get("host_id") != user.id:
+            return "Only the host can update this giveaway.", 403
+        if rec.get("kind") != "item":
+            return "Only items can be changed.", 400
+        if "status" in data:
+            if new_status not in ITEM_STATUSES:
+                return "status must be 'active' or 'given'.", 400
+        elif rec.get("status") != "active":
+            return "This item has already been given away.", 400
+        if "given_to" in data and new_status != "given":
+            return "Say who has it when you mark it as given.", 400
+        if given_to and not _row_of(_standing(_askers(rec)), given_to):
+            return "This person hasn't asked for it.", 400
+        if "title" in data and not str(data["title"] or "").strip():
+            return "Title is required.", 400
+        if "keep_photos" in data and not photos:
+            names = str(data.get("keep_photos") or "").split(",")
+            own = {os.path.basename(p) for p in rec.get("photos") or []}
+            if not own & {n.strip() for n in names}:
+                return "Add a photo of the item.", 400
+        was["status"] = rec.get("status")
+        return None
+
+    def apply(rec):
+        if "title" in data:
+            title = str(data["title"]).strip()[:150]
+            # An item is its own prize unless it was given another name.
+            if rec.get("prize") == rec.get("title"):
+                rec["prize"] = title
+            rec["title"] = title
+        if "description" in data:
+            rec["description"] = str(data["description"] or "").strip()[:2000]
+        if "category" in data and str(data["category"]).strip().lower() in ITEM_CATEGORIES:
+            rec["category"] = str(data["category"]).strip().lower()
+            rec["category_label"] = category_label(data, rec["category"])
+        if "condition" in data:
+            rec["condition"] = str(data["condition"] or "").strip()[:40]
+        if "location" in data:
+            rec["location"] = str(data["location"] or "").strip()[:255]
+        if not new_status:
+            return
+        if new_status == "active" and rec.get("status") == "given":
+            # Back on the board: it is nobody's again.
+            rec["accepted_user_id"] = rec["given_to"] = None
+        elif new_status == "given" and rec.get("status") != "given":
+            if "given_to" in data:
+                row = _row_of(_askers(rec), given_to) if given_to else None
+                rec["accepted_user_id"] = row["user_id"] if row else None
+            rec["given_to"] = rec.get("accepted_user_id")
+        rec["status"] = new_status
+
+    path = os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json")
+    rec, err, code = _edit_record(path, data, photos, MAX_ITEM_PHOTOS, check, apply)
+    if not err and rec["status"] == "given" and was["status"] != "given":
+        receiver = rec.get("given_to")
+        if receiver:
+            _notify(
+                receiver,
+                user,
+                "Enjoy your item",
+                f"{_name(user)} marked '{rec['title']}' as given to you.",
+                {"type": "giveaway_given", "giveaway_id": giveaway_id},
+            )
+        _notify_item_gone(
+            [r["user_id"] for r in _standing(_askers(rec)) if r["user_id"] != receiver],
+            user, rec,
+        )
+    return rec, err, code
 
 
 def create_giveaway(user, data, photos=()):
@@ -591,7 +959,7 @@ def create_giveaway(user, data, photos=()):
     photos = list(photos)
     if kind == "item" and not photos:
         return None, "Add a photo of the item."
-    paths, err = save_photos(photos, 1)
+    paths, err = save_photos(photos, MAX_ITEM_PHOTOS if kind == "item" else 1)
     if err:
         return None, err
     category = str(data.get("category") or "").strip().lower()
@@ -650,25 +1018,87 @@ def list_giveaways(user, *, status_filter=None, mine=False, chat_id=None, kind=N
 
 def delete_giveaway(giveaway_id, user):
     path = os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json")
-    rec = _read_json(path)
-    if not rec:
-        return False, "Giveaway not found.", 404
-    if rec.get("host_id") != user.id:
-        return False, "Only the host can delete this giveaway.", 403
-    os.remove(path)
+    with _locked(GIVEAWAYS_DIR):
+        rec = _read_json(path)
+        if not rec:
+            return False, "Giveaway not found.", 404
+        if rec.get("host_id") != user.id:
+            return False, "Only the host can delete this giveaway.", 403
+        os.remove(path)
     _delete_photos(rec)
     return True, "Giveaway deleted.", 200
 
 
-def enter_giveaway(giveaway_id, user):
+def withdraw_giveaway_request(giveaway_id, user):
+    """[user] doesn't need the item after all. If it was promised to them it
+    is free again, and the owner is told."""
+    path = os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json")
+    with _locked(GIVEAWAYS_DIR):
+        rec = _read_json(path)
+        if not rec or rec.get("kind") != "item" or _blocked(user, rec.get("host_id")):
+            return None, "Giveaway not found.", 404
+        if _row_of(_standing(_askers(rec)), user.id) is None:
+            return None, "You haven't asked for this.", 400
+        if rec.get("status") != "active":
+            return None, "This item has already been given away.", 400
+        rec["requests"] = [r for r in rec.get("requests") or [] if r["user_id"] != user.id]
+        rec["participants"] = [uid for uid in rec["participants"] if uid != user.id]
+        was_accepted = rec.get("accepted_user_id") == user.id
+        if was_accepted:
+            rec["accepted_user_id"] = None
+        _write_json(path, rec)
+    if was_accepted:
+        _notify(
+            rec["host_id"],
+            user,
+            "Your item is free again",
+            f"{_name(user)} doesn't need '{rec['title']}' any more.",
+            {"type": "giveaway_withdrawn", "giveaway_id": giveaway_id},
+        )
+    return rec, None, 200
+
+
+def giveaway_to_ask_about(giveaway_id, user):
+    """The item [user] wants to ask its owner about, while it is there."""
+    rec = get_giveaway(giveaway_id)
+    if not rec or rec.get("kind") != "item" or _blocked(user, rec.get("host_id")):
+        return None, "Giveaway not found.", 404
+    if rec.get("host_id") == user.id:
+        return None, "This is your own item.", 400
+    if rec.get("status") != "active":
+        return None, "This item has already been given away.", 400
+    return rec, None, 200
+
+
+def enter_giveaway(giveaway_id, user, message="", position=None, deliver=None):
+    """Enters a raffle, or asks for an item; see respond_help_offer for
+    [deliver]."""
+    with _locked(GIVEAWAYS_DIR):
+        rec, err, code, is_new = _enter(giveaway_id, user, message, position)
+    if err or rec.get("kind") != "item":
+        return rec, err, code
+    delivered = deliver(rec) if deliver else False
+    if is_new:
+        _notify(
+            rec["host_id"],
+            user,
+            "Someone needs your item",
+            f"{_name(user)} asked for '{rec['title']}'.",
+            {"type": "giveaway_request", "giveaway_id": giveaway_id},
+            push=not delivered,
+        )
+    return rec, None, 200
+
+
+def _enter(giveaway_id, user, message, position):
     path = os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json")
     rec = _read_json(path)
     if not rec or _blocked(user, rec.get("host_id")):
-        return None, "Giveaway not found.", 404
+        return None, "Giveaway not found.", 404, False
     if rec.get("status") != "active":
-        return None, "This giveaway is no longer active.", 400
+        return None, "This giveaway is no longer active.", 400, False
     if rec.get("host_id") == user.id:
-        return None, "Host cannot enter their own giveaway.", 400
+        return None, "Host cannot enter their own giveaway.", 400, False
 
     ends_at = rec.get("ends_at")
     if ends_at:
@@ -677,23 +1107,24 @@ def enter_giveaway(giveaway_id, user):
             if timezone.is_naive(dt):
                 dt = timezone.make_aware(dt)
             if dt <= timezone.now():
-                return None, "This giveaway has already ended.", 400
+                return None, "This giveaway has already ended.", 400, False
         except Exception:
             pass
 
     participants = rec.setdefault("participants", [])
-    if user.id not in participants:
-        participants.append(user.id)
-        _write_json(path, rec)
-        if rec.get("kind") == "item":
-            _notify(
-                rec["host_id"],
-                user,
-                "Someone needs your item",
-                f"{_name(user)} asked for '{rec['title']}'.",
-                {"type": "giveaway_request", "giveaway_id": giveaway_id},
-            )
-    return rec, None, 200
+    if user.id in participants:
+        row = _row_of(_askers(rec), user.id)
+        if row.get("status") == "declined":
+            return None, "This item is going to someone else.", 400, False
+        return rec, None, 200, False
+    participants.append(user.id)
+    if rec.get("kind") == "item":
+        rec.setdefault("requests", []).append({
+            **_new_row(user, message, position),
+            "responded_at": timezone.now().isoformat(),
+        })
+    _write_json(path, rec)
+    return rec, None, 200, True
 
 
 def draw_giveaway_winners(giveaway_id, user):

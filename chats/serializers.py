@@ -249,6 +249,8 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
     # A reply to someone's status: the status it answers, as it was when the
     # reply was sent (see chats/status_replies.py). Null otherwise.
     status_reply = serializers.SerializerMethodField()
+    # The Exi Help post this message is about (see chats/community_posts.py).
+    community_post = serializers.SerializerMethodField()
     # Media retention: whether the server still holds the file, and when it
     # is due to go, so the app can fetch it in time and, after that, show it
     # as no longer available instead of failing a download.
@@ -275,6 +277,7 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
         fields = [
             'id', 'sender', 'sender_id', 'sender_name', 'sender_profile',
             'content', 'message_type', 'media_id', 'reply_to', 'status_reply',
+            'community_post',
             'attachment_name', 'attachment_mime_type', 'attachment_size',
             'attachment_available', 'attachment_expires_at', 'attachment_purged_at',
             'attachment_cleared', 'attachment_thumbnail',
@@ -298,6 +301,12 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
             return None
         from .status_replies import status_reply_payload
         return status_reply_payload(obj.status_reply, self.context.get('request'))
+
+    def get_community_post(self, obj):
+        if not obj.community_post:
+            return None
+        from .community_posts import community_post_payload
+        return community_post_payload(obj.community_post, self.context.get('request'))
 
     def get_reply_to(self, obj):
         """A small quote of the message this one answers, enough for the

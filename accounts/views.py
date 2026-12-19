@@ -8949,6 +8949,43 @@ def _community_photos(request):
     return [f for key in sorted(request.FILES) for f in request.FILES.getlist(key)]
 
 
+class _MessageToPoster:
+    """What someone answering a post wrote, sent to its poster in a chat
+    tagged with the post (see chats/community_posts.py)."""
+
+    def __init__(self, request, kind):
+        self.request = request
+        self.kind = kind
+        self.text = str(request.data.get("message") or "").strip()[:500]
+        self.message = None
+        self.error = None
+
+    def send(self, post):
+        """True once it is in the chat. An older app sends no words."""
+        from chats.community_posts import KIND_HELP, send_about_post
+
+        if not self.text:
+            return False
+        owner_id = post["creator_id" if self.kind == KIND_HELP else "host_id"]
+        owner = User.objects.filter(id=owner_id, is_active=True).first()
+        if owner is None:
+            self.error = "This person is no longer on exi."
+            return False
+        self.message, self.error = send_about_post(
+            self.request, owner, post, self.kind, self.text,
+            client_id=self.request.data.get("client_id") or "",
+        )
+        return self.message is not None
+
+    @property
+    def answer(self):
+        """``chat_id`` to open, or ``chat_error`` saying why there is none."""
+        return {
+            "chat_id": str(self.message.conversation_id) if self.message else None,
+            "chat_error": self.error,
+        }
+
+
 class OfferHelpListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -8998,7 +9035,9 @@ class OfferHelpDetailView(APIView):
     def patch(self, request, offer_id):
         from .community import present_help_offer, update_help_offer
 
-        rec, err, code = update_help_offer(offer_id, request.user, request.data)
+        rec, err, code = update_help_offer(
+            offer_id, request.user, request.data, _community_photos(request)
+        )
         if err:
             return Response({"detail": err}, status=code)
         return Response(present_help_offer(rec, _community_viewer(request)))
@@ -9013,20 +9052,35 @@ class OfferHelpDetailView(APIView):
 
 
 class OfferHelpRespondView(APIView):
+    """POST {"message", "client_id", "lat", "lng"} offers to help and starts
+    the chat about it; DELETE takes the offer back."""
+
     permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request, offer_id):
+        from .community import present_help_offer, withdraw_help_response
+
+        rec, err, code = withdraw_help_response(offer_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(present_help_offer(rec, _community_viewer(request)))
 
     def post(self, request, offer_id):
         from .community import parse_position, present_help_offer, respond_help_offer
 
+        chat = _MessageToPoster(request, "help")
         rec, err, code = respond_help_offer(
             offer_id,
             request.user,
-            request.data.get("message", ""),
+            chat.text,
             position=parse_position(request.data),
+            deliver=chat.send,
         )
         if err:
             return Response({"detail": err}, status=code)
-        return Response(present_help_offer(rec, _community_viewer(request)))
+        return Response({
+            **present_help_offer(rec, _community_viewer(request)), **chat.answer,
+        })
 
 
 class OfferHelpResponderView(APIView):
@@ -9083,19 +9137,24 @@ class GiveawayDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, giveaway_id):
-        from .community import _blocked, get_giveaway, present_giveaway
+        from .community import _blocked, get_giveaway, giveaway_requesters, present_giveaway
 
         rec = get_giveaway(giveaway_id)
         if not rec or _blocked(request.user, rec.get("host_id")):
             return Response({"detail": "Giveaway not found."}, status=status.HTTP_404_NOT_FOUND)
-        return Response(present_giveaway(rec, _community_viewer(request)))
+        viewer = _community_viewer(request)
+        return Response({
+            **present_giveaway(rec, viewer),
+            "requesters": giveaway_requesters(rec, viewer),
+        })
 
     def patch(self, request, giveaway_id):
-        """{"status": "given" | "active"} — the owner hands an item over."""
-        from .community import present_giveaway, update_giveaway_status
+        """The owner edits an item, or hands it over with
+        {"status": "given" | "active"}."""
+        from .community import present_giveaway, update_giveaway
 
-        rec, err, code = update_giveaway_status(
-            giveaway_id, request.user, request.data.get("status")
+        rec, err, code = update_giveaway(
+            giveaway_id, request.user, request.data, _community_photos(request)
         )
         if err:
             return Response({"detail": err}, status=code)
@@ -9110,16 +9169,76 @@ class GiveawayDetailView(APIView):
         return Response({"detail": msg}, status=status.HTTP_200_OK)
 
 
-class GiveawayEnterView(APIView):
+class GiveawayRequesterView(APIView):
+    """POST {"action": "accept" | "decline"} — the owner of an item answers
+    someone who asked for it. Answers with the remaining ``requesters``."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, giveaway_id, user_id):
+        from .community import decide_giveaway_requester, giveaway_requesters, present_giveaway
+
+        action = str(request.data.get("action") or "").strip().lower()
+        rec, err, code = decide_giveaway_requester(giveaway_id, request.user, user_id, action)
+        if err:
+            return Response({"detail": err}, status=code)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_giveaway(rec, viewer),
+            "requesters": giveaway_requesters(rec, viewer),
+        })
+
+
+class GiveawayAskView(APIView):
+    """POST {"message", "client_id"} — a question about an item, sent to its
+    owner in a chat, without asking for the item."""
+
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, giveaway_id):
-        from .community import enter_giveaway
+        from .community import giveaway_to_ask_about
 
-        rec, err, code = enter_giveaway(giveaway_id, request.user)
+        rec, err, code = giveaway_to_ask_about(giveaway_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        chat = _MessageToPoster(request, "giveaway")
+        if not chat.text:
+            return Response({"detail": "Write a message first."}, status=status.HTTP_400_BAD_REQUEST)
+        if not chat.send(rec):
+            return Response({"detail": chat.error}, status=status.HTTP_403_FORBIDDEN)
+        return Response(chat.answer)
+
+
+class GiveawayEnterView(APIView):
+    """POST {"message", "client_id", "lat", "lng"} asks for an item and starts
+    the chat about it (or enters a raffle); DELETE takes the request back."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request, giveaway_id):
+        from .community import present_giveaway, withdraw_giveaway_request
+
+        rec, err, code = withdraw_giveaway_request(giveaway_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(present_giveaway(rec, _community_viewer(request)))
+
+    def post(self, request, giveaway_id):
+        from .community import enter_giveaway, parse_position, present_giveaway
+
+        chat = _MessageToPoster(request, "giveaway")
+        rec, err, code = enter_giveaway(
+            giveaway_id,
+            request.user,
+            chat.text,
+            position=parse_position(request.data),
+            deliver=chat.send,
+        )
         if err:
             return Response({"detail": err}, status=code)
         return Response({
+            **present_giveaway(rec, _community_viewer(request)),
+            **chat.answer,
             "detail": "Entered giveaway.",
             "giveaway_id": giveaway_id,
             "entry_count": len(rec.get("participants") or []),

@@ -198,6 +198,8 @@ from .views import (
     GiveawayListCreateView,
     GiveawayDetailView,
     GiveawayEnterView,
+    GiveawayAskView,
+    GiveawayRequesterView,
     GiveawayDrawView,
 )
 from .contact_discovery import ContactSyncView
@@ -529,6 +531,11 @@ urlpatterns = [
     path("giveaways/", GiveawayListCreateView.as_view()),
     path("giveaways/<str:giveaway_id>/", GiveawayDetailView.as_view()),
     path("giveaways/<str:giveaway_id>/enter/", GiveawayEnterView.as_view()),
+    path("giveaways/<str:giveaway_id>/ask/", GiveawayAskView.as_view()),
+    path(
+        "giveaways/<str:giveaway_id>/requesters/<int:user_id>/",
+        GiveawayRequesterView.as_view(),
+    ),
     path("giveaways/<str:giveaway_id>/draw/", GiveawayDrawView.as_view()),
 
     # First version of the AI Assist Hub, kept for its old records. New: /api/assist/ (assist/).

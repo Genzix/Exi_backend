@@ -14,7 +14,7 @@ from rest_framework.test import APIClient, APITestCase
 from accounts import community
 from accounts.models import BlockedUser
 from accounts.serializers import get_tokens
-from chats.models import Notification
+from chats.models import Message, Notification
 
 User = get_user_model()
 HELP = "/api/community/offer-help/"
@@ -44,6 +44,11 @@ class CommunityTests(APITestCase):
             p = mock.patch.object(community, name, f"{root}/{name}")
             p.start()
             self.addCleanup(p.stop)
+        from chats import chat_permissions
+
+        p = mock.patch.object(chat_permissions, "CHAT_PERMS_DIR", root)
+        p.start()
+        self.addCleanup(p.stop)
         media = override_settings(MEDIA_ROOT=f"{root}/media")
         media.enable()
         self.addCleanup(media.disable)
@@ -207,6 +212,253 @@ class CommunityTests(APITestCase):
         self.assertEqual(self.ask.patch(url, given, format="json").data["status"], "given")
         self.assertEqual(self.look.post(f"{url}enter/").status_code, 400)
         self.assertEqual(self.ask.delete(url).status_code, 200)
+
+    def test_an_item_can_have_several_photos(self):
+        limit = community.MAX_ITEM_PHOTOS
+        sent = {f"photo_{i + 1}": photo() for i in range(limit)}
+        self.assertEqual(len(self.give(**sent).data["photo_urls"]), limit)
+        sent = {f"photo_{i + 1}": photo() for i in range(limit + 1)}
+        self.assertEqual(self.give(**sent).status_code, 400)
+
+    @staticmethod
+    def names(post):
+        return [url.rsplit("/", 1)[-1] for url in post["photo_urls"]]
+
+    def test_editing_a_request(self):
+        from django.core.files.storage import default_storage
+
+        made = self.request_help(photo_1=photo(), photo_2=photo())
+        url = f"{HELP}{made['id']}/"
+        self.help.post(f"{url}respond/")
+        dropped, kept = community.get_help_offer(made["id"])["photos"]
+        edit = {"title": "Need diesel", "urgency": "", "location": "Main gate",
+                "keep_photos": f"{self.names(made)[1]},../../secret.jpg"}
+        self.assertEqual(self.help.patch(url, edit, format="json").status_code, 403)
+
+        res = self.ask.patch(url, {**edit, "photo_1": photo()}, format="multipart")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["title"], "Need diesel")
+        self.assertEqual(res.data["description"], "Near the cafe")
+        self.assertIsNone(res.data["urgency"])
+        self.assertFalse(res.data["is_urgent"])
+        self.assertEqual(len(res.data["photo_urls"]), 2)
+        self.assertEqual(self.names(res.data)[0], self.names(made)[1])
+        self.assertFalse(default_storage.exists(dropped))
+        self.assertTrue(default_storage.exists(kept))
+        # Who offered, and where it is, stay as they were.
+        rec = community.get_help_offer(made["id"])
+        self.assertEqual(len(rec["responders"]), 1)
+        self.assertEqual(list(rec["position"]), [HERE["lat"], HERE["lng"]])
+
+        # Too many, counting those already there: nothing changes.
+        more = {f"photo_{i}": photo() for i in range(3)}
+        self.assertEqual(self.ask.patch(url, more, format="multipart").status_code, 400)
+        # Not mentioned: photos stay. Empty: they go.
+        res = self.ask.patch(url, {"title": "Petrol"}, format="json")
+        self.assertEqual(len(res.data["photo_urls"]), 2)
+        res = self.ask.patch(url, {"keep_photos": ""}, format="json")
+        self.assertEqual(res.data["photo_urls"], [])
+
+        self.ask.patch(url, {"status": "completed"}, format="json")
+        res = self.ask.patch(url, {"title": "Late"}, format="json")
+        self.assertEqual(res.status_code, 400)
+
+    def test_an_offer_made_during_a_photo_edit_is_kept(self):
+        oid = self.request_help()["id"]
+        real = community.save_photos
+
+        def slow(files, limit):
+            self.help.post(f"{HELP}{oid}/respond/")
+            return real(files, limit)
+
+        with mock.patch.object(community, "save_photos", slow):
+            res = self.ask.patch(f"{HELP}{oid}/", {"photo_1": photo()}, format="multipart")
+        self.assertEqual(len(res.data["photo_urls"]), 1)
+        self.assertEqual(len(community.get_help_offer(oid)["responders"]), 1)
+
+    def test_editing_an_item(self):
+        made = self.give(photo_1=photo()).data
+        url = f"{GIVE}{made['id']}/"
+        edit = {"title": "Floor lamp", "condition": "New", "category": "other",
+                "category_label": "Lighting"}
+        self.assertEqual(self.help.patch(url, edit, format="json").status_code, 403)
+        res = self.ask.patch(url, edit, format="json")
+        self.assertEqual(
+            [res.data[k] for k in ("title", "prize", "condition", "category_label")],
+            ["Floor lamp", "Floor lamp", "New", "Lighting"],
+        )
+        self.assertEqual(self.names(res.data), self.names(made))
+        # An item always has a photo; its only one can be swapped.
+        gone = {"keep_photos": ""}
+        self.assertEqual(self.ask.patch(url, gone, format="json").status_code, 400)
+        res = self.ask.patch(url, {**gone, "photo_1": photo()}, format="multipart")
+        self.assertEqual(len(res.data["photo_urls"]), 1)
+        self.assertNotEqual(self.names(res.data), self.names(made))
+        self.assertEqual(self.ask.patch(url, {"title": " "}, format="json").status_code, 400)
+
+        self.ask.patch(url, {"status": "given"}, format="json")
+        self.assertEqual(self.ask.patch(url, edit, format="json").status_code, 400)
+
+    def offer(self, oid, client=None, **body):
+        return (client or self.help).post(f"{HELP}{oid}/respond/", body, format="json")
+
+    def told(self, user, kind):
+        return Notification.objects.filter(recipient=user, data__type=kind).count()
+
+    def test_offering_starts_a_chat_tagged_with_the_request(self):
+        made = self.request_help(photo_1=photo())
+        words = {"message": "On my way", "client_id": "c1"}
+        with mock.patch("chats.utils.send_push_to_user") as push:
+            res = self.offer(made["id"], **words)
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["my_offer"], "pending")
+        self.assertEqual(res.data["creator_exi_id"], self.asker.exi_id)
+        # One alert on their phone (the message), one row in the app.
+        self.assertEqual(push.call_count, 1)
+        self.assertEqual(self.told(self.asker, "offer_help_response"), 1)
+
+        page = self.ask.get(f"/api/chats/{res.data['chat_id']}/messages/").json()
+        rows = page["results"] if isinstance(page, dict) else page
+        self.assertEqual(rows[0]["content"], "On my way")
+        tag = rows[0]["community_post"]
+        self.assertEqual((tag["kind"], tag["post_id"]), ("help", made["id"]))
+        self.assertEqual((tag["title"], tag["owner_id"]), ("Need petrol", self.asker.id))
+        self.assertTrue(tag["photo_url"])
+        self.assertNotIn("photo_path", tag)
+
+        # A retry is the same offer and the same message.
+        again = self.offer(made["id"], **words)
+        self.assertEqual(again.data["chat_id"], res.data["chat_id"])
+        self.assertEqual(Message.objects.count(), 1)
+        self.assertEqual(self.told(self.asker, "offer_help_response"), 1)
+
+        # What they wrote, and their exi ID, are for the asker alone.
+        seen = self.look.get(f"{HELP}{made['id']}/").data
+        self.assertEqual((seen["responders"], seen["creator_exi_id"]), ([], ""))
+        card = self.ask.get(f"{HELP}{made['id']}/").data["helpers"][0]
+        self.assertEqual((card["message"], card["exi_id"]), ("On my way", self.helper.exi_id))
+
+    def test_an_offer_counts_even_when_they_take_no_messages(self):
+        oid = self.request_help()["id"]
+        with mock.patch("accounts.utils.can_message", return_value=False):
+            res = self.offer(oid, message="Hi")
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNone(res.data["chat_id"])
+        self.assertIn("does not accept", res.data["chat_error"])
+        self.assertEqual(self.ask.get(f"{HELP}{oid}/").data["response_count"], 1)
+        self.assertEqual(Message.objects.count(), 0)
+
+    def test_changing_helper_and_closing_credits_the_right_one(self):
+        oid = self.request_help()["id"]
+        url = f"{HELP}{oid}/"
+        self.offer(oid)
+        self.offer(oid, self.look)
+        for person in (self.helper, self.other):
+            self.ask.post(f"{url}responders/{person.id}/", {"action": "accept"}, format="json")
+        self.assertEqual(self.help.get(url).data["my_offer"], "pending")
+        self.assertEqual(self.told(self.helper, "offer_help_closed"), 1)
+        # Whoever is helping keeps it on their board; the rest don't.
+        self.assertEqual(self.look.get(HELP, {"board": "true"}).data["count"], 1)
+        self.assertEqual(self.help.get(HELP, {"board": "true"}).data["count"], 0)
+
+        done = {"status": "completed", "helped_by": self.asker.id}
+        self.assertEqual(self.ask.patch(url, done, format="json").status_code, 400)
+        self.assertEqual(
+            self.ask.patch(url, {"helped_by": self.helper.id}, format="json").status_code, 400
+        )
+        done["helped_by"] = self.helper.id
+        for _ in range(2):
+            res = self.ask.patch(url, done, format="json")
+            self.assertEqual(res.data["accepted_helper_id"], self.helper.id)
+        self.assertEqual(self.told(self.helper, "offer_help_completed"), 1)
+        self.assertEqual(self.told(self.other, "offer_help_closed"), 1)
+
+    def test_closing_with_nobodys_help_credits_nobody(self):
+        oid = self.request_help()["id"]
+        url = f"{HELP}{oid}/"
+        self.offer(oid)
+        self.ask.post(f"{url}responders/{self.helper.id}/", {"action": "accept"}, format="json")
+        done = {"status": "completed", "helped_by": ""}
+        self.assertIsNone(self.ask.patch(url, done, format="json").data["accepted_helper_id"])
+        self.assertEqual(self.told(self.helper, "offer_help_completed"), 0)
+
+    def test_a_helper_can_back_out_but_not_after_being_declined(self):
+        oid = self.request_help()["id"]
+        url = f"{HELP}{oid}/"
+        self.assertEqual(self.help.delete(f"{url}respond/").status_code, 400)
+        self.offer(oid)
+        decide = f"{url}responders/{self.helper.id}/"
+        self.ask.post(decide, {"action": "accept"}, format="json")
+        res = self.help.delete(f"{url}respond/")
+        self.assertEqual((res.data["status"], res.data["my_offer"]), ("open", None))
+        self.assertEqual(self.told(self.asker, "offer_help_withdrawn"), 1)
+        self.offer(oid)
+        self.ask.post(decide, {"action": "decline"}, format="json")
+        self.assertEqual(self.offer(oid, message="Please").status_code, 400)
+        self.assertEqual(Message.objects.count(), 0)
+
+    def test_an_item_is_promised_then_given_to_someone(self):
+        item = self.give(photo_1=photo()).data
+        url = f"{GIVE}{item['id']}/"
+        # A question starts a chat without asking for the item.
+        res = self.help.post(f"{url}ask/", {"message": "Does it work?"}, format="json")
+        self.assertTrue(res.data["chat_id"])
+        self.assertFalse(self.help.get(url).data["has_entered"])
+        self.assertEqual(self.help.post(f"{url}ask/").status_code, 400)
+        self.assertEqual(
+            self.ask.post(f"{url}ask/", {"message": "x"}, format="json").status_code, 400
+        )
+
+        res = self.help.post(f"{url}enter/", {"message": "I need it", **NEAR}, format="json")
+        self.assertEqual((res.data["my_request"], res.data["entry_count"]), ("pending", 1))
+        self.assertEqual(res.data["host_exi_id"], self.asker.exi_id)
+        self.assertEqual(Message.objects.filter(community_post__kind="giveaway").count(), 2)
+        # Asked for before requests were kept: known by id alone.
+        path = f"{community.GIVEAWAYS_DIR}/{item['id']}.json"
+        rec = community._read_json(path)
+        rec["participants"].append(self.other.id)
+        community._write_json(path, rec)
+        asked = self.ask.get(url).data
+        self.assertEqual(asked["request_count"], 2)
+        self.assertEqual([r["name"] for r in asked["requesters"]], ["Helper", "Other"])
+        self.assertEqual(asked["requesters"][0]["message"], "I need it")
+        self.assertEqual(asked["requesters"][0]["distance_km"], 1.1)
+
+        pick = f"{url}requesters/{self.helper.id}/"
+        self.assertEqual(
+            self.look.post(pick, {"action": "accept"}, format="json").status_code, 403
+        )
+        res = self.ask.post(pick, {"action": "accept"}, format="json")
+        self.assertTrue(res.data["requesters"][0]["accepted"])
+        self.assertEqual(self.told(self.helper, "giveaway_accepted"), 1)
+        seen = self.look.get(url).data
+        self.assertTrue(seen["is_reserved"])
+        self.assertEqual((seen["status"], seen["my_request"]), ("active", "pending"))
+        self.assertEqual(seen["participants"], [self.other.id])
+        for private in ("requests", "accepted_user_id", "given_to", "position"):
+            self.assertNotIn(private, seen)
+
+        bad = {"status": "given", "given_to": self.asker.id}
+        self.assertEqual(self.ask.patch(url, bad, format="json").status_code, 400)
+        self.ask.patch(url, {"status": "given"}, format="json")
+        self.assertEqual(community.get_giveaway(item["id"])["given_to"], self.helper.id)
+        self.assertEqual(self.told(self.helper, "giveaway_given"), 1)
+        self.assertEqual(self.told(self.other, "giveaway_closed"), 1)
+        # Back on the board, it is nobody's.
+        res = self.ask.patch(url, {"status": "active"}, format="json")
+        self.assertFalse(res.data["is_reserved"])
+
+    def test_taking_back_a_request_frees_the_item(self):
+        item = self.give(photo_1=photo()).data
+        url = f"{GIVE}{item['id']}/"
+        self.help.post(f"{url}enter/")
+        self.ask.post(
+            f"{url}requesters/{self.helper.id}/", {"action": "accept"}, format="json"
+        )
+        res = self.help.delete(f"{url}enter/")
+        self.assertEqual((res.data["my_request"], res.data["is_reserved"]), (None, False))
+        self.assertFalse(res.data["has_entered"])
+        self.assertEqual(self.told(self.asker, "giveaway_withdrawn"), 1)
 
     def test_raffles_are_unchanged_and_off_the_board(self):
         self.assertEqual(

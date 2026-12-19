@@ -133,6 +133,10 @@ class Message(models.Model):
     # itself has expired or been deleted. See chats/status_replies.py.
     status_reply = models.JSONField(null=True, blank=True)
 
+    # A message about an Exi Help post (an offer to help, a request for an
+    # item): a snapshot of the post. See chats/community_posts.py.
+    community_post = models.JSONField(null=True, blank=True)
+
     class Meta:
         ordering = ['-created_at']
         indexes = [
