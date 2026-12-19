@@ -824,7 +824,9 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
 
     show_exi_id = visible.get("exi_id", True)
     username = (target_user.username or "") if show_exi_id else ""
-    handle = (f"@{username}" if not username.startswith("@") else username) if username else ""
+    # The exi ID they picked (`@madhu.exi`), else their server one: never
+    # the placeholder username (their phone or email) save() fills in.
+    handle = target_user.public_handle if show_exi_id else ""
 
     photo_url = None
     if getattr(target_user, "profile_photo", None) and visible.get("profile_photo", True):
@@ -859,10 +861,9 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
 
     location_label = f"📍 {location}" if location else ""
 
-    # Phone and email only when the owner switched them on (Profile & EXI
-    # Card → Shown on Profile & Card; both off by default), and never to
-    # someone they blocked. Sent as null when hidden, so the app knows.
-    from accounts.user_preferences import _to_b
+    # People reach each other on exi by connecting, not by number: phone and
+    # email go to the owner only. Sent as null otherwise, so the app knows
+    # they are hidden and drops any copy it held.
     from accounts.utils import is_user_blocked
 
     blocked = (
@@ -870,13 +871,8 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
         and requesting_user is not None
         and is_user_blocked(target_user, requesting_user)
     )
-    phone = None
-    email = None
-    if is_self or not blocked:
-        if is_self or _to_b(card_prefs.get("show_phone", False)):
-            phone = (target_user.phone or "").strip() or None
-        if is_self or _to_b(card_prefs.get("show_email", False)):
-            email = (target_user.email or "").strip() or None
+    phone = ((target_user.phone or "").strip() or None) if is_self else None
+    email = ((target_user.email or "").strip() or None) if is_self else None
 
     # Who they are to this viewer: their business while they speak as it.
     # The personal fields above stay as they are (older apps read them);
@@ -903,6 +899,7 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
         "display_name": display_name,
         "username": username or None,
         "handle": handle or None,
+        "chosen_exi_id": target_user.chosen_exi_id if show_exi_id else None,
         "exi_id": target_user.exi_id if show_exi_id else None,
         "profile_photo": photo_url,
         "occupation": occupation.upper() if occupation else "",

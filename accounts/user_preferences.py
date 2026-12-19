@@ -4624,8 +4624,9 @@ def get_user_exi_card(user, request=None, viewer=None):
         "profession": profession if visible.get("profession", True) else "",
         "location": location if visible.get("location", True) else "",
         "status_message": user.status_message or "",
-        "phone": phone_display if (is_self or show_phone) else None,
-        "email": email_display if (is_self or show_email) else None,
+        # Connect on exi, not by number: only the owner sees these.
+        "phone": phone_display if is_self else None,
+        "email": email_display if is_self else None,
         "digital_card": {
             "card_number": card_number,
             "security_chip": security_chip,
