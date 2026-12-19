@@ -70,6 +70,7 @@ INSTALLED_APPS = [
     'accounts',
     'chats',
     'integrations',
+    'assist',
     'channels',
 ]
 

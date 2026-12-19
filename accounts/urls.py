@@ -7,7 +7,6 @@ from .exi_ai import (
     ExiTodayView,
     INoticedActionView,
     INoticedListView,
-    PromiseConfirmView,
     ReminderDispatchView,
 )
 
@@ -532,9 +531,9 @@ urlpatterns = [
     path("giveaways/<str:giveaway_id>/enter/", GiveawayEnterView.as_view()),
     path("giveaways/<str:giveaway_id>/draw/", GiveawayDrawView.as_view()),
 
-    # EXI AI Assist Hub (Phase 0: Promise Keeper + I Noticed + Today + EXI Controls)
+    # First version of the AI Assist Hub, kept for its old records. New: /api/assist/ (assist/).
     path("exi-ai/promises/detect/", ChatTextRetiredView.as_view()),
-    path("exi-ai/promises/confirm/", PromiseConfirmView.as_view()),
+    path("exi-ai/promises/confirm/", ChatTextRetiredView.as_view()),
     path("exi-ai/promises/check-completion/", ChatTextRetiredView.as_view()),
     path("exi-ai/noticed/", INoticedListView.as_view()),
     path("exi-ai/noticed/<str:item_id>/action/", INoticedActionView.as_view()),

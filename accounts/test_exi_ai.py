@@ -3,6 +3,7 @@ import json
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from accounts.models import normalize_phone
@@ -10,6 +11,7 @@ from accounts.serializers import get_tokens
 from accounts.user_preferences import get_section_preferences
 
 
+@override_settings(SECURE_SSL_REDIRECT=False)
 class ChatTextStaysOnPhoneTests(APITestCase):
     def setUp(self):
         cache.clear()
@@ -18,22 +20,15 @@ class ChatTextStaysOnPhoneTests(APITestCase):
         )
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {get_tokens(self.user)['access']}")
 
-    def test_endpoints_that_took_chat_text_are_gone(self):
-        for path in ("detect", "check-completion"):
+    def test_endpoints_that_took_readable_text_are_gone(self):
+        for path in ("detect", "check-completion", "confirm"):
             res = self.client.post(
-                f"/api/exi-ai/promises/{path}/", {"text": "I'll call Mom tonight"}, format="json"
+                f"/api/exi-ai/promises/{path}/",
+                {"confirm": True, "task": "Call Mom", "text": "secret words"},
+                format="json",
             )
             self.assertEqual(res.status_code, 410, path)
-
-    def test_confirm_does_not_keep_the_message(self):
-        res = self.client.post(
-            "/api/exi-ai/promises/confirm/",
-            {"confirm": True, "task": "Call Mom", "original_message": "secret words"},
-            format="json",
-        )
-        self.assertEqual(res.status_code, 201)
-        self.assertNotIn("original_message", res.data["commitment"])
-        self.assertNotIn("secret words", json.dumps(get_section_preferences(self.user.id, "exi_ai")))
+        self.assertNotIn("Call Mom", json.dumps(get_section_preferences(self.user.id, "exi_ai")))
 
     def test_needs_a_login(self):
         self.client.credentials()

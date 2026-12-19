@@ -23,6 +23,7 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("biz/<str:business_identifier>/", PublicBusinessProfileView.as_view()),
     path("api/integrations/", include("integrations.urls")),
+    path("api/assist/", include("assist.urls")),
     path("api/", include("accounts.urls")),
     path("api/", include("chats.urls")),
     # App Links / Universal Links: lets https://<host>/<exi-id> open the app.

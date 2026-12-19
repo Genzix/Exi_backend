@@ -1,5 +1,3 @@
-import re
-import uuid
 from datetime import datetime, timedelta
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -36,19 +34,15 @@ def _parse_iso(val):
     return dt
 
 
-def _dedupe_key(task, person):
-    norm_task = re.sub(r"\s+", " ", (task or "").strip().lower())
-    norm_person = (person or "").strip().lower()
-    return f"{norm_task}::{norm_person}"
-
-
 class ChatTextRetiredView(APIView):
     """
     POST /api/exi-ai/promises/detect/
     POST /api/exi-ai/promises/check-completion/
-    Gone: these took the words of a chat. Promises are found on the phone
-    (lib/utils/promise_detector.dart in the app) and chat text for EXI's AI
-    features never comes to the server. The request body is not read.
+    POST /api/exi-ai/promises/confirm/
+    Gone: the first two took the words of a chat, the last kept the task and
+    the person's name readable on the server. Promises are found on the phone
+    (lib/utils/promise_detector.dart in the app); what may sync is encrypted
+    there first (POST /api/assist/items/). The request body is not read.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -57,61 +51,6 @@ class ChatTextRetiredView(APIView):
             {"detail": "EXI reads chats on your phone only. Update the app."},
             status=status.HTTP_410_GONE,
         )
-
-
-class PromiseConfirmView(APIView):
-    """
-    POST /api/exi-ai/promises/confirm/
-    Step 2 & 4: Save ONLY confirmed commitments; handle duplicate detection & deadline updates.
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request):
-        confirm = bool(request.data.get("confirm", False))
-        if not confirm:
-            return Response({"saved": False, "detail": "Commitment declined."})
-
-        task = (request.data.get("task") or "").strip()
-        if not task:
-            return Response({"detail": "task is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        person = (request.data.get("person") or "").strip() or None
-        due_at = request.data.get("due_at")
-        why_noticed = (request.data.get("why_noticed") or "Confirmed from EXI chat.").strip()
-        conversation_id = request.data.get("conversation_id")
-
-        prefs = _get_prefs(request.user.id)
-        commitments = prefs["commitments"]
-        dkey = _dedupe_key(task, person)
-        now_iso = timezone.now().isoformat()
-
-        # Duplicate detection: update deadline if an active commitment with same task+person exists
-        for item in commitments:
-            if item.get("status") in ("active", "snoozed") and item.get("dedupe_key") == dkey:
-                if due_at:
-                    item["due_at"] = due_at
-                item["updated_at"] = now_iso
-                item["why_noticed"] = why_noticed
-                _save_prefs(request.user.id, prefs)
-                return Response({"saved": True, "updated_existing": True, "commitment": item})
-
-        record = {
-            "id": f"prm-{uuid.uuid4().hex[:10]}",
-            "dedupe_key": dkey,
-            "task": task,
-            "person": person,
-            "due_at": due_at or (timezone.now() + timedelta(hours=2)).isoformat(),
-            "why_noticed": why_noticed,
-            "conversation_id": str(conversation_id) if conversation_id else None,
-            "status": "active",
-            "notified": False,
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        }
-        commitments.insert(0, record)
-        prefs["commitments"] = commitments[:200]
-        _save_prefs(request.user.id, prefs)
-        return Response({"saved": True, "updated_existing": False, "commitment": record}, status=status.HTTP_201_CREATED)
 
 
 class INoticedListView(APIView):
