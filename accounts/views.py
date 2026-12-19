@@ -8990,21 +8990,22 @@ class OfferHelpListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        from .community import list_help_offers, present_help_offer
+        from .community import BoardFilters, list_help_offers, present_help_offer
 
         mine = request.query_params.get("mine", "false").lower() == "true"
-        offers = list_help_offers(
+        viewer = _community_viewer(request)
+        offers, has_more = list_help_offers(
             request.user,
-            category=request.query_params.get("category"),
+            filters=BoardFilters(request.query_params, viewer.position),
             city=request.query_params.get("city"),
             q=request.query_params.get("q"),
             mine=mine,
             board=request.query_params.get("board", "false").lower() == "true",
         )
-        viewer = _community_viewer(request)
         viewer.load(o.get("creator_id") for o in offers)
         return Response({
             "count": len(offers),
+            "has_more": has_more,
             "offers": [present_help_offer(o, viewer) for o in offers],
         })
 
@@ -9107,20 +9108,21 @@ class GiveawayListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        from .community import list_giveaways, present_giveaway
+        from .community import BoardFilters, list_giveaways, present_giveaway
 
         mine = request.query_params.get("mine", "false").lower() == "true"
-        items = list_giveaways(
+        viewer = _community_viewer(request)
+        items, has_more = list_giveaways(
             request.user,
-            status_filter=request.query_params.get("status"),
+            filters=BoardFilters(request.query_params, viewer.position),
             mine=mine,
             chat_id=request.query_params.get("chat_id"),
             kind=request.query_params.get("kind"),
         )
-        viewer = _community_viewer(request)
         viewer.load(i.get("host_id") for i in items)
         return Response({
             "count": len(items),
+            "has_more": has_more,
             "giveaways": [present_giveaway(i, viewer) for i in items],
         })
 

@@ -3284,22 +3284,20 @@ class MessageStatusUpdateView(APIView):
                     {"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN
                 )
 
-            from .utils import read_receipts_enabled
+            from .utils import advance_message_status, read_receipts_enabled
 
             # A user who turned read receipts off still clears their own unread
             # badge, but the sender is not told the message was read.
             share_receipt = new_status == "delivered" or read_receipts_enabled(request.user)
 
-            if share_receipt:
-                msg.status = new_status
-                msg.save(update_fields=["status"])
+            advanced = share_receipt and advance_message_status(msg, new_status)
 
             if new_status == "read":
                 ConversationParticipant.objects.filter(
                     user=request.user, conversation_id=msg.conversation_id
                 ).update(unread_count=0)
 
-            if share_receipt:
+            if advanced:
                 broadcast_message_status(msg.conversation_id, msg.id, new_status)
             return Response(MessageSerializer(msg).data)
         except Message.DoesNotExist:

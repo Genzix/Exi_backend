@@ -57,6 +57,22 @@ def broadcast_chat_message(conversation_id, message, client_id=""):
         logger.exception("new-message notifications failed for message %s", message.pk)
 
 
+def advance_message_status(message, new_status):
+    """Moves a message up sent -> delivered -> read. True when it changed.
+
+    Never moves one back: "delivered" and "read" reports race each other, and
+    a late "delivered" must not undo "read". The check is in the UPDATE itself
+    so two requests at once can't slip past it. `message.status` ends up as
+    what the database holds.
+    """
+    earlier = {"delivered": ["sent"], "read": ["sent", "delivered"]}[new_status]
+    changed = type(message).objects.filter(
+        pk=message.pk, status__in=earlier
+    ).update(status=new_status)
+    message.refresh_from_db(fields=["status"])
+    return bool(changed)
+
+
 def broadcast_message_status(conversation_id, message_id, status_value):
     channel_layer = get_channel_layer()
     if channel_layer is None:

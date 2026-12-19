@@ -115,6 +115,80 @@ def distance_km(a, b):
     return round(6371.0 * 2 * math.asin(min(1.0, math.sqrt(h))), 1)
 
 
+class BoardFilters:
+    """What someone narrowed a board to. Several choices of one kind widen it
+    (errands *or* medical); different kinds narrow it together.
+
+    Read from the query: ``category``, ``urgency`` and ``status`` take several
+    values, repeated or comma separated. ``category_label`` (a poster's own
+    category) and ``condition`` are free text, so they are only repeated.
+    ``radius_km`` needs the caller's ``lat``/``lng``. Anything unreadable is
+    ignored, the way a missing position is.
+    """
+
+    def __init__(self, params, position=None):
+        self.categories = self._codes(params, "category")
+        self.labels = self._texts(params, "category_label")
+        self.urgencies = self._codes(params, "urgency")
+        self.conditions = self._texts(params, "condition")
+        self.statuses = self._codes(params, "status")
+        self.position = position
+        self.radius_km = self._radius(params.get("radius_km"))
+
+    @staticmethod
+    def _texts(params, key):
+        return {" ".join(v.split()).casefold() for v in params.getlist(key) if v.strip()}
+
+    @staticmethod
+    def _codes(params, key):
+        values = (v for raw in params.getlist(key) for v in raw.split(","))
+        return {v.strip().lower() for v in values if v.strip()}
+
+    @staticmethod
+    def _radius(value):
+        try:
+            km = float(value)
+        except (TypeError, ValueError):
+            return None
+        return km if math.isfinite(km) and km > 0 else None
+
+    def _category(self, rec):
+        if not self.categories and not self.labels:
+            return True
+        return (
+            rec.get("category") in self.categories
+            or (rec.get("category_label") or "").casefold() in self.labels
+        )
+
+    def _near(self, rec, mine):
+        # Your own posts always show, and so does one whose distance isn't
+        # known: leaving it out would claim it is far away.
+        if mine or self.radius_km is None:
+            return True
+        km = distance_km(self.position, rec.get("position"))
+        return km is None or km <= self.radius_km
+
+    def allow_request(self, rec, user):
+        # Not saying how soon is the same as "whenever".
+        urgency = rec.get("urgency") or "flexible"
+        return (
+            self._category(rec)
+            and (not self.urgencies or urgency in self.urgencies)
+            and self._near(rec, rec.get("creator_id") == user.id)
+        )
+
+    def allow_giveaway(self, rec, user):
+        return (
+            self._category(rec)
+            and (not self.statuses or rec.get("status") in self.statuses)
+            and (
+                not self.conditions
+                or (rec.get("condition") or "").casefold() in self.conditions
+            )
+            and self._near(rec, rec.get("host_id") == user.id)
+        )
+
+
 def category_label(data, category):
     """The poster's own name for a category that isn't on the list."""
     if category != "other":
@@ -233,6 +307,13 @@ def _without_blocked(items, user, owner_key):
     owners = {i.get(owner_key) for i in items} - {user.id, None}
     blocked = _blocked_between(user, list(owners))
     return [i for i in items if i.get(owner_key) not in blocked]
+
+
+def _page(items, limited):
+    """``(items, has_more)``, cut to BOARD_LIMIT when [limited]."""
+    if not limited:
+        return items, False
+    return items[:BOARD_LIMIT], len(items) > BOARD_LIMIT
 
 
 def _name(user):
@@ -554,9 +635,11 @@ def get_help_offer(offer_id):
     return _read_json(os.path.join(OFFER_HELP_DIR, f"{offer_id}.json"))
 
 
-def list_help_offers(user, *, category=None, city=None, q=None, mine=False, board=False):
-    """Newest first. With [board], only what belongs on the app's board: open
-    requests, plus the ones the user asked or is helping with, until closed."""
+def list_help_offers(user, *, filters=None, city=None, q=None, mine=False, board=False):
+    """``(offers, has_more)``, newest first. With [board], only what belongs on
+    the app's board: open requests, plus the ones the user asked or is helping
+    with, until closed. A board stops at BOARD_LIMIT, counted after [filters],
+    so what someone looks for is found however old it is."""
     items = _without_blocked(_list_dir_records(OFFER_HELP_DIR), user, "creator_id")
     if board:
         items = [
@@ -569,7 +652,7 @@ def list_help_offers(user, *, category=None, city=None, q=None, mine=False, boar
     for item in items:
         if mine and item.get("creator_id") != user.id:
             continue
-        if category and item.get("category") != category.strip().lower():
+        if filters and not filters.allow_request(item, user):
             continue
         if city and city.strip().lower() not in (item.get("city") or "").lower():
             continue
@@ -578,7 +661,7 @@ def list_help_offers(user, *, category=None, city=None, q=None, mine=False, boar
             if ql not in (item.get("title") or "").lower() and ql not in (item.get("description") or "").lower():
                 continue
         out.append(item)
-    return out[:BOARD_LIMIT] if board else out
+    return _page(out, limited=board)
 
 
 def update_help_offer(offer_id, user, data, photos=()):
@@ -1000,20 +1083,22 @@ def get_giveaway(giveaway_id):
     return _read_json(os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json"))
 
 
-def list_giveaways(user, *, status_filter=None, mine=False, chat_id=None, kind=None):
+def list_giveaways(user, *, filters=None, mine=False, chat_id=None, kind=None):
+    """``(giveaways, has_more)``, newest first; see list_help_offers."""
+    kind = (kind or "").strip().lower()
     items = _without_blocked(_list_dir_records(GIVEAWAYS_DIR), user, "host_id")
     if kind:
-        items = [i for i in items if (i.get("kind") or "raffle") == kind.strip().lower()]
+        items = [i for i in items if (i.get("kind") or "raffle") == kind]
     out = []
     for item in items:
         if mine and item.get("host_id") != user.id:
             continue
-        if status_filter and item.get("status") != status_filter.strip().lower():
+        if filters and not filters.allow_giveaway(item, user):
             continue
         if chat_id and item.get("conversation_id") != str(chat_id):
             continue
         out.append(item)
-    return out[:BOARD_LIMIT] if kind == "item" else out
+    return _page(out, limited=kind == "item")
 
 
 def delete_giveaway(giveaway_id, user):

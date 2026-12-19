@@ -857,6 +857,7 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         from .models import ConversationParticipant, Message
         from .serializers import MessageSerializer
         from .utils import (
+            advance_message_status,
             broadcast_badge_update,
             broadcast_inbox_event,
             get_badge_count,
@@ -878,9 +879,7 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         user = get_user_model().objects.get(id=user_id)
         share_receipt = new_status == "delivered" or read_receipts_enabled(user)
 
-        if share_receipt:
-            msg.status = new_status
-            msg.save(update_fields=["status"])
+        advanced = share_receipt and advance_message_status(msg, new_status)
 
         if new_status == "read":
             ConversationParticipant.objects.filter(
@@ -890,7 +889,8 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             # Their other devices clear the chat's unread count too.
             broadcast_inbox_event(user_id, "chat_read", msg.conversation_id, sender_id=user_id)
 
-        if not share_receipt:
+        # Nothing new to tell the sender.
+        if not advanced:
             return None
 
         return MessageSerializer(msg).data

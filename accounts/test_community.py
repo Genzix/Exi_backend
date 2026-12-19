@@ -495,6 +495,71 @@ class CommunityTests(APITestCase):
         self.assertFalse(res.data["has_entered"])
         self.assertEqual(self.told(self.asker, "giveaway_withdrawn"), 1)
 
+    def titles(self, url, **params):
+        res = self.help.get(url, params)
+        self.assertEqual(res.status_code, 200, res.data)
+        return {p["title"] for p in res.data.get("offers", res.data.get("giveaways"))}
+
+    def test_requests_can_be_filtered_by_several_things_at_once(self):
+        self.request_help(title="petrol")
+        self.request_help(title="pills", category="medical", urgency="today")
+        self.request_help(title="stage", category="other", category_label="Event help",
+                          urgency="")
+        both = {"petrol", "pills"}
+        self.assertEqual(self.titles(HELP, category="fuel_bike"), {"petrol"})
+        self.assertEqual(self.titles(HELP, category="fuel_bike, Medical"), both)
+        self.assertEqual(self.titles(HELP, category=["fuel_bike", "medical"]), both)
+        self.assertEqual(
+            self.titles(HELP, category="medical", category_label="event HELP"),
+            {"pills", "stage"},
+        )
+        self.assertEqual(self.titles(HELP, urgency="now,today"), both)
+        # Not saying how soon counts as whenever.
+        self.assertEqual(self.titles(HELP, urgency="flexible"), {"stage"})
+        # Different kinds of filter narrow together.
+        self.assertEqual(self.titles(HELP, category="fuel_bike", urgency="today"), set())
+
+    def test_giveaways_can_be_filtered_by_condition_and_status(self):
+        self.give(photo_1=photo(), title="lamp")
+        book = self.give(photo_1=photo(), title="book", category="books",
+                         condition="Used \u2013 Good").data
+        items = {"kind": "item"}
+        self.assertEqual(
+            self.titles(GIVE, **items, condition="used \u2013 good"), {"book"}
+        )
+        self.assertEqual(
+            self.titles(GIVE, **items, condition=["Like New", "Used \u2013 Good"]),
+            {"lamp", "book"},
+        )
+        self.ask.patch(f"{GIVE}{book['id']}/", {"status": "given"}, format="json")
+        self.assertEqual(self.titles(GIVE, **items, status="active"), {"lamp"})
+        self.assertEqual(self.titles(GIVE, **items, category="books,home"), {"lamp", "book"})
+
+    def test_the_radius_keeps_your_own_and_unplaced_posts(self):
+        self.request_help(title="near")
+        self.request_help(title="far", lat=14.2)
+        self.ask.post(HELP, {"title": "unplaced"}, format="json")
+        self.help.post(HELP, {"title": "mine", "lat": 20, "lng": 79}, format="json")
+        shown = {"near", "unplaced", "mine"}
+        self.assertEqual(self.titles(HELP, **NEAR, radius_km=5), shown)
+        # Without a usable radius or position there is nothing to measure.
+        everything = shown | {"far"}
+        for params in ({"radius_km": 5}, {**NEAR, "radius_km": "nan"},
+                       {**NEAR, "radius_km": "-1"}, NEAR):
+            self.assertEqual(self.titles(HELP, **params), everything)
+
+    def test_filters_reach_past_the_newest_posts(self):
+        self.request_help(title="old near")
+        for i in range(2):
+            self.request_help(title=f"new far {i}", lat=20)
+        with mock.patch.object(community, "BOARD_LIMIT", 2):
+            board = {"board": "true", **NEAR}
+            self.assertNotIn("old near", self.titles(HELP, **board))
+            self.assertTrue(self.help.get(HELP, board).data["has_more"])
+            found = self.help.get(HELP, {**board, "radius_km": 5}).data
+            self.assertEqual([o["title"] for o in found["offers"]], ["old near"])
+            self.assertFalse(found["has_more"])
+
     def test_raffles_are_unchanged_and_off_the_board(self):
         self.assertEqual(
             self.ask.post(GIVE, {"title": "Draw"}, format="json").status_code, 400
