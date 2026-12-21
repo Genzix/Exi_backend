@@ -895,6 +895,11 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         if not advanced:
             return None
 
+        # The room hears it from the caller; the sender's inbox, wherever
+        # they are in the app, hears it here.
+        from .utils import notify_sender_of_status
+
+        notify_sender_of_status(msg.conversation_id, msg.id, new_status, msg.sender_id)
         return MessageSerializer(msg).data
 
 
@@ -1059,6 +1064,21 @@ class UserCallConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             delivered.append(_serialize_call(call))
             report_ringing(call, user)
         return delivered
+
+    async def message_status_event(self, event):
+        """A message of yours was delivered or read (chats/utils.py
+        broadcast_message_status), for the inbox and loaded threads."""
+        await self.send(
+            text_data=json.dumps(
+                {
+                    'type': 'message_status',
+                    'chat_id': event.get('chat_id'),
+                    'message_id': event.get('message_id'),
+                    'status': event.get('status'),
+                },
+                cls=DjangoJSONEncoder,
+            )
+        )
 
     async def presence_update(self, event):
         """Someone you chat with came online or left (accounts/presence.py)."""

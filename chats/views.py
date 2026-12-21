@@ -532,8 +532,17 @@ class MarkChatReadView(APIView):
                 Message.objects.filter(conversation_id=chat_id).exclude(
                     sender=request.user
                 ).exclude(status="read").update(status="read")
+                # The newest per sender is enough: receipts carry every
+                # earlier message of theirs along (the apps do the same).
+                newest = {}
                 for msg in unread_messages:
-                    broadcast_message_status(chat_id, msg.id, "read")
+                    if msg.sender_id is None:
+                        continue
+                    current = newest.get(msg.sender_id)
+                    if current is None or msg.created_at > current.created_at:
+                        newest[msg.sender_id] = msg
+                for sender_id, msg in newest.items():
+                    broadcast_message_status(chat_id, msg.id, "read", sender_id=sender_id)
 
             badge = get_badge_count(request.user)
             broadcast_badge_update(request.user.id, badge)
@@ -3391,7 +3400,9 @@ class MessageStatusUpdateView(APIView):
                 ).update(unread_count=0)
 
             if advanced:
-                broadcast_message_status(msg.conversation_id, msg.id, new_status)
+                broadcast_message_status(
+                    msg.conversation_id, msg.id, new_status, sender_id=msg.sender_id
+                )
             return Response(MessageSerializer(msg).data)
         except Message.DoesNotExist:
             return Response(

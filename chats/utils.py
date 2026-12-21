@@ -109,7 +109,11 @@ def advance_message_status(message, new_status):
     return bool(changed)
 
 
-def broadcast_message_status(conversation_id, message_id, status_value):
+def broadcast_message_status(conversation_id, message_id, status_value, sender_id=None):
+    """A message reached `delivered` / `read`: told to the open chat (room
+    socket) and to the sender's own `ws/calls/` socket, so their inbox row
+    and any thread they have loaded get the ticks even when the chat isn't
+    open on their screen."""
     channel_layer = get_channel_layer()
     if channel_layer is None:
         return
@@ -121,6 +125,38 @@ def broadcast_message_status(conversation_id, message_id, status_value):
             "status": status_value,
         },
     )
+    notify_sender_of_status(conversation_id, message_id, status_value, sender_id)
+
+
+def notify_sender_of_status(conversation_id, message_id, status_value, sender_id=None):
+    """The receipt on the sender's own `ws/calls/` socket, as a
+    `message_status` frame with `chat_id`. Best effort, never raises: the
+    next inbox load carries the same status."""
+    try:
+        channel_layer = get_channel_layer()
+        if channel_layer is None:
+            return
+        if sender_id is None:
+            from .models import Message
+
+            sender_id = (
+                Message.objects.filter(pk=message_id)
+                .values_list("sender_id", flat=True)
+                .first()
+            )
+        if sender_id is None:
+            return
+        async_to_sync(channel_layer.group_send)(
+            f"user_calls_{sender_id}",
+            {
+                "type": "message_status_event",
+                "chat_id": str(conversation_id),
+                "message_id": str(message_id),
+                "status": status_value,
+            },
+        )
+    except Exception:
+        logger.exception("receipt push to sender failed for message %s", message_id)
 
 
 def broadcast_attachment_update(conversation_id, message_id, available):
