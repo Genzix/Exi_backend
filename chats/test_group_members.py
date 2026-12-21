@@ -285,6 +285,84 @@ class GroupDescriptionTests(APITestCase):
 
 
 @override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class GroupRenameTests(APITestCase):
+    """PATCH groups/<id>/ with a name: cleaning, credit, who may."""
+
+    def setUp(self):
+        cache.clear()
+        self.owner, self.a = _user("owner"), _user("alice")
+        self._as(self.owner)
+        res = self.client.post(
+            "/api/groups/", {"name": "Team", "member_ids": [self.a.id]}, format="json"
+        )
+        self.gid = res.json()["group_id"]
+        self.url = f"/api/groups/{self.gid}/"
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _rename(self, name):
+        return self.client.patch(self.url, {"name": name}, format="json")
+
+    def test_rename_is_cleaned_and_credited(self):
+        res = self._rename("  Pro\u200b   Developers\t\n 🚀  ")
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["name"], "Pro Developers 🚀")
+        self.assertEqual(body["name_updated_by"], self.owner.id)
+        self.assertTrue(body["name_updated_by_name"])
+        self.assertIsNotNone(body["name_updated_at"])
+
+    def test_emoji_sequences_survive(self):
+        family = "\U0001F468\u200D\U0001F469\u200D\U0001F467"
+        self.assertEqual(self._rename(f"Fam {family}").json()["name"], f"Fam {family}")
+
+    def test_invisible_only_name_is_refused(self):
+        self.assertEqual(self._rename("\u200b\u2060 \ufeff").status_code, 400)
+        self.assertEqual(self._rename("").status_code, 400)
+        self.assertEqual(self.client.get(self.url).json()["name"], "Team")
+
+    def test_too_long_is_refused_not_cut(self):
+        self.assertEqual(self._rename("x" * 101).status_code, 400)
+        self.assertEqual(self._rename("x" * 100).status_code, 200)
+
+    def test_same_name_after_cleaning_is_not_a_rename(self):
+        with mock.patch("chats.utils.broadcast_inbox_event") as sent:
+            self._rename("Team  ")
+            self.assertFalse(sent.called)
+            self._rename("Squad")
+            events = [c.args[1] for c in sent.call_args_list]
+            self.assertEqual(events.count("group_info_changed"), 2)
+
+    def test_member_refused_unless_group_allows_everyone(self):
+        self._as(self.a)
+        self.assertEqual(self._rename("Mine").status_code, 403)
+        self._as(self.owner)
+        self.client.patch(
+            f"/api/groups/{self.gid}/permissions/",
+            {"change_group_info": "everyone"},
+            format="json",
+        )
+        self._as(self.a)
+        res = self._rename("Alice's")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["name_updated_by"], self.a.id)
+
+    def test_create_cleans_the_name(self):
+        res = self.client.post(
+            "/api/groups/",
+            {"name": "  Club\u202e  Night ", "member_ids": [self.a.id]},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.json()["name"], "Club Night")
+        res = self.client.post(
+            "/api/groups/", {"name": "\u200b", "member_ids": [self.a.id]}, format="json"
+        )
+        self.assertEqual(res.status_code, 400)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
 class GroupRuleChangeTests(APITestCase):
     """PATCH groups/<id>/permissions/ tells every member's app."""
 

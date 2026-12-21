@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import string
+import unicodedata
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -215,6 +216,35 @@ def _announce_roles_changed(conversation, meta, actor, promoted_id=None, extra_i
 # WhatsApp's limit; long enough for rules, links and a welcome note.
 MAX_DESCRIPTION_LENGTH = 2048
 
+MAX_NAME_LENGTH = 100
+
+# Zero-width and direction-override characters: invisible, so a name made of
+# them looks blank, and the overrides can make a name read backwards.
+_INVISIBLE = re.compile(r"[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
+
+
+def _clean_group_name(raw):
+    """A group name as it is stored: Unicode-normalised (NFC), control and
+    invisible characters dropped, every run of whitespace one space, trimmed.
+    Joiners are kept: U+200D builds emoji sequences, U+200C is part of
+    Indic and Persian spelling. Returns
+    (name, error); error is a message for a 400."""
+    if raw is not None and not isinstance(raw, str):
+        return None, "Group name must be text."
+    text = unicodedata.normalize("NFC", raw or "")
+    text = _INVISIBLE.sub("", text)
+    text = "".join(
+        " " if ch.isspace() else ch
+        for ch in text
+        if ch.isspace() or unicodedata.category(ch) != "Cc"
+    )
+    text = re.sub(r" {2,}", " ", text).strip()
+    if not text:
+        return None, "Group name cannot be empty."
+    if len(text) > MAX_NAME_LENGTH:
+        return None, f"Group name must be at most {MAX_NAME_LENGTH} characters."
+    return text, None
+
 
 def _clean_description(raw):
     """A description as it is stored: line endings unified, each line's
@@ -318,6 +348,18 @@ def _group_response(conversation, meta, request):
             former = User.objects.filter(id=desc_by).first()
             desc_by_name = _display_name(former) if former else None
 
+    def credit(user_id):
+        """A member's name by id; one who has left is still named."""
+        if not user_id:
+            return None
+        found = next((m["display_name"] for m in members if m["user_id"] == user_id), None)
+        if found is None:
+            former = User.objects.filter(id=user_id).first()
+            found = _display_name(former) if former else None
+        return found
+
+    name_by = meta.get("name_updated_by")
+
     gid = str(conversation.id)
     return {
         # `group_id` for existing clients; `id`/`conversation_id`/`type`/
@@ -328,6 +370,9 @@ def _group_response(conversation, meta, request):
         "type": "group",
         "is_group": True,
         "name": meta.get("name", ""),
+        "name_updated_by": name_by,
+        "name_updated_by_name": credit(name_by),
+        "name_updated_at": meta.get("name_updated_at"),
         "description": meta.get("description", ""),
         "description_updated_by": desc_by,
         "description_updated_by_name": desc_by_name,
@@ -366,11 +411,11 @@ class CreateGroupView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        name = (request.data.get("name") or "").strip()
-        if not name:
-            return Response({"detail": "Group name is required."}, status=status.HTTP_400_BAD_REQUEST)
-        if len(name) > 100:
-            return Response({"detail": "Group name must be at most 100 characters."}, status=status.HTTP_400_BAD_REQUEST)
+        name, error = _clean_group_name(request.data.get("name"))
+        if error:
+            if error.endswith("cannot be empty."):
+                error = "Group name is required."
+            return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
 
         description, error = _clean_description(request.data.get("description"))
         if error:
@@ -506,13 +551,14 @@ class GroupInfoView(APIView):
 
         changed = []
         if "name" in request.data:
-            name = (request.data["name"] or "").strip()
-            if not name:
-                return Response({"detail": "Group name cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
-            if len(name) > 100:
-                return Response({"detail": "Group name must be at most 100 characters."}, status=status.HTTP_400_BAD_REQUEST)
+            name, error = _clean_group_name(request.data["name"])
+            if error:
+                return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+            # The same name again (after cleaning) is not a rename.
             if name != meta.get("name"):
                 meta["name"] = name
+                meta["name_updated_by"] = request.user.id
+                meta["name_updated_at"] = timezone.now().isoformat()
                 changed.append("name")
 
         if "description" in request.data:

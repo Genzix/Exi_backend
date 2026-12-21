@@ -1637,6 +1637,16 @@ class ChatAttachmentMenuView(APIView):
                 "action_endpoint": f"/api/chats/{chat_id}/attachments/send/",
             },
             {
+                "id": "video",
+                "title": "Video",
+                "description": "Share a video from device gallery",
+                "icon": "video",
+                "category": "media",
+                "supported_media": ["video"],
+                "is_enabled": media_allowed,
+                "action_endpoint": f"/api/chats/{chat_id}/attachments/send/",
+            },
+            {
                 "id": "documents",
                 "title": "Documents",
                 "description": "Share PDFs, documents, spreadsheets, and files",
