@@ -1393,6 +1393,7 @@ class CallSerializer(serializers.ModelSerializer):
     low_data_mode = serializers.SerializerMethodField()
     participants = serializers.SerializerMethodField()
     group_name = serializers.SerializerMethodField()
+    upgraded = serializers.SerializerMethodField()
     max_participants = serializers.SerializerMethodField()
     recording = serializers.SerializerMethodField()
     can_record = serializers.SerializerMethodField()
@@ -1407,7 +1408,7 @@ class CallSerializer(serializers.ModelSerializer):
             'caller', 'callee', 'started_at', 'answered_at',
             'ended_at', 'duration_seconds', 'signaling_url',
             'is_silenced', 'video_quality', 'low_data_mode',
-            'is_group', 'group_name', 'participants', 'max_participants',
+            'is_group', 'group_name', 'upgraded', 'participants', 'max_participants',
             'recording', 'can_record',
             'caption_viewers', 'transcript', 'can_caption',
         ]
@@ -1449,8 +1450,14 @@ class CallSerializer(serializers.ModelSerializer):
     def get_group_name(self, obj):
         if not obj.is_group:
             return None
-        from .group_calls import group_name
-        return group_name(obj.conversation_id)
+        from .group_calls import call_display_name
+        request = self.context.get('request')
+        viewer = getattr(getattr(request, 'user', None), 'id', None)
+        return call_display_name(obj, viewer)
+
+    def get_upgraded(self, obj):
+        """A 1:1 call people were added to: a group call with no group."""
+        return obj.upgraded_at is not None
 
     def get_max_participants(self, obj):
         if not obj.is_group:

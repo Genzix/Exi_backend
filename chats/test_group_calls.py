@@ -381,3 +381,108 @@ class GroupCallTests(APITestCase):
         ev = self._event("participant_joined", call_id, self.b, event_id="EV_same")
         self.assertEqual(self._webhook(ev).data["result"], "ok")
         self.assertEqual(self._webhook(ev).data["result"], "duplicate")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER, **LIVEKIT)
+@mock.patch("chats.livekit._room_service", return_value=None)
+class UpgradeDirectCallTests(APITestCase):
+    """Adding people to a 1:1 call turns it into a group call in place."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        from chats.tests import _chat
+
+        cache.clear()
+        self.a, self.b, self.c, self.d = (_user(n) for n in ("ann", "bob", "cat", "dan"))
+        self.dm = _chat(self.a, self.b)
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+        return self.client
+
+    def _post(self, user, call_id, action, data=None):
+        return self._as(user).post(f"/api/calls/{call_id}/{action}/", data or {}, format="json")
+
+    def _live_call(self, status="active"):
+        now = timezone.now()
+        return Call.objects.create(
+            conversation=self.dm, caller=self.a, callee=self.b, call_type="voice",
+            status=status, answered_at=now if status == "active" else None,
+            last_heartbeat_at=now,
+        )
+
+    def _state(self, call, user):
+        return CallParticipant.objects.get(call=call, user=user).state
+
+    def test_upgrade_keeps_the_call_and_rings_the_new_people(self, _lk):
+        call = self._live_call()
+        r = self._post(self.b, call.id, "upgrade", {"user_ids": [self.c.id, self.d.id]})
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["id"], str(call.id))
+        self.assertTrue(r.data["is_group"])
+        self.assertTrue(r.data["upgraded"])
+        self.assertEqual(sorted(r.data["invited_user_ids"]), sorted([self.c.id, self.d.id]))
+        self.assertIsNotNone(r.data["livekit"])
+        self.assertEqual(r.data["livekit"]["room"], f"call-{call.id}")
+        for u in (self.a, self.b):
+            self.assertEqual(self._state(call, u), "joined")
+        for u in (self.c, self.d):
+            self.assertEqual(self._state(call, u), "ringing")
+        call.refresh_from_db()
+        self.assertEqual(call.status, "active")
+        # The other original side can get its room token straight away.
+        self.assertEqual(self._as(self.a).post(f"/api/calls/{call.id}/token/").status_code, 200)
+
+    def test_someone_added_can_join_though_not_in_the_chat(self, _lk):
+        call = self._live_call()
+        self._post(self.a, call.id, "upgrade", {"user_ids": [self.c.id]})
+        r = self._post(self.c, call.id, "join")
+        self.assertIn(r.status_code, (200, 201), r.data)
+        self.assertEqual(self._state(call, self.c), "joined")
+        # But a stranger can't.
+        self.assertEqual(self._post(self.d, call.id, "join").status_code, 403)
+
+    def test_name_lists_the_others_not_you(self, _lk):
+        call = self._live_call()
+        self._post(self.a, call.id, "upgrade", {"user_ids": [self.c.id]})
+        r = self._as(self.c).get(f"/api/calls/{call.id}/")
+        self.assertEqual(r.data["group_name"], "ann & bob")
+
+    def test_only_a_connected_call_can_be_upgraded(self, _lk):
+        call = self._live_call(status="ringing")
+        r = self._post(self.a, call.id, "upgrade", {"user_ids": [self.c.id]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.data["code"], "not_connected")
+        call.refresh_from_db()
+        self.assertFalse(call.is_group)
+
+    def test_blocked_people_are_not_rung(self, _lk):
+        from accounts.models import BlockedUser
+
+        BlockedUser.objects.create(blocker=self.c, blocked=self.a)
+        call = self._live_call()
+        r = self._post(self.a, call.id, "upgrade", {"user_ids": [self.c.id]})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.data["code"], "no_one_to_call")
+
+    def test_outsider_cannot_upgrade(self, _lk):
+        call = self._live_call()
+        r = self._post(self.c, call.id, "upgrade", {"user_ids": [self.d.id]})
+        self.assertEqual(r.status_code, 403)
+
+    def test_second_upgrade_just_invites(self, _lk):
+        call = self._live_call()
+        self._post(self.a, call.id, "upgrade", {"user_ids": [self.c.id]})
+        r = self._post(self.b, call.id, "upgrade", {"user_ids": [self.d.id]})
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["invited_user_ids"], [self.d.id])
+        self.assertEqual(CallParticipant.objects.filter(call=call, user=self.a).count(), 1)
+
+    def test_call_goes_on_when_one_original_side_leaves(self, _lk):
+        call = self._live_call()
+        self._post(self.a, call.id, "upgrade", {"user_ids": [self.c.id]})
+        self._post(self.c, call.id, "join")
+        self._post(self.a, call.id, "end")
+        call.refresh_from_db()
+        self.assertEqual(call.status, "active")
+        self.assertEqual(self._state(call, self.a), "left")

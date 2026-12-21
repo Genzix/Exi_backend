@@ -1371,9 +1371,9 @@ def get_call_audio_config():
 def _group_call_name(call):
     if not getattr(call, 'is_group', False):
         return ''
-    from .group_calls import group_name
+    from .group_calls import call_display_name
 
-    return group_name(call.conversation_id)
+    return call_display_name(call)
 
 
 CALL_PUSH_TOKEN_SALT = 'exi.call.push-action'
@@ -1562,9 +1562,14 @@ def notify_missed_call(call, recipient=None):
         return
 
     title = 'Missed call'
-    group = _group_call_name(call)
-    if group:
-        label = 'video' if call.call_type == 'video' else 'voice'
+    label = 'video' if call.call_type == 'video' else 'voice'
+    # An upgraded 1:1 call has no group, and its chat is the two people
+    # who started it: someone added to it is not in that chat.
+    adhoc = getattr(call, 'upgraded_at', None) is not None
+    outsider = adhoc and recipient.id not in (call.caller_id, call.callee_id)
+    if adhoc:
+        body = f'Missed group {label} call with {_sender_display_name(call.caller)}'
+    elif group := _group_call_name(call):
         body = f'Missed group {label} call in {group}'
     else:
         body = f'Missed {_sender_display_name(call.caller)} call'
@@ -1574,7 +1579,7 @@ def notify_missed_call(call, recipient=None):
         notification_type='missed_call',
         title=title,
         body=body,
-        conversation=call.conversation,
+        conversation=None if outsider else call.conversation,
         data={
             'call_id': str(call.id),
             'call_type': call.call_type,

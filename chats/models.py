@@ -343,6 +343,10 @@ class Call(models.Model):
     duration_seconds = models.PositiveIntegerField(default=0)
     # Last sign of life from either side (see chats/call_lifecycle.py).
     last_heartbeat_at = models.DateTimeField(null=True, blank=True)
+    # A 1:1 call someone added people to: it became a group call (LiveKit)
+    # in place, keeping its id. Its people are whoever it rang, not the
+    # members of `conversation` (the direct chat it started in).
+    upgraded_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['-started_at']
@@ -367,6 +371,11 @@ class Call(models.Model):
     def room_name(self):
         """The LiveKit room a group call's media runs in."""
         return f'call-{self.id}'
+
+    @property
+    def is_upgraded(self):
+        """Started 1:1, then people were added (see group_calls)."""
+        return self.upgraded_at is not None
 
     @property
     def is_terminal(self):

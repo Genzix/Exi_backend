@@ -17,6 +17,10 @@ Rules
   the size cap; people can be invited mid-call.
 * Someone removed from the group is removed from its call and kicked out of
   the LiveKit room.
+* A 1:1 call can become a group call in place (`upgrade_direct_call`): same
+  id, its media moves from peer-to-peer to LiveKit. Such a call has no
+  group behind it: its people are whoever it rang (`may_take_part`), and
+  anyone either side may call can be added.
 
 Every state change happens under a row lock on the Call (always taken
 before any CallParticipant lock), and every socket event / push / LiveKit
@@ -79,6 +83,63 @@ def is_group_member(conversation_id, user_id):
     return ConversationParticipant.objects.filter(
         conversation_id=conversation_id, user_id=user_id, deleted_at__isnull=True
     ).exists()
+
+
+def may_take_part(call, user_id):
+    """[user_id] may join (or be rung into) group [call]: a member of its
+    group; for an upgraded 1:1 call, someone it rang."""
+    if call.upgraded_at is not None:
+        from .models import CallParticipant
+
+        return CallParticipant.objects.filter(
+            call_id=call.id, user_id=user_id
+        ).exclude(state='removed').exists()
+    return is_group_member(call.conversation_id, user_id)
+
+
+def call_display_name(call, viewer_id=None):
+    """What a group call is called: its group's name; for an upgraded 1:1
+    call (no group), its people, e.g. "Ann, Bob & 2 others" — never the
+    viewer themselves."""
+    if call.upgraded_at is None:
+        return group_name(call.conversation_id)
+    from .models import CallParticipant
+
+    rows = (
+        CallParticipant.objects.filter(call_id=call.id, state__in=LIVE_PARTICIPANT_STATES)
+        .exclude(user_id=viewer_id)
+        .select_related('user')
+        .order_by('invited_at', 'id')
+    )
+    names = []
+    for p in rows:
+        u = p.user
+        full = (getattr(u, 'display_name', '') or getattr(u, 'full_name', '')
+                or u.username or '').strip()
+        names.append(full.split(' ')[0] if full else 'exi user')
+    if not names:
+        return 'Group call'
+    if len(names) <= 2:
+        return ' & '.join(names)
+    if len(names) == 3:
+        return f'{names[0]}, {names[1]} & {names[2]}'
+    return f'{names[0]}, {names[1]} & {len(names) - 2} others'
+
+
+def _can_ring_adhoc(inviter, user):
+    """[inviter] may ring [user] into an upgraded 1:1 call: the same rule as
+    phoning them directly (not blocked, their "who can call me")."""
+    from accounts.utils import can_call
+    from .utils import is_blocked
+
+    if not getattr(user, 'is_active', True):
+        return False
+    if is_blocked(inviter, user):
+        return False
+    try:
+        return bool(can_call(inviter, user))
+    except Exception:
+        return False
 
 
 def live_group_call(conversation_id, *, lock=False):
@@ -228,8 +289,11 @@ def _join_locked(call, user, now):
 
     if call.is_terminal:
         raise GroupCallError('This call has ended.', 'call_ended', http.HTTP_409_CONFLICT, call)
-    if not is_group_member(call.conversation_id, user.id):
-        raise GroupCallError('You are not in this group.', 'not_member', http.HTTP_403_FORBIDDEN)
+    if not may_take_part(call, user.id):
+        raise GroupCallError(
+            'You are not in this call.' if call.upgraded_at else 'You are not in this group.',
+            'not_member', http.HTTP_403_FORBIDDEN,
+        )
 
     p = _lock_participant(call, user.id)
     if p is not None and p.state == 'joined':
@@ -483,14 +547,25 @@ def invite_to_group_call(call, inviter, user_ids):
             raise GroupCallError('Join the call to invite people.', 'not_in_call',
                                  http.HTTP_403_FORBIDDEN)
         users = get_user_model().objects.filter(id__in=list(user_ids)).exclude(id=inviter.id)
+        cap = max_participants(call.call_type)
+        live = call.participants.filter(state__in=LIVE_PARTICIPANT_STATES).count()
         for user in users:
-            if not is_group_member(call.conversation_id, user.id):
-                continue
-            if not _can_be_rung(call.conversation_id, inviter, user):
-                continue
+            if call.upgraded_at is not None:
+                if not _can_ring_adhoc(inviter, user):
+                    continue
+            else:
+                if not is_group_member(call.conversation_id, user.id):
+                    continue
+                if not _can_be_rung(call.conversation_id, inviter, user):
+                    continue
             p = _lock_participant(call, user.id)
             if p is not None and p.state in LIVE_PARTICIPANT_STATES:
                 continue
+            if p is not None and p.state == 'removed':
+                continue
+            if live >= cap:
+                break
+            live += 1
             if p is None:
                 p = CallParticipant(call=call, user=user)
             p.state = 'ringing'
@@ -505,11 +580,101 @@ def invite_to_group_call(call, inviter, user_ids):
     return rung
 
 
+def upgrade_direct_call(call, user, user_ids):
+    """[user] adds [user_ids] to their live 1:1 [call]: it becomes a group
+    call in place (same id) and rings them.
+
+    Both people already in it are marked joined, so the call never looks
+    empty while their apps move the media from peer-to-peer to LiveKit
+    (each hears `call_upgraded` and connects with a room token). Returns
+    (call, rung_ids). Raises GroupCallError.
+
+    If the other side upgraded it a moment earlier, this adds people to
+    that group call instead: two taps on "Add" never fight.
+    """
+    from django.contrib.auth import get_user_model
+    from .call_recordings import live_recording
+    from .models import CallParticipant
+
+    if not livekit.is_configured():
+        raise GroupCallError(
+            'Adding people to calls is not available right now.', 'group_calls_unavailable',
+            http.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    now = timezone.now()
+    with transaction.atomic():
+        call = _lock_call(call.id)
+        if call.is_terminal:
+            raise GroupCallError('This call has ended.', 'call_ended', http.HTTP_409_CONFLICT, call)
+        if call.is_group:
+            upgraded = False
+        else:
+            upgraded = True
+            if user.id not in (call.caller_id, call.callee_id):
+                raise GroupCallError('You are not in this call.', 'not_in_call',
+                                     http.HTTP_403_FORBIDDEN)
+            if call.status != 'active' or call.answered_at is None:
+                raise GroupCallError('You can add people once the call connects.',
+                                     'not_connected', http.HTTP_409_CONFLICT, call)
+            if live_recording(call) is not None:
+                raise GroupCallError('Stop recording to add people.', 'recording_on',
+                                     http.HTTP_409_CONFLICT, call)
+            pair = {call.caller_id, call.callee_id}
+            wanted = [
+                u for u in get_user_model().objects.filter(id__in=list(user_ids))
+                .exclude(id__in=pair)
+                if _can_ring_adhoc(user, u)
+            ]
+            if not wanted:
+                raise GroupCallError("You can't call the people you picked.", 'no_one_to_call')
+            cap = max_participants(call.call_type)
+            if len(wanted) + 2 > cap:
+                raise GroupCallError(f'A call can have up to {cap} people.', 'call_full',
+                                     http.HTTP_409_CONFLICT, call)
+
+            call.is_group = True
+            call.upgraded_at = now
+            call.last_heartbeat_at = now
+            try:
+                with transaction.atomic():
+                    call.save(update_fields=['is_group', 'upgraded_at', 'last_heartbeat_at'])
+            except IntegrityError:
+                # Another live group call in this chat (one per chat).
+                raise GroupCallError('There is already a group call in this chat.',
+                                     'already_in_call', http.HTTP_409_CONFLICT)
+            since = call.answered_at
+            CallParticipant.objects.bulk_create([
+                CallParticipant(
+                    call=call, user_id=uid, invited_by_id=call.caller_id, state='joined',
+                    joined_at=since, last_joined_at=since, last_seen_at=now,
+                )
+                for uid in (call.caller_id, call.callee_id)
+            ])
+            CallParticipant.objects.bulk_create([
+                CallParticipant(
+                    call=call, user=u, invited_by=user, state='ringing', ringing_since=now,
+                )
+                for u in wanted
+            ])
+            rung = [u.id for u in wanted]
+            _after_commit(livekit.create_room, call.room_name,
+                          max_participants=max_participants(call.call_type))
+            _after_commit(_broadcast, call, 'call_upgraded', actor_id=user.id,
+                          states=('joined',))
+            _after_commit(_ring, call, rung, user.id)
+    if not upgraded:
+        rung = invite_to_group_call(call, user, user_ids)
+    else:
+        logger.info('call %s: upgraded to a group call by %s, ringing %s', call.id, user.id, rung)
+    call.refresh_from_db()
+    return call, rung
+
+
 def remove_member_from_live_call(conversation_id, user_id):
     """[user_id] left / was removed from the group: out of its call too."""
     call = live_group_call(conversation_id)
-    if call is None:
-        return None
+    if call is None or call.upgraded_at is not None:
+        return call
     now = timezone.now()
     with transaction.atomic():
         call = _lock_call(call.id)

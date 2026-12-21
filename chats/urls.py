@@ -86,6 +86,7 @@ from .views import (
     JoinCallView,
     CallTokenView,
     CallInviteView,
+    CallUpgradeView,
     ChatActiveCallView,
     LiveKitWebhookView,
     CallRecordingStartView,
@@ -334,6 +335,7 @@ urlpatterns = [
     path("calls/<uuid:call_id>/join/", JoinCallView.as_view()),
     path("calls/<uuid:call_id>/token/", CallTokenView.as_view()),
     path("calls/<uuid:call_id>/invite/", CallInviteView.as_view()),
+    path("calls/<uuid:call_id>/upgrade/", CallUpgradeView.as_view()),
     path("chats/<uuid:chat_id>/active-call/", ChatActiveCallView.as_view()),
 
     # Group Chat

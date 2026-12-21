@@ -3889,6 +3889,37 @@ class CallInviteView(APIView):
         return Response({**data, 'invited_user_ids': rung})
 
 
+class CallUpgradeView(APIView):
+    """`POST calls/<id>/upgrade/` {"user_ids": [..]} — add people to a live
+    1:1 call: it becomes a group call (same id; media moves to LiveKit) and
+    rings them. Either person in the call may do it. Answers with the call,
+    `invited_user_ids`, and the caller's LiveKit room token. On a call that
+    is already a group call, this is the same as `invite/`."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        call, error = _get_participant_call(request.user, call_id)
+        if error:
+            return error
+        raw = request.data.get('user_ids')
+        if not isinstance(raw, list) or not raw:
+            return Response({'detail': 'user_ids must be a non-empty list.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            user_ids = [int(u) for u in raw][:100]
+        except (TypeError, ValueError):
+            return Response({'detail': 'user_ids must be user ids.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            call, rung = group_calls.upgrade_direct_call(call, request.user, user_ids)
+        except GroupCallError as exc:
+            return _group_error(request, exc)
+        response = _group_call_response(call, request)
+        response.data = {**response.data, 'invited_user_ids': rung}
+        return response
+
+
 class ChatActiveCallView(APIView):
     """`GET chats/<chat_id>/active-call/` — the group's ongoing call, for the
     "Join" banner; `{"call": null}` when there is none."""
