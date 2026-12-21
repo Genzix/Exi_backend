@@ -41,7 +41,7 @@ class KnownRecommendersTestCase(APITestCase):
         else:
             token = RefreshToken.for_user(as_user).access_token
             self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
-        res = self.client.get(f"/api/business/{self.biz.exi_id}/public/")
+        res = self.client.get(f"/api/business/{self.biz.exi_id}/public/", secure=True)
         self.assertEqual(res.status_code, 200, res.content)
         return res.json()
 
@@ -77,3 +77,20 @@ class KnownRecommendersTestCase(APITestCase):
         BusinessEndorsement.objects.create(recommender=self.friends[0], business=self.biz)
         self.assertIsNone(self._get()["known_recommenders"])
         self.assertIsNone(self._get(self.biz)["known_recommenders"])
+
+    def test_chat_profile_card_carries_them(self):
+        """The card opened from the chat with the business, not only its
+        public page, says who you know recommends it."""
+        BusinessEndorsement.objects.create(recommender=self.friends[0], business=self.biz)
+        c = Conversation.objects.create(type="direct")
+        ConversationParticipant.objects.create(conversation=c, user=self.viewer)
+        ConversationParticipant.objects.create(conversation=c, user=self.biz)
+        token = RefreshToken.for_user(self.viewer).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        res = self.client.get(f"/api/chats/{c.id}/profile-card/", secure=True)
+        self.assertEqual(res.status_code, 200, res.content)
+        business = res.json()["business"]
+        self.assertIsNotNone(business)
+        known = business["known_recommenders"]
+        self.assertEqual(known["count"], 1)
+        self.assertEqual(known["recommenders"][0]["user_id"], self.friends[0].id)

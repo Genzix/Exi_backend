@@ -1000,6 +1000,12 @@ def get_recipient_profile_card(target_user, requesting_user=None, conversation_i
     business = None if blocked else business_card.presented_business_block(
         request, target_user, biz_prefs, viewer_is_owner=is_self,
     )
+    if business is not None and not is_self and requesting_user is not None:
+        # "9 you know · Recommend" on the card opened from the chat: the
+        # same viewer-specific block the public business page carries.
+        from accounts.endorsements import known_recommenders_for
+
+        business["known_recommenders"] = known_recommenders_for(request, requesting_user, target_user)
     identity = (
         business_card.presented_identity(request, target_user, biz_prefs)
         if business is not None
