@@ -165,19 +165,35 @@ class GroupAdminRoleTests(APITestCase):
         self._as(self.a)
         self.assertEqual(self._role(self.b, "promote").status_code, 403)
 
-    def test_admin_cannot_dismiss_another_admin_but_can_step_down(self):
+    def test_admin_dismisses_another_admin_and_can_step_down(self):
         self._role(self.a, "promote")
         self._role(self.b, "promote")
         self._as(self.a)
-        self.assertEqual(self._role(self.b, "demote").status_code, 403)
+        self.assertEqual(self._role(self.b, "demote").status_code, 200)
+        self.assertNotIn(self.b.id, self._admin_ids())
         self.assertEqual(self._role(self.a, "demote").status_code, 200)
         self.assertNotIn(self.a.id, self._admin_ids())
 
-    def test_only_owner_removes_an_admin(self):
+    def test_admin_cannot_dismiss_or_remove_the_owner(self):
+        self._role(self.a, "promote")
+        self._as(self.a)
+        self.assertEqual(self._role(self.owner, "demote").status_code, 400)
+        res = self.client.delete(f"/api/groups/{self.gid}/members/{self.owner.id}/")
+        self.assertEqual(res.status_code, 403)
+
+    def test_admin_removes_another_admin(self):
         self._role(self.a, "promote")
         self._role(self.b, "promote")
         self._as(self.a)
         res = self.client.delete(f"/api/groups/{self.gid}/members/{self.b.id}/")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertNotIn(self.b.id, self._admin_ids())
+
+    def test_member_cannot_dismiss_or_remove(self):
+        self._role(self.a, "promote")
+        self._as(self.b)
+        self.assertEqual(self._role(self.a, "demote").status_code, 403)
+        res = self.client.delete(f"/api/groups/{self.gid}/members/{self.a.id}/")
         self.assertEqual(res.status_code, 403)
 
     def test_removed_admin_comes_back_as_plain_member(self):
@@ -190,3 +206,79 @@ class GroupAdminRoleTests(APITestCase):
         res = self._role(self.a, "transfer")
         self.assertEqual(res.status_code, 200, res.content)
         self.assertEqual(res.json()["owner_id"], self.a.id)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class GroupDescriptionTests(APITestCase):
+    """PATCH groups/<id>/ with a description, and who may make it."""
+
+    def setUp(self):
+        cache.clear()
+        self.owner, self.a = _user("owner"), _user("alice")
+        self._as(self.owner)
+        res = self.client.post(
+            "/api/groups/", {"name": "Team", "member_ids": [self.a.id]}, format="json"
+        )
+        self.gid = res.json()["group_id"]
+        self.url = f"/api/groups/{self.gid}/"
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(user)}")
+
+    def _set(self, text):
+        return self.client.patch(self.url, {"description": text}, format="json")
+
+    def test_admin_sets_it_and_is_credited(self):
+        res = self._set("  Rules:\r\n\r\n\r\n\r\nbe kind   \n")
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["description"], "Rules:\n\nbe kind")
+        self.assertEqual(body["description_updated_by"], self.owner.id)
+        self.assertTrue(body["description_updated_by_name"])
+        self.assertIsNotNone(body["description_updated_at"])
+        self.assertTrue(body["can_edit_info"])
+
+    def test_members_are_told_it_changed(self):
+        with mock.patch("chats.utils.broadcast_inbox_event") as sent:
+            self._set("Hello")
+            events = [c.args[1] for c in sent.call_args_list]
+            self.assertEqual(events.count("group_info_changed"), 2)
+            sent.reset_mock()
+            self._set("Hello")  # the same words again: nothing to tell
+            self.assertFalse(sent.called)
+
+    def test_member_refused_when_only_admins_edit(self):
+        self._as(self.a)
+        self.assertFalse(self.client.get(self.url).json()["can_edit_info"])
+        self.assertEqual(self._set("Mine now").status_code, 403)
+
+    def test_member_may_edit_when_group_allows_everyone(self):
+        self.client.patch(
+            f"/api/groups/{self.gid}/permissions/",
+            {"change_group_info": "everyone"},
+            format="json",
+        )
+        self._as(self.a)
+        self.assertTrue(self.client.get(self.url).json()["can_edit_info"])
+        res = self._set("Alice was here")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["description_updated_by"], self.a.id)
+
+    def test_too_long_is_refused_not_cut(self):
+        self.assertEqual(self._set("x" * 2049).status_code, 400)
+        self.assertEqual(self._set("x" * 2048).status_code, 200)
+
+    def test_clearing_drops_the_credit(self):
+        self._set("Something")
+        body = self._set("").json()
+        self.assertEqual(body["description"], "")
+        self.assertIsNone(body["description_updated_by"])
+
+    def test_create_with_description_credits_the_creator(self):
+        res = self.client.post(
+            "/api/groups/",
+            {"name": "Club", "description": "Weekly", "member_ids": [self.a.id]},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.json()["description_updated_by"], self.owner.id)

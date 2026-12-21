@@ -9,6 +9,7 @@ the user_preferences pattern) to avoid requiring new DB migrations.
 import json
 import logging
 import os
+import re
 import secrets
 import string
 
@@ -211,6 +212,50 @@ def _announce_roles_changed(conversation, meta, actor, promoted_id=None, extra_i
             logger.exception("Could not tell %s they are admin of %s", promoted_id, gid)
 
 
+# WhatsApp's limit; long enough for rules, links and a welcome note.
+MAX_DESCRIPTION_LENGTH = 2048
+
+
+def _clean_description(raw):
+    """A description as it is stored: line endings unified, each line's
+    trailing spaces and runs of blank lines (more than one) dropped, the
+    whole trimmed. Returns (text, error); error is a message for a 400."""
+    if raw is None:
+        return "", None
+    if not isinstance(raw, str):
+        return None, "Description must be text."
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > MAX_DESCRIPTION_LENGTH:
+        return None, f"Description must be at most {MAX_DESCRIPTION_LENGTH} characters."
+    return text, None
+
+
+def _can_edit_info(user_id, meta):
+    """The group's "Edit group info" setting: everyone, or admins only
+    ("nobody" still leaves it to the admins, so a group is never frozen)."""
+    perm = (meta.get("permissions") or {}).get("change_group_info", "admins")
+    return perm == "everyone" or _is_admin(user_id, meta)
+
+
+def _announce_info_changed(conversation, actor, fields):
+    """Name, description or photo changed: every member's app fetches the
+    group again (`group_info_changed`, which carries what changed). Best
+    effort, never undoes the change."""
+    from .utils import broadcast_inbox_event
+
+    gid = str(conversation.id)
+    ids = ConversationParticipant.objects.filter(
+        conversation=conversation, deleted_at__isnull=True
+    ).values_list("user_id", flat=True)
+    for uid in ids:
+        try:
+            broadcast_inbox_event(uid, "group_info_changed", gid, actor.id)
+        except Exception:
+            logger.exception("Could not tell %s that group %s changed (%s)", uid, gid, fields)
+
+
 def _generate_invite_code():
     chars = string.ascii_letters + string.digits
     return "".join(secrets.choice(chars) for _ in range(16))
@@ -262,6 +307,17 @@ def _group_response(conversation, meta, request):
     current_uid = request.user.id if (request and hasattr(request, "user") and request.user.is_authenticated) else None
     is_admin = _is_admin(current_uid, meta) if current_uid else False
 
+    desc_by = meta.get("description_updated_by")
+    desc_by_name = None
+    if desc_by:
+        desc_by_name = next(
+            (m["display_name"] for m in members if m["user_id"] == desc_by), None
+        )
+        if desc_by_name is None:
+            # Left the group since; still credit them by name.
+            former = User.objects.filter(id=desc_by).first()
+            desc_by_name = _display_name(former) if former else None
+
     gid = str(conversation.id)
     return {
         # `group_id` for existing clients; `id`/`conversation_id`/`type`/
@@ -273,6 +329,9 @@ def _group_response(conversation, meta, request):
         "is_group": True,
         "name": meta.get("name", ""),
         "description": meta.get("description", ""),
+        "description_updated_by": desc_by,
+        "description_updated_by_name": desc_by_name,
+        "description_updated_at": meta.get("description_updated_at"),
         "icon": meta.get("icon", ""),
         "owner_id": meta.get("owner_id"),
         "admin_ids": admin_ids,
@@ -284,6 +343,10 @@ def _group_response(conversation, meta, request):
         "info_visibility": meta.get("info_visibility", "everyone"),
         "pending_approvals_count": len(pending_approvals) if is_admin else 0,
         "permissions": meta.get("permissions", {}),
+        # The viewer's own standing, so the app needn't work it out.
+        "is_admin": is_admin,
+        "is_owner": bool(current_uid) and current_uid == meta.get("owner_id"),
+        "can_edit_info": _can_edit_info(current_uid, meta) if current_uid else False,
         "disappearing_duration": conversation.disappearing_duration,
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
@@ -309,7 +372,9 @@ class CreateGroupView(APIView):
         if len(name) > 100:
             return Response({"detail": "Group name must be at most 100 characters."}, status=status.HTTP_400_BAD_REQUEST)
 
-        description = (request.data.get("description") or "").strip()[:500]
+        description, error = _clean_description(request.data.get("description"))
+        if error:
+            return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
         member_ids = request.data.get("member_ids") or []
         if not isinstance(member_ids, list):
             return Response({"detail": "member_ids must be a list."}, status=status.HTTP_400_BAD_REQUEST)
@@ -376,6 +441,9 @@ class CreateGroupView(APIView):
             require_approval=default_approval,
             admin_preset=admin_preset,
         )
+        if description:
+            meta["description_updated_by"] = request.user.id
+            meta["description_updated_at"] = meta["created_at"]
         _save_group_meta(conversation.id, meta)
 
         # Send invitations to users who cannot be added directly
@@ -401,7 +469,8 @@ class CreateGroupView(APIView):
 class GroupInfoView(APIView):
     """
     GET  /api/groups/<group_id>/  - Get group info
-    PATCH/PUT /api/groups/<group_id>/ - Update group info (admin only)
+    PATCH/PUT /api/groups/<group_id>/ - Update name / description / icon
+      (admins, or every member when "Edit group info" is set to everyone)
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -429,22 +498,43 @@ class GroupInfoView(APIView):
         meta = _get_group_meta(group_id) or _default_group_meta(
             f"Group {str(conversation.id)[:6]}", request.user.id
         )
-        if not _is_admin(request.user.id, meta):
-            return Response({"detail": "Only admins can update group info."}, status=status.HTTP_403_FORBIDDEN)
+        if not _can_edit_info(request.user.id, meta):
+            return Response(
+                {"detail": "Only admins can edit this group's info."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
+        changed = []
         if "name" in request.data:
             name = (request.data["name"] or "").strip()
             if not name:
                 return Response({"detail": "Group name cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
-            meta["name"] = name[:100]
+            if len(name) > 100:
+                return Response({"detail": "Group name must be at most 100 characters."}, status=status.HTTP_400_BAD_REQUEST)
+            if name != meta.get("name"):
+                meta["name"] = name
+                changed.append("name")
 
         if "description" in request.data:
-            meta["description"] = (request.data.get("description") or "").strip()[:500]
+            description, error = _clean_description(request.data.get("description"))
+            if error:
+                return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+            # Saving the same words again is not an edit: the credit stays.
+            if description != (meta.get("description") or ""):
+                meta["description"] = description
+                meta["description_updated_by"] = request.user.id if description else None
+                meta["description_updated_at"] = timezone.now().isoformat() if description else None
+                changed.append("description")
 
         if "icon" in request.data:
-            meta["icon"] = (request.data.get("icon") or "")[:512]
+            icon = (request.data.get("icon") or "")[:512]
+            if icon != meta.get("icon"):
+                meta["icon"] = icon
+                changed.append("icon")
 
-        _save_group_meta(group_id, meta)
+        if changed:
+            _save_group_meta(group_id, meta)
+            _announce_info_changed(conversation, request.user, changed)
         return Response(_group_response(conversation, meta, request))
 
     put = patch
@@ -678,15 +768,6 @@ class GroupMemberRemoveView(APIView):
 
         if meta.get("owner_id") == user_id and not is_self:
             return Response({"detail": "Cannot remove the group owner."}, status=status.HTTP_403_FORBIDDEN)
-        if (
-            not is_self
-            and _is_admin(user_id, meta)
-            and request.user.id != meta.get("owner_id")
-        ):
-            return Response(
-                {"detail": "Only the group owner can remove an admin."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
 
         try:
             target = ConversationParticipant.objects.get(
@@ -1035,13 +1116,8 @@ class GroupAdminControlsView(APIView):
         elif action == "demote":
             if meta.get("owner_id") == target_user_id:
                 return Response({"detail": "Cannot demote the group owner."}, status=status.HTTP_400_BAD_REQUEST)
-            # Admins can't strip each other: only the owner dismisses an
-            # admin, though anyone may step down themself.
-            if request.user.id not in (meta.get("owner_id"), target_user_id):
-                return Response(
-                    {"detail": "Only the group owner can dismiss an admin."},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+            # As on WhatsApp: any admin may dismiss another (or step down);
+            # only the owner, who created the group, is beyond reach.
             admin_ids = [uid for uid in admin_ids if uid != target_user_id]
             detail = "User demoted from admin."
         elif action == "transfer_ownership":
