@@ -282,3 +282,28 @@ class GroupDescriptionTests(APITestCase):
         )
         self.assertEqual(res.status_code, 201, res.content)
         self.assertEqual(res.json()["description_updated_by"], self.owner.id)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False, CHANNEL_LAYERS=IN_MEMORY_LAYER)
+class GroupRuleChangeTests(APITestCase):
+    """PATCH groups/<id>/permissions/ tells every member's app."""
+
+    def setUp(self):
+        cache.clear()
+        self.owner, self.a = _user("owner"), _user("alice")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {_token(self.owner)}")
+        res = self.client.post(
+            "/api/groups/", {"name": "Team", "member_ids": [self.a.id]}, format="json"
+        )
+        self.url = f"/api/groups/{res.json()['group_id']}/permissions/"
+
+    def test_a_real_change_is_announced_once_per_member(self):
+        with mock.patch("chats.utils.broadcast_inbox_event") as sent:
+            res = self.client.patch(self.url, {"add_members": "everyone"}, format="json")
+            self.assertEqual(res.status_code, 200, res.content)
+            self.assertEqual(
+                [c.args[1] for c in sent.call_args_list].count("group_info_changed"), 2
+            )
+            sent.reset_mock()
+            self.client.patch(self.url, {"add_members": "everyone"}, format="json")
+            self.assertFalse(sent.called)

@@ -833,7 +833,8 @@ class GroupPermissionsView(APIView):
         if not isinstance(incoming, dict):
             return Response({"detail": "permissions must be an object."}, status=status.HTTP_400_BAD_REQUEST)
 
-        current_perms = meta.get("permissions", {
+        before = dict(meta.get("permissions") or {})
+        current_perms = dict(meta.get("permissions") or {
             "send_messages": "everyone",
             "send_media": "everyone",
             "add_members": "admins",
@@ -850,8 +851,12 @@ class GroupPermissionsView(APIView):
                 )
             current_perms[key] = val
 
+        changed = current_perms != before
         meta["permissions"] = current_perms
         _save_group_meta(group_id, meta)
+        if changed:
+            # Members' apps show or hide "Add members" and "Edit" at once.
+            _announce_info_changed(conversation, request.user, ["permissions"])
         return Response({"group_id": str(group_id), "permissions": current_perms})
 
     put = patch
@@ -1059,6 +1064,7 @@ class GroupAdminControlsView(APIView):
             if vis in ("everyone", "members_only", "hidden"):
                 meta["info_visibility"] = vis
 
+        before = dict(meta.get("permissions") or {})
         if "permissions" in data and isinstance(data["permissions"], dict):
             perms = meta.setdefault("permissions", {})
             for k, v in data["permissions"].items():
@@ -1067,6 +1073,8 @@ class GroupAdminControlsView(APIView):
                         perms[k] = str(v).lower()
 
         _save_group_meta(group_id, meta)
+        if meta.get("permissions") != before:
+            _announce_info_changed(conversation, request.user, ["permissions"])
         return Response({
             "group_id": str(group_id),
             "detail": "Admin controls updated.",
