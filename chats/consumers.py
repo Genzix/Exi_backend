@@ -78,7 +78,9 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
         # A device with a session says itself when it enters or leaves the
         # foreground; a room socket can also reconnect in the background.
         if not (self.scope.get("login_session") or {}).get("sid"):
-            await sync_to_async(user.set_online)()
+            from accounts.presence import mark_online
+
+            await sync_to_async(mark_online)(user.id)
         # The other person as they are now: the screen may have opened from
         # an inbox loaded a while ago. Changes follow on `ws/calls/`.
         presence = await self._partner_presence(user)

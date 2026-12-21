@@ -29,6 +29,7 @@ from .utils import (
     register_or_update_device,
     throttle_request,
 )
+from .presence import mark_offline
 from .sessions import (
     close_ended_sockets,
     current_device,
@@ -191,7 +192,7 @@ class LogoutView(APIView):
         mine = UserDevice.objects.filter(user=user)
         if request.data.get('all_devices') or request.data.get('revoke_all'):
             user.revoke_all_sessions()
-            user.set_offline()
+            mark_offline(user.id)
             end_sessions(mine)
         elif device is not None:
             end_sessions(mine.filter(pk=device.pk))

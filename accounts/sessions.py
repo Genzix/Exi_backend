@@ -126,14 +126,17 @@ def set_device_online(user, device, online):
             online_at=timezone.now() if online else None,
             last_active=timezone.now(),
         )
+    # Through presence.py, so the people who chat with them see the change
+    # at once (a `presence_update` push), not on their next inbox load.
     if online:
-        user.set_online()
-        return
-    others = _devices_in_use(user.id)
-    if device is not None:
-        others = others.exclude(pk=device.pk)
-    if not others.exists():
-        user.set_offline()
+        mark_online(user.id)
+    else:
+        others = _devices_in_use(user.id)
+        if device is not None:
+            others = others.exclude(pk=device.pk)
+        if not others.exists():
+            mark_offline(user.id)
+    user.refresh_from_db(fields=["is_online", "last_seen"])
 
 
 def _socket_owner_key(sid):
