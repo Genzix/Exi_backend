@@ -198,6 +198,44 @@ def seal_memories(user, raw_memories):
     return sealed
 
 
+def capsule_openings(data, sender_id):
+    """Who has opened a capsule and when: ``{user id: ISO time}``.
+
+    The sender is never in it: looking at your own capsule is not opening
+    it. Capsules opened before openings were kept per reader hold a single
+    ``opened_by`` / ``opened_at``, which is read as that one opening.
+    """
+    openings = dict(data.get('openings') or {})
+    if not openings and data.get('is_opened') and data.get('opened_by') is not None:
+        openings[str(data['opened_by'])] = data.get('opened_at')
+    openings.pop(str(sender_id), None)
+    return openings
+
+
+def capsule_opened_state(data, sender_id, viewer_id):
+    """``(is_opened, opened_at)`` as ``viewer_id`` should see it.
+
+    A reader sees their own opening; the sender sees the first reader's.
+    With no viewer (a broadcast to a whole room) it is not opened, so
+    nothing passcode-gated goes out to someone who never gave the passcode.
+    """
+    openings = capsule_openings(data, sender_id)
+    if viewer_id is None or not openings:
+        return False, None
+    if str(viewer_id) == str(sender_id):
+        return True, min((at for at in openings.values() if at), default=None)
+    key = str(viewer_id)
+    return key in openings, openings.get(key)
+
+
+def capsule_is_due(data, scheduled_for, now):
+    """Whether the unlock moment has come. The clock decides; the stored
+    flag only stands in for a capsule with no moment of its own."""
+    if scheduled_for:
+        return now >= scheduled_for
+    return bool(data.get('is_unlocked'))
+
+
 def memory_kinds(memories):
     """What a capsule holds, without what it is: ``["photo", "voice"]``.
 

@@ -386,7 +386,10 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
                         now = timezone.now()
                         request = self.context.get('request')
                         is_sender = request and request.user.id == obj.sender_id
-                        is_unlocked = bool(data.get('is_unlocked')) or (now >= obj.scheduled_for)
+                        from .capsule_memories import (
+                            capsule_is_due, capsule_opened_state, memory_kinds, reveal_memories,
+                        )
+                        is_unlocked = capsule_is_due(data, obj.scheduled_for, now)
                         countdown_seconds = max(0, int((obj.scheduled_for - now).total_seconds())) if obj.scheduled_for > now else 0
 
                         data['is_unlocked'] = is_unlocked
@@ -396,10 +399,16 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
 
                         raw_passcode = (data.get('passcode') or '').strip()
                         has_passcode = bool(raw_passcode)
-                        is_opened = bool(data.get('is_opened', False))
+                        is_opened, opened_at = capsule_opened_state(
+                            data, obj.sender_id, request.user.id if request else None,
+                        )
+                        # The full list of who opened it stays here.
+                        data.pop('openings', None)
+                        data.pop('opened_by', None)
+                        data['opened_at'] = opened_at
                         data['has_passcode'] = has_passcode
                         data['is_opened'] = is_opened
-                        data['is_passcode_required'] = has_passcode and not is_opened
+                        data['is_passcode_required'] = has_passcode and not is_opened and not is_sender
                         data.setdefault('capsule_type', 'time_capsule')
                         data.setdefault('reveal_style', 'animated')
                         data.setdefault('letter_theme', 'classic')
@@ -407,7 +416,6 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
                         data['memories_count'] = len(data.get('memories') or [])
                         # What is inside, not what it is: lets a sealed
                         # card say "photo · voice note" without the files.
-                        from .capsule_memories import memory_kinds, reveal_memories
                         data['memory_kinds'] = memory_kinds(data.get('memories'))
                         if data.get('capsule_type') == 'secret_letter':
                             data.setdefault('theme_details', LETTER_THEME_CONFIG.get(data.get('letter_theme', 'classic'), LETTER_THEME_CONFIG['classic']))

@@ -2367,7 +2367,9 @@ class ChatTimeCapsuleDetailView(APIView):
 
     def get(self, request, chat_id, message_id):
         import json
-        from .capsule_memories import memory_kinds, reveal_memories
+        from .capsule_memories import (
+            capsule_is_due, capsule_opened_state, memory_kinds, reveal_memories,
+        )
         try:
             ConversationParticipant.objects.get(
                 user=request.user, conversation_id=chat_id, deleted_at__isnull=True
@@ -2387,14 +2389,14 @@ class ChatTimeCapsuleDetailView(APIView):
 
         now = timezone.now()
         is_sender = request.user.id == msg.sender_id
-        is_unlocked = bool(data.get("is_unlocked")) or (msg.scheduled_for and now >= msg.scheduled_for)
+        is_unlocked = capsule_is_due(data, msg.scheduled_for, now)
 
         time_left_seconds = 0
         if msg.scheduled_for and msg.scheduled_for > now:
             time_left_seconds = int((msg.scheduled_for - now).total_seconds())
 
         has_passcode = bool(data.get("passcode") or data.get("has_passcode"))
-        is_opened = bool(data.get("is_opened", False))
+        is_opened, opened_at = capsule_opened_state(data, msg.sender_id, request.user.id)
         is_passcode_required = has_passcode and not is_opened and not is_sender
 
         response_data = {
@@ -2417,7 +2419,7 @@ class ChatTimeCapsuleDetailView(APIView):
             "memories_count": len(data.get("memories") or []),
             "memory_kinds": memory_kinds(data.get("memories")),
             "sealed_at": data.get("sealed_at"),
-            "opened_at": data.get("opened_at"),
+            "opened_at": opened_at,
             "open_endpoint": f"/api/chats/{chat_id}/attachments/time-capsule/{msg.id}/open/",
         }
 
@@ -2452,6 +2454,9 @@ class ChatTimeCapsuleOpenView(APIView):
         import json
         from asgiref.sync import async_to_sync
         from channels.layers import get_channel_layer
+        from .capsule_memories import (
+            capsule_opened_state, capsule_openings, memory_kinds, reveal_memories,
+        )
 
         try:
             ConversationParticipant.objects.get(
@@ -2467,7 +2472,7 @@ class ChatTimeCapsuleOpenView(APIView):
 
         now = timezone.now()
         is_sender = request.user.id == msg.sender_id
-        is_unlocked = bool(msg.is_scheduled is False and msg.status == 'sent') or (msg.scheduled_for and now >= msg.scheduled_for)
+        is_unlocked = bool((msg.is_scheduled is False and msg.status == 'sent') or (msg.scheduled_for and now >= msg.scheduled_for))
 
         if not is_unlocked and not is_sender:
             countdown = int((msg.scheduled_for - now).total_seconds()) if msg.scheduled_for else 0
@@ -2492,34 +2497,51 @@ class ChatTimeCapsuleOpenView(APIView):
                     "passcode_hint": data.get("passcode_hint", ""),
                 }, status=status.HTTP_401_UNAUTHORIZED)
 
-        # Mark as opened
-        data["is_opened"] = True
-        data["is_unlocked"] = True
-        data["opened_by"] = request.user.id
-        data["opened_at"] = now.isoformat()
-        msg.content = json.dumps(data)
-        msg.save(update_fields=["content"])
+        # A reader's first opening is recorded, once. The sender looking at
+        # their own capsule is not an opening: it must neither unseal it nor
+        # waive the passcode for the person it is for.
+        newly_opened = False
+        if not is_sender:
+            with transaction.atomic():
+                locked = Message.objects.select_for_update().get(pk=msg.pk)
+                try:
+                    data = json.loads(locked.content)
+                except Exception:
+                    data = {}
+                openings = capsule_openings(data, msg.sender_id)
+                newly_opened = str(request.user.id) not in openings
+                if newly_opened:
+                    openings[str(request.user.id)] = now.isoformat()
+                    data["openings"] = openings
+                    data["is_opened"] = True
+                    data["is_unlocked"] = True
+                    data["opened_by"] = request.user.id
+                    data["opened_at"] = now.isoformat()
+                    locked.content = json.dumps(data)
+                    locked.save(update_fields=["content"])
+            msg = locked
+        is_opened, opened_at = capsule_opened_state(data, msg.sender_id, request.user.id)
 
         # Broadcast WebSocket event
-        try:
-            channel_layer = get_channel_layer()
-            async_to_sync(channel_layer.group_send)(
-                f"chat_{chat_id}",
-                {
-                    "type": "capsule_opened",
-                    "message_id": str(msg.id),
-                    "chat_id": str(chat_id),
-                    "opened_by": request.user.id,
-                    "opened_by_name": request.user.first_name or request.user.username,
-                    "capsule_type": data.get("capsule_type", "time_capsule"),
-                    "reveal_style": data.get("reveal_style", "animated"),
-                }
-            )
-        except Exception:
-            pass
+        if newly_opened:
+            try:
+                channel_layer = get_channel_layer()
+                async_to_sync(channel_layer.group_send)(
+                    f"chat_{chat_id}",
+                    {
+                        "type": "capsule_opened",
+                        "message_id": str(msg.id),
+                        "chat_id": str(chat_id),
+                        "opened_by": request.user.id,
+                        "opened_by_name": request.user.first_name or request.user.username,
+                        "capsule_type": data.get("capsule_type", "time_capsule"),
+                        "reveal_style": data.get("reveal_style", "animated"),
+                    }
+                )
+            except Exception:
+                pass
 
         secret_note = data.get("secret_content") or data.get("content") or data.get("note") or ""
-        from .capsule_memories import memory_kinds, reveal_memories
         memories = reveal_memories(msg, data.get("memories"), request)
 
         return Response({
@@ -2541,9 +2563,9 @@ class ChatTimeCapsuleOpenView(APIView):
             "memories": memories,
             "reveal_style": data.get("reveal_style", "animated"),
             "letter_theme": data.get("letter_theme", "classic"),
-            "opened_at": data["opened_at"],
-            "is_opened": True,
-            "is_unlocked": True,
+            "opened_at": opened_at,
+            "is_opened": is_opened,
+            "is_unlocked": is_unlocked,
         }, status=status.HTTP_200_OK)
 
 

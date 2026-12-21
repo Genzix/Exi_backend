@@ -186,6 +186,57 @@ class CapsuleMemoryTests(APITestCase):
         self.assertEqual(opened.data["memories"][0]["kind"], "photo")
         self.assertTrue(opened.data["memories"][0]["url"])
 
+    def _open(self, client, msg, **body):
+        return client.post(
+            f"/api/chats/{self.chat.id}/attachments/time-capsule/{msg.id}/open/",
+            body,
+            format="json",
+        )
+
+    def test_the_sender_looking_does_not_open_it_for_the_reader(self):
+        self._seal([], passcode="paris", content="the secret note")
+        msg = self._capsule()
+        self.assertEqual(self._open(self.as_alice, msg).status_code, 200)
+
+        for due in (False, True):
+            if due:
+                self._come_due(msg)
+                self.assertEqual(self._open(self.as_alice, msg).status_code, 200)
+            seen = self._detail(self.as_bob, msg).data
+            self.assertEqual(seen["is_unlocked"], due)
+            self.assertFalse(seen["is_opened"])
+            self.assertTrue(seen["is_passcode_required"])
+            self.assertIsNone(seen["secret_content"])
+            body = json.dumps(self.as_bob.get(f"/api/chats/{self.chat.id}/messages/").data)
+            self.assertNotIn("the secret note", body)
+
+    def test_an_opening_is_kept_once_and_the_sender_sees_it(self):
+        self._seal([])
+        msg = self._capsule()
+        self._come_due(msg)
+        self.assertFalse(self._detail(self.as_bob, msg).data["is_opened"])
+
+        first = self._open(self.as_bob, msg)
+        self.assertEqual(first.status_code, 200, first.data)
+        again = self._open(self.as_bob, msg)
+        self.assertEqual(again.data["opened_at"], first.data["opened_at"])
+        for client in (self.as_alice, self.as_bob):
+            seen = self._detail(client, msg).data
+            self.assertTrue(seen["is_opened"])
+            self.assertEqual(seen["opened_at"], first.data["opened_at"])
+
+    def test_an_old_record_opened_by_its_sender_is_still_sealed(self):
+        self._seal([], content="the secret note")
+        msg = self._capsule()
+        data = json.loads(msg.content)
+        data.update(is_opened=True, is_unlocked=True, opened_by=self.alice.id, opened_at="2026-01-01T00:00:00+00:00")
+        msg.content = json.dumps(data, default=str)
+        msg.save(update_fields=["content"])
+        seen = self._detail(self.as_bob, msg).data
+        self.assertFalse(seen["is_opened"])
+        self.assertFalse(seen["is_unlocked"])
+        self.assertIsNone(seen["secret_content"])
+
     def test_a_sealed_capsule_cannot_be_read_off_its_raw_content(self):
         self._seal([], passcode="paris", content="the secret note")
         for url in (f"/api/chats/{self.chat.id}/messages/", "/api/chats/"):
