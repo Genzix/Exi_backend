@@ -204,6 +204,36 @@ class GroupCallTests(APITestCase):
         # Only someone in the call may invite.
         self.assertEqual(self._post(self.d, call_id, "invite", {"user_ids": [self.c.id]}).status_code, 403)
 
+    def test_someone_added_late_gets_a_full_ring(self, _lk):
+        """The push's expiry runs from when *they* were rung, not from when
+        the call started: else a push for someone added minutes into the
+        call has expired before it is sent, and their phone drops it."""
+        from chats.utils import _ring_seconds_left
+
+        call_id = self._start().data["id"]
+        self._post(self.b, call_id, "join")
+        self._post(self.c, call_id, "reject")
+        Call.objects.filter(id=call_id).update(started_at=timezone.now() - timedelta(minutes=5))
+
+        sent = []
+        with mock.patch("chats.utils.send_push_to_user", side_effect=lambda *a, **k: sent.append(k) or 1), \
+                mock.patch("chats.utils._send_call_voip", return_value=0), \
+                self.captureOnCommitCallbacks(execute=True):
+            r = self._post(self.b, call_id, "invite", {"user_ids": [self.c.id]})
+        self.assertEqual(r.status_code, 200, r.data)
+
+        call = Call.objects.get(id=call_id)
+        expires, ttl = _ring_seconds_left(call, self.c)
+        self.assertGreater(expires, timezone.now() + timedelta(seconds=50))
+        self.assertGreater(ttl, 50)
+        rings = [k for k in sent if k.get("data", {}).get("type") == "incoming_call"]
+        self.assertEqual(len(rings), 1)
+        self.assertGreater(int(rings[0]["data"]["expires_at"]), int(timezone.now().timestamp() * 1000))
+        self.assertGreater(rings[0]["ttl_seconds"], 50)
+        # A 1:1 call (or no recipient) still rings from when it was placed.
+        stale, _ = _ring_seconds_left(call)
+        self.assertLess(stale, timezone.now())
+
     def test_removed_member_leaves_the_call(self, _lk):
         call_id = self._start().data["id"]
         self._post(self.b, call_id, "join")

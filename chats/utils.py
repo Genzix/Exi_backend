@@ -1402,15 +1402,29 @@ def read_call_push_token(token, call_id, max_age):
     return data.get('u')
 
 
-def _ring_seconds_left(call):
-    """How long [call] can still ring: the push is useless after that, so
-    FCM/APNs drop it instead of delivering a dead call to a phone that
-    comes back online late."""
+def _ring_seconds_left(call, recipient=None):
+    """How long [call] can still ring [recipient]: the push is useless after
+    that, so FCM/APNs drop it instead of delivering a dead call to a phone
+    that comes back online late.
+
+    A 1:1 call rings from when it was placed. In a group call each person
+    rings on their own clock, from when *they* were rung (`ringing_since`):
+    someone added to a call that has been going for minutes must still get
+    a full ring, not a push that expired before it was sent."""
     from django.utils import timezone
 
     from .call_lifecycle import RING_TIMEOUT
 
-    started = getattr(call, 'started_at', None) or timezone.now()
+    started = None
+    if getattr(call, 'is_group', False) and recipient is not None:
+        from .models import CallParticipant
+
+        started = (
+            CallParticipant.objects.filter(call_id=call.id, user_id=recipient.id)
+            .values_list('ringing_since', flat=True)
+            .first()
+        )
+    started = started or getattr(call, 'started_at', None) or timezone.now()
     expires = started + RING_TIMEOUT
     return expires, max(int((expires - timezone.now()).total_seconds()), 1)
 
@@ -1442,7 +1456,7 @@ def notify_incoming_call(call, recipient=None):
     else:
         title, body = caller_name, f'Incoming {call_label} call'
     badge = get_badge_count(recipient)
-    expires_at, ttl = _ring_seconds_left(call)
+    expires_at, ttl = _ring_seconds_left(call, recipient)
     data = {
         'type': 'incoming_call',
         # Lets the phone report "ringing" / "decline" with no session.
@@ -1508,7 +1522,7 @@ def notify_call_status_push(call, event_type, recipient=None):
         # Stops CallKit ringing on an iPhone whose app isn't running. Only
         # while the call could still be ringing there: every VoIP push
         # makes iOS show a call, so a late one would flash a dead call.
-        expires_at, _ = _ring_seconds_left(call)
+        expires_at, _ = _ring_seconds_left(call, recipient)
         _send_call_voip(
             recipient,
             {'type': event_type, 'call_id': str(call.id), 'call_type': call.call_type},
