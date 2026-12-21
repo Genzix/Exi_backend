@@ -16,6 +16,9 @@ from django.test.runner import DiscoverRunner
 class IsolatedDataRunner(DiscoverRunner):
     def setup_test_environment(self, **kwargs):
         super().setup_test_environment(**kwargs)
+        # New-message alerts normally go out on a worker thread after commit
+        # (chats.utils); in tests they run in place so they can be asserted.
+        settings.CHAT_NOTIFY_INLINE = True
         from accounts import user_preferences
 
         real_root = os.path.join(str(settings.BASE_DIR), "data")

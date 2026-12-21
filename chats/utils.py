@@ -7,12 +7,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.conf import settings
 from django.core.cache import cache
-from django.db import models
+from django.db import connections, models, transaction
 from django.db.models import Sum
 
 from accounts.models import BlockedUser, UserDevice, UserPrivacySettings
@@ -20,6 +21,12 @@ from accounts.models import BlockedUser, UserDevice, UserPrivacySettings
 from .serializers import MessageSerializer, CallSerializer
 
 logger = logging.getLogger(__name__)
+
+# Alerts for a new message (in-app rows, badge counts, FCM pushes) run here,
+# off the request: FCM is reached over HTTP with a 10 s timeout per call, so
+# done inline it could hold the sender's request past the app's 15 s limit and
+# a message that was saved and delivered showed as "couldn't send".
+_notify_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="chat-notify")
 
 
 def broadcast_chat_message(conversation_id, message, client_id=""):
@@ -51,10 +58,39 @@ def broadcast_chat_message(conversation_id, message, client_id=""):
         clear_typing_status(conversation_id, getattr(message, "sender_id", None))
     except Exception:
         logger.exception("clearing typing after a send failed")
-    try:
-        notify_new_message(message)
-    except Exception:
-        logger.exception("new-message notifications failed for message %s", message.pk)
+    _notify_new_message_soon(message)
+
+
+def _notify_new_message_soon(message):
+    """Runs [notify_new_message] once the message is committed, on a worker
+    thread so the sender's request doesn't wait on push delivery.
+
+    `CHAT_NOTIFY_INLINE = True` (the test runner sets it) runs it in place,
+    so tests can assert on the alerts right after a send."""
+    def run():
+        try:
+            notify_new_message(message)
+        except Exception:
+            logger.exception("new-message notifications failed for message %s", message.pk)
+
+    if getattr(settings, "CHAT_NOTIFY_INLINE", False):
+        run()
+        return
+
+    def run_in_worker():
+        try:
+            run()
+        finally:
+            # This thread's own DB connection: never left open in the pool.
+            connections.close_all()
+
+    def submit():
+        try:
+            _notify_pool.submit(run_in_worker)
+        except RuntimeError:  # pool shut down (process exiting)
+            run()
+
+    transaction.on_commit(submit)
 
 
 def advance_message_status(message, new_status):
