@@ -75,6 +75,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First, so it times the whole request (see slow_requests.py).
+    'exi_chat_backend.slow_requests.SlowRequestLogMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
@@ -547,6 +549,8 @@ LOGGING = {
         'django.channels.server': {'handlers': ['console'], 'level': 'WARNING', 'propagate': False},
         # Call signaling trace: who connected, what each side sent.
         'chats.calls': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        # Requests slower than SLOW_REQUEST_SECONDS (default 3).
+        'exi.slow_requests': {'handlers': ['console'], 'level': 'WARNING', 'propagate': False},
     },
     'root': {'handlers': ['console'], 'level': 'WARNING'},
 }
