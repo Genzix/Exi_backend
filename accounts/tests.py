@@ -1,6 +1,7 @@
 from datetime import timedelta
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -469,3 +470,91 @@ class StorageFeaturesTestCase(APITestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertTrue(get_typing_privacy(self.user))
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ExiIdContactSaveTestCase(APITestCase):
+    """Saving an exi-ID connection to contacts, and renaming it."""
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+
+        from django.core.cache import cache
+
+        from accounts import user_preferences
+        from chats import chat_permissions
+
+        # Contacts and chat permissions live in files and the cache: keep
+        # each test's own, away from real data.
+        for module, attr in (
+            (user_preferences, "PREFS_DIR"),
+            (chat_permissions, "CHAT_PERMS_DIR"),
+        ):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            patcher = mock.patch.object(module, attr, tmp.name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+        self.me = User.objects.create_user(
+            username="me", email="me@example.com", password="Password123!",
+            display_name="Me",
+        )
+        self.friend = User.objects.create_user(
+            username="friend", email="friend@example.com", password="Password123!",
+            display_name="Riya Exi",
+        )
+        refresh = RefreshToken.for_user(self.me)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}")
+
+    def _connect(self, **extra):
+        return self.client.post(
+            "/api/contacts/",
+            {"exi_id": self.friend.exi_id, "first_name": "Riya", "last_name": "Exi", **extra},
+            format="json",
+        )
+
+    def test_connect_alone_is_not_saved(self):
+        res = self._connect()
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["addition_method"], "exi_id")
+        self.assertFalse(res.data["is_saved"])
+
+    def test_save_then_reconnect_keeps_the_name(self):
+        self._connect()
+        res = self._connect(first_name="Riya", last_name="College", save=True)
+        self.assertTrue(res.data["is_saved"])
+        self.assertEqual(res.data["name"], "Riya College")
+
+        # Starting a chat by exi ID again posts their exi name: ignored now.
+        res = self._connect()
+        self.assertTrue(res.data["is_saved"])
+        self.assertEqual(res.data["name"], "Riya College")
+
+    def test_rename_saves_it(self):
+        contact_id = self._connect().data["id"]
+        res = self.client.patch(
+            f"/api/contacts/{contact_id}/",
+            {"first_name": "Riya", "last_name": "Gym"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertTrue(res.data["contact"]["is_saved"])
+        self.assertEqual(res.data["contact"]["name"], "Riya Gym")
+        self.assertEqual(res.data["contact"]["addition_method"], "exi_id")
+
+    def test_exi_id_connect_keeps_a_phone_contact(self):
+        self.friend.phone = "+919876500001"
+        self.friend.save()
+        self.client.post(
+            "/api/contacts/",
+            {"phone_number": "+919876500001", "first_name": "Riya", "last_name": "Phone"},
+            format="json",
+        )
+        res = self._connect()
+        self.assertEqual(res.data["addition_method"], "phone")
+        self.assertTrue(res.data["is_saved"])
+        self.assertEqual(res.data["name"], "Riya Phone")

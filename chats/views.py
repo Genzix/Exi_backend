@@ -1098,32 +1098,86 @@ class ChatPermissionsAskView(APIView):
 
         perm_type = request.data.get("permission", "calls")
         from .chat_permissions import record_permission_request, get_chat_connection_flow_data
-        record_permission_request(chat_id, request.user.id, perm_type)
+        outcome, retry_after = record_permission_request(chat_id, request.user.id, perm_type)
+
+        if outcome == "invalid":
+            return Response(
+                {"detail": "permission must be 'calls', 'video_calls' or 'media'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if outcome == "too_soon":
+            hours = max(1, round((retry_after or 0) / 3600))
+            return Response(
+                {
+                    "detail": f"You asked recently. Try again in about {hours} h.",
+                    "status": "too_soon",
+                    "retry_after": retry_after,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         other = participant.conversation.participants.exclude(id=request.user.id).first()
         other_name = (getattr(other, "first_name", "") or getattr(other, "display_name", "") or getattr(other, "username", "recipient")) if other else "recipient"
-        my_name = getattr(request.user, "display_name", "") or getattr(request.user, "first_name", "") or request.user.username
 
-        from .models import Message
-        from .utils import broadcast_chat_message
-        sys_content = f"Permission requested for {perm_type}."
-        try:
-            sys_msg = Message.objects.create(
-                conversation=participant.conversation,
-                sender=request.user,
-                content=sys_content,
-                message_type="system",
-            )
-            broadcast_chat_message(chat_id, sys_msg)
-        except Exception:
-            pass
+        # Announced in the chat only when it is a new request: asking again
+        # while one is open (or already allowed) adds nothing to the thread.
+        if outcome == "requested":
+            from .models import Message
+            from .utils import broadcast_chat_message
+            sys_content = f"Permission requested for {perm_type}."
+            try:
+                sys_msg = Message.objects.create(
+                    conversation=participant.conversation,
+                    sender=request.user,
+                    content=sys_content,
+                    message_type="system",
+                )
+                broadcast_chat_message(chat_id, sys_msg)
+            except Exception:
+                pass
 
+        detail = {
+            "requested": f"Request sent to {other_name}. They decide what to allow.",
+            "already_requested": f"Already asked {other_name}. Waiting for their answer.",
+            "already_allowed": f"{other_name} already allows this.",
+        }[outcome]
         flow_data = get_chat_connection_flow_data(chat_id, request.user, request=request)
         return Response({
             "chat_id": str(chat_id),
-            "detail": f"Request sent to {other_name}. They decide what to allow.",
+            "detail": detail,
             "permission": perm_type,
-            "status": "requested",
+            "status": outcome,
+            **flow_data,
+        })
+
+
+class ChatPermissionsDeclineView(APIView):
+    """
+    POST /api/chats/<chat_id>/permissions/decline/
+    Body: { "permission": "calls" | "media" }
+    "Not now" on the other person's request: closes it without changing any
+    switch, so it isn't shown again. They are not notified.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, chat_id):
+        if not ConversationParticipant.objects.filter(
+            user=request.user, conversation_id=chat_id, deleted_at__isnull=True
+        ).exists():
+            return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        from .chat_permissions import decline_permission_request, get_chat_connection_flow_data
+        perm_type = request.data.get("permission", "calls")
+        if not decline_permission_request(chat_id, request.user.id, perm_type):
+            return Response(
+                {"detail": "permission must be 'calls', 'video_calls' or 'media'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        flow_data = get_chat_connection_flow_data(chat_id, request.user, request=request)
+        return Response({
+            "chat_id": str(chat_id),
+            "permission": perm_type,
+            "status": "declined",
             **flow_data,
         })
 

@@ -5837,6 +5837,13 @@ def _resolve_matched_user_for_contact(contact_obj):
     return None
 
 
+def _contact_is_saved(contact_obj):
+    method = contact_obj.get("addition_method") or (
+        "phone" if contact_obj.get("phone_number") else "exi_id"
+    )
+    return method == "phone" or bool(contact_obj.get("saved"))
+
+
 def _enrich_contact_entry(request, owner_user, contact_obj):
     matched_user = _resolve_matched_user_for_contact(contact_obj)
     phone = contact_obj.get("phone_number", "")
@@ -5852,6 +5859,9 @@ def _enrich_contact_entry(request, owner_user, contact_obj):
         "phone_number": phone,
         "exi_id": exi_id,
         "addition_method": addition_method,
+        # A number is always saved; an exi-ID connection only once the owner
+        # chose "Save to contacts" or named them.
+        "is_saved": _contact_is_saved(contact_obj),
         "permissions": perms,
         "is_registered": bool(matched_user),
         "created_at": contact_obj.get("created_at"),
@@ -5877,7 +5887,14 @@ def _upsert_user_contact(
     matched_user=None,
     addition_method="phone",
     raw_permissions=None,
+    save=False,
 ):
+    """Adds or updates one of [owner_user]'s contacts.
+
+    [save]: the owner chose to save this exi-ID connection under a name
+    (a phone contact is always saved). Without it, connecting by exi ID
+    again never renames a contact the owner already saved.
+    """
     from chats.chat_permissions import sync_contact_permissions_to_direct_chat
 
     prefs = get_section_preferences(owner_user.id, "contacts") or {}
@@ -5912,6 +5929,12 @@ def _upsert_user_contact(
             or "Contact"
         )
 
+    # Reaching a saved number by exi ID doesn't make them exi-ID-only.
+    if existing and addition_method == "exi_id" and (
+        existing.get("addition_method") or ("phone" if existing.get("phone_number") else "exi_id")
+    ) == "phone":
+        addition_method = "phone"
+
     perms = _resolve_contact_permissions(
         addition_method,
         raw_permissions=raw_permissions,
@@ -5919,10 +5942,15 @@ def _upsert_user_contact(
     )
 
     if existing:
-        if resolved_first:
+        # An explicit save (or a number) names them; a plain exi-ID connect
+        # keeps the name the owner gave.
+        rename = addition_method == "phone" and phone_number or save or not _contact_is_saved(existing)
+        if rename and resolved_first:
             existing["first_name"] = resolved_first
-        if last_name is not None:
+        if rename and last_name is not None:
             existing["last_name"] = last_name
+        if save:
+            existing["saved"] = True
         if addition_method == "phone" and phone_number:
             existing["phone_number"] = phone_number
         elif "phone_number" not in existing:
@@ -5944,6 +5972,7 @@ def _upsert_user_contact(
             "exi_id": matched_user.exi_id if matched_user else "",
             "matched_user_id": matched_user.id if matched_user else None,
             "addition_method": addition_method,
+            "saved": addition_method == "phone" or bool(save),
             "permissions": perms,
             "created_at": now_iso,
             "updated_at": now_iso,
@@ -6044,6 +6073,9 @@ class ContactsView(APIView):
             matched_user=matched_user,
             addition_method=addition_method,
             raw_permissions=request.data,
+            # "Save to contacts" on an exi-ID connection: `{"exi_id",
+            # "first_name", "save": true}`.
+            save=str(request.data.get("save", "")).lower() in ("true", "1"),
         )
 
         response_data = _enrich_contact_entry(request, request.user, contact_obj)
@@ -6086,6 +6118,10 @@ class ContactDetailView(APIView):
 
         if "last_name" in request.data:
             c["last_name"] = (request.data["last_name"] or "").strip()
+
+        # Naming an exi-ID connection saves it to contacts.
+        if "first_name" in request.data or "last_name" in request.data:
+            c["saved"] = True
 
         if "phone_number" in request.data:
             phone_val = (request.data["phone_number"] or "").strip()

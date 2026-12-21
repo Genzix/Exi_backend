@@ -298,6 +298,8 @@ def update_chat_permissions(conversation_id, user_id, raw_perms, set_as_default=
         current = record["participants"].get(uid, _get_initial_participant_permissions(conversation_id))
         current.update(norm)
         record["participants"][uid] = current
+        # Turning something on answers the other person's request for it.
+        _answer_requests(record, uid, _enabled_kinds(current))
 
     if set_as_default or uid is None:
         if "default" not in record:
@@ -399,25 +401,133 @@ def apply_contact_connection_permissions(
     return record
 
 
+# The request flag on a participant ("<kind>_requested") is that person
+# asking the *other* side. It stays true only while the request is open:
+# allowing the kind or declining it clears it, so a request is shown once
+# and answered once instead of coming back on every refresh.
+REQUEST_COOLDOWN_SECONDS = 24 * 60 * 60
+
+_REQUEST_FLAGS = {
+    "calls": ("calls_requested", "video_calls_requested"),
+    "video_calls": ("video_calls_requested",),
+    "media": ("media_requested",),
+}
+
+_ENABLED_KEY = {
+    "calls": "calls_enabled",
+    "video_calls": "video_calls_enabled",
+    "media": "media_enabled",
+}
+
+
+def _permission_kind(permission_type):
+    """'calls' / 'video_calls' / 'media' for any accepted spelling, else None."""
+    perm = str(permission_type or "").lower().strip()
+    if perm in ("video", "video_call", "video_calls"):
+        return "video_calls"
+    if perm in ("calls", "call", "voice", "voice_call", "voice_calls"):
+        return "calls"
+    if perm in ("media", "photos", "files", "photo"):
+        return "media"
+    return None
+
+
+def _enabled_kinds(part):
+    return [kind for kind, key in _ENABLED_KEY.items() if part.get(key)]
+
+
+def _answer_requests(record, answering_uid, kinds):
+    """Closes every other participant's open request for ``kinds``: the
+    person who answers (allows or declines) is ``answering_uid``. Returns
+    True when a flag changed. The caller saves ``record``."""
+    changed = False
+    for other_uid, part in record.get("participants", {}).items():
+        if other_uid == str(answering_uid):
+            continue
+        for kind in kinds:
+            for flag in _REQUEST_FLAGS.get(kind, ()):
+                if part.get(flag):
+                    part[flag] = False
+                    changed = True
+    return changed
+
+
+def _other_participant_part(record, conversation_id, requester_id):
+    """The other participant's stored entry in a direct chat ({} if none)."""
+    from chats.models import Conversation
+
+    try:
+        conv = Conversation.objects.prefetch_related("participants").get(id=conversation_id)
+    except Exception:
+        return {}
+    other = conv.participants.exclude(id=requester_id).first()
+    if other is None:
+        return {}
+    return record.get("participants", {}).get(str(other.id), {})
+
+
 def record_permission_request(conversation_id, requester_id, permission_type):
-    """Records that requester_id has requested permission (calls, video_calls, or media) from the other party."""
+    """
+    Records that requester_id asks the other party for calls, video_calls or
+    media. Returns ``(status, retry_after_seconds)``:
+
+    - ``"requested"``: a new request; the caller announces it.
+    - ``"already_requested"``: one is still open — nothing new to announce.
+    - ``"already_allowed"``: the other side already allows it.
+    - ``"too_soon"``: asked within the cooldown (after it was declined).
+    - ``"invalid"``: unknown permission type.
+    """
+    import time
+
+    kind = _permission_kind(permission_type)
+    if kind is None:
+        return "invalid", None
+
     record = get_chat_permissions_record(conversation_id)
-    if "participants" not in record:
-        record["participants"] = {}
+    record.setdefault("participants", {})
     uid = str(requester_id)
     current = record["participants"].get(uid, _get_initial_participant_permissions(conversation_id))
 
-    perm = str(permission_type).lower().strip()
-    if perm in ("video", "video_call", "video_calls"):
-        current["video_calls_requested"] = True
-    elif perm in ("calls", "call", "voice", "voice_call", "voice_calls"):
-        current["calls_requested"] = True
-    elif perm in ("media", "photos", "files", "photo"):
-        current["media_requested"] = True
+    connection_source = record.get("connection_source") or "exi_id"
+    defaults = record.get(
+        "default", EXI_ID_DEFAULT_PERMISSIONS if connection_source == "exi_id" else DEFAULT_PERMISSIONS
+    )
+    other_part = _other_participant_part(record, conversation_id, requester_id)
+    enabled_key = _ENABLED_KEY[kind]
+    if bool(other_part.get(enabled_key, defaults.get(enabled_key, False))):
+        return "already_allowed", None
 
+    flag = f"{kind}_requested"
+    if current.get(flag):
+        return "already_requested", None
+
+    asked_at = current.get(f"{kind}_requested_at")
+    now = time.time()
+    if isinstance(asked_at, (int, float)) and now - asked_at < REQUEST_COOLDOWN_SECONDS:
+        return "too_soon", int(REQUEST_COOLDOWN_SECONDS - (now - asked_at))
+
+    current[flag] = True
+    current[f"{kind}_requested_at"] = now
     record["participants"][uid] = current
     save_chat_permissions_record(conversation_id, record)
-    return current
+    broadcast_chat_permissions_update(conversation_id, requester_id)
+    return "requested", None
+
+
+def decline_permission_request(conversation_id, user_id, permission_type):
+    """
+    "Not now" on the other person's request: closes it without changing
+    any switch. They aren't told, and can ask again after the cooldown
+    (counted from when they asked). Returns False for an unknown type.
+    """
+    kind = _permission_kind(permission_type)
+    if kind is None:
+        return False
+    record = get_chat_permissions_record(conversation_id)
+    if _answer_requests(record, user_id, [kind]):
+        save_chat_permissions_record(conversation_id, record)
+        broadcast_chat_permissions_update(conversation_id, user_id)
+    return True
 
 
 def complete_chat_permission_setup(
@@ -457,6 +567,7 @@ def complete_chat_permission_setup(
 
     current["setup_completed"] = True
     record["participants"][uid] = current
+    _answer_requests(record, uid, _enabled_kinds(current))
     save_chat_permissions_record(conversation_id, record)
     broadcast_chat_permissions_update(conversation_id, user_id)
     return current
@@ -520,13 +631,19 @@ def get_chat_connection_flow_data(conversation_id, request_user, request=None):
     other_allows_video_calls = bool(other_part.get("video_calls_enabled", other_part.get("calls_enabled", default_video)))
     other_allows_media = bool(other_part.get("media_enabled", default_media))
 
-    other_asked_calls = bool(other_part.get("calls_requested", False))
-    other_asked_video_calls = bool(other_part.get("video_calls_requested", False))
-    other_asked_media = bool(other_part.get("media_requested", False))
+    # A request for something already allowed is answered, whatever an
+    # older record still says.
+    other_asked_calls = bool(other_part.get("calls_requested", False)) and not user_allows_calls
+    other_asked_video_calls = (
+        bool(other_part.get("video_calls_requested", False)) and not user_allows_video_calls
+    )
+    other_asked_media = bool(other_part.get("media_requested", False)) and not user_allows_media
 
-    user_asked_calls = bool(my_part.get("calls_requested", False))
-    user_asked_video_calls = bool(my_part.get("video_calls_requested", False))
-    user_asked_media = bool(my_part.get("media_requested", False))
+    user_asked_calls = bool(my_part.get("calls_requested", False)) and not other_allows_calls
+    user_asked_video_calls = (
+        bool(my_part.get("video_calls_requested", False)) and not other_allows_video_calls
+    )
+    user_asked_media = bool(my_part.get("media_requested", False)) and not other_allows_media
 
     setup_completed = my_part.get("setup_completed", connection_source == "phone")
 

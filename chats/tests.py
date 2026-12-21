@@ -1003,3 +1003,73 @@ class FirstContactCallPermissionTests(APITestCase):
         self.assertEqual(self._dial(self.newbie, call_type="video").status_code, 400)
         call_command("repair_call_permissions", "--apply", stdout=StringIO())
         self.assertEqual(self._dial(self.newbie, call_type="video").status_code, 201)
+
+
+class PermissionRequestLifecycleTests(FirstContactCallPermissionTests):
+    """A request is shown once and answered once: Allow or Not now closes
+    it, and asking again while it is open adds nothing to the chat."""
+
+    def _ask(self, user, permission="calls"):
+        self._as(user)
+        return self.client.post(
+            f"/api/chats/{self.chat.id}/permissions/ask/",
+            {"permission": permission},
+            format="json",
+        )
+
+    def _friend_sees_request(self, key="other_asked_calls"):
+        self._as(self.friend)
+        r = self.client.get(f"/api/chats/{self.chat.id}/permissions/")
+        return r.data["permissions"][key]
+
+    def _system_messages(self):
+        return Message.objects.filter(conversation=self.chat, message_type="system").count()
+
+    def test_allowing_closes_the_request(self):
+        self.assertEqual(self._ask(self.newbie).data["status"], "requested")
+        self.assertTrue(self._friend_sees_request())
+        self._allow_calls(self.friend)
+        self.assertFalse(self._friend_sees_request())
+        record = self.perms.get_chat_permissions_record(self.chat.id)
+        self.assertFalse(record["participants"][str(self.newbie.id)]["calls_requested"])
+
+    def test_not_now_closes_the_request(self):
+        self._ask(self.newbie)
+        self._as(self.friend)
+        r = self.client.post(
+            f"/api/chats/{self.chat.id}/permissions/decline/",
+            {"permission": "calls"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertFalse(self._friend_sees_request())
+
+    def test_asking_twice_posts_one_message(self):
+        self._ask(self.newbie)
+        r = self._ask(self.newbie)
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["status"], "already_requested")
+        self.assertEqual(self._system_messages(), 1)
+
+    def test_asking_again_after_not_now_waits_for_cooldown(self):
+        self._ask(self.newbie)
+        self._as(self.friend)
+        self.client.post(
+            f"/api/chats/{self.chat.id}/permissions/decline/",
+            {"permission": "calls"},
+            format="json",
+        )
+        r = self._ask(self.newbie)
+        self.assertEqual(r.status_code, 429, r.data)
+        self.assertFalse(self._friend_sees_request())
+
+    def test_asking_for_what_is_allowed_does_nothing(self):
+        self._allow_calls(self.friend)
+        r = self._ask(self.newbie)
+        self.assertEqual(r.data["status"], "already_allowed")
+        self.assertEqual(self._system_messages(), 0)
+
+    def test_media_request_is_separate(self):
+        self._ask(self.newbie, "media")
+        self._allow_calls(self.friend)
+        self.assertTrue(self._friend_sees_request("other_asked_media"))
