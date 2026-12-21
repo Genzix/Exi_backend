@@ -5106,7 +5106,11 @@ class PublicBusinessProfileView(APIView):
         categories = biz_prefs.get("categories", ["General"])
         opening_status = _calculate_opening_status(business_card.working_hours_of(biz_prefs))
         endorsements = biz_prefs.get("endorsements", [])
-        rec_count = biz_prefs.get("recommendation_count", len(endorsements))
+        from .endorsements import known_recommenders_for, recommendation_count
+
+        rec_count = recommendation_count(biz_user)
+        viewer = request.user if request.user and request.user.is_authenticated else None
+        known_recommenders = known_recommenders_for(request, viewer, biz_user)
         review_count = biz_prefs.get("review_count", 0)
         rating = biz_prefs.get("rating", 4.9)
         verified = business_card.is_verified(biz_prefs)
@@ -5144,6 +5148,7 @@ class PublicBusinessProfileView(APIView):
             "rating": rating,
             "review_count": review_count,
             "recommendation_count": rec_count,
+            "known_recommenders": known_recommenders,
             "social_proof": social_proof,
             "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
             "social_links": biz_prefs.get("social_links", {}),

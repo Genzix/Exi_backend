@@ -37,6 +37,9 @@ from .serializers import (
     PollCreateSerializer,
     PollVoteSerializer,
     UnifiedAttachmentSerializer,
+    AUDIO_MAX_DURATION_SECONDS,
+    MEDIA_MAX_FILE_SIZES,
+    resolved_mime_type,
 )
 from .exi_pops import (
     EXI_POP_CATEGORIES,
@@ -1563,7 +1566,9 @@ class SendMediaMessageView(APIView):
             message_type=serializer.validated_data["media_type"],
             attachment=uploaded_file,
             attachment_name=uploaded_file.name,
-            attachment_mime_type=uploaded_file.content_type or "",
+            attachment_mime_type=serializer.validated_data.get("mime_type")
+            or uploaded_file.content_type
+            or "",
             attachment_size=uploaded_file.size,
             attachment_thumbnail=serializer.validated_data.get("thumbnail", ""),
             **MediaMessageUploadSerializer.audio_fields(
@@ -1790,7 +1795,7 @@ class ChatAttachmentSendView(APIView):
                 att_type = "business"
             elif "file" in request.FILES or "file" in request.data:
                 uploaded = request.FILES.get("file") or request.data.get("file")
-                mime = (getattr(uploaded, "content_type", "") or "").lower()
+                mime = resolved_mime_type(uploaded)
                 if mime.startswith("audio/"):
                     att_type = "audio"
                 elif mime.startswith(("application/", "text/")):
@@ -1816,7 +1821,9 @@ class ChatAttachmentSendView(APIView):
                 return Response({"detail": "A file is required for media attachments."}, status=status.HTTP_400_BAD_REQUEST)
 
             caption = request.data.get("caption", "")
-            mime = (getattr(uploaded_file, "content_type", "") or "").lower()
+            # Named, not only declared: a gallery video sent as
+            # `octet-stream` is still a video, not a document.
+            mime = resolved_mime_type(uploaded_file)
             from .media_retention import ThumbnailError, clean_thumbnail
             try:
                 thumbnail = clean_thumbnail(request.data.get("thumbnail"))
@@ -1836,6 +1843,27 @@ class ChatAttachmentSendView(APIView):
             else:
                 media_type = "document"
 
+            # Same ceilings as the direct upload: this route is also the
+            # client's fallback when that one refuses a file, so without
+            # them an oversized video would just come in the other door.
+            limit = MEDIA_MAX_FILE_SIZES.get(media_type)
+            if limit and uploaded_file.size > limit:
+                return Response(
+                    {"file": [f"{media_type.title()} files must be {limit // (1024 * 1024)} MB or smaller."]},
+                    status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                )
+
+            # A video's (or audio's) length, so the bubble shows it before
+            # anything is downloaded. Bad values are dropped, not fatal.
+            duration_fields = {}
+            if media_type in ("video", "audio", "voice"):
+                try:
+                    seconds = float(request.data.get("duration_seconds"))
+                except (TypeError, ValueError):
+                    seconds = None
+                if seconds is not None and 0 <= seconds <= AUDIO_MAX_DURATION_SECONDS:
+                    duration_fields["attachment_duration_seconds"] = int(round(seconds))
+
             # Photos picked together keep their album (see chats/albums.py).
             album = album_fields(request.data)
 
@@ -1850,6 +1878,7 @@ class ChatAttachmentSendView(APIView):
                 attachment_size=uploaded_file.size,
                 attachment_thumbnail=thumbnail,
                 status="sent",
+                **duration_fields,
                 **album,
             )
 

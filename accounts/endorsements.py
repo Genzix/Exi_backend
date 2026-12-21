@@ -627,6 +627,64 @@ class BusinessEndorsementView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+#: Faces returned with a business's "people you know recommend this".
+KNOWN_RECOMMENDERS_SHOWN = 3
+
+
+def _public_endorsements(business):
+    """Endorsements of ``business`` that count as recommendations: unrated
+    or rated :data:`MIN_PUBLIC_RATING` and up. A 1–2★ review is private
+    feedback to the business, never social proof."""
+    return BusinessEndorsement.objects.filter(business=business, recommender__is_active=True).filter(
+        Q(rating=0) | Q(rating__gte=MIN_PUBLIC_RATING)
+    )
+
+
+def recommendation_count(business):
+    """How many people publicly recommend ``business``, from the rows
+    themselves rather than the denormalised counter, which can drift."""
+    return _public_endorsements(business).count()
+
+
+def known_recommenders_for(request, viewer, business):
+    """
+    "<N> you know recommend this" for ``viewer`` on ``business``'s card::
+
+        {"count": 9, "you_recommend": false,
+         "recommenders": [{"user_id", "name", "avatar_url"}, …]}
+
+    ``count`` and ``recommenders`` are the people the viewer knows (the same
+    mutual circle the home feed uses), never the viewer themselves; the
+    faces lead with the strongest ties and most recent recommendations.
+    Anonymous viewers, and the business looking at itself, get nothing.
+    """
+    if viewer is None or not getattr(viewer, "is_authenticated", False) or viewer.id == business.id:
+        return None
+    rows = {
+        e.recommender_id: e
+        for e in _public_endorsements(business).exclude(recommender=viewer).select_related("recommender")
+    }
+    you = BusinessEndorsement.objects.filter(recommender=viewer, business=business).exists()
+    if not rows:
+        return {"count": 0, "you_recommend": you, "recommenders": []}
+    people = known_people(viewer, keep=lambda ids: [i for i in ids if i in rows])
+    ranked = sorted(
+        (rows[uid] for uid in people if uid in rows),
+        key=lambda e: (people[e.recommender_id]["tie"], e.updated_at),
+        reverse=True,
+    )
+    shown = []
+    for e in ranked[:KNOWN_RECOMMENDERS_SHOWN]:
+        u = e.recommender
+        shown.append({
+            "user_id": u.id,
+            # The name the viewer saved them under reads most familiar.
+            "name": people[u.id]["saved_name"] or _display_name(u),
+            "avatar_url": _avatar(request, u),
+        })
+    return {"count": len(ranked), "you_recommend": you, "recommenders": shown}
+
+
 class MyEndorsementsView(APIView):
     """``GET /api/business/endorsements/mine/`` — what you recommend."""
 

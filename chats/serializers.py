@@ -17,6 +17,44 @@ MEDIA_MAX_FILE_SIZES = {
     'voice': 25 * 1024 * 1024,
 }
 
+# Containers phones actually record or keep in their galleries. Multipart
+# clients often label these `application/octet-stream` (and Python's own
+# table misses several), so the name is the reliable signal.
+_EXTENSION_MIME_TYPES = {
+    'mp4': 'video/mp4',
+    'm4v': 'video/x-m4v',
+    'mov': 'video/quicktime',
+    'qt': 'video/quicktime',
+    '3gp': 'video/3gpp',
+    '3g2': 'video/3gpp2',
+    'webm': 'video/webm',
+    'mkv': 'video/x-matroska',
+    'avi': 'video/x-msvideo',
+    'hevc': 'video/mp4',
+    'heic': 'image/heic',
+    'heif': 'image/heif',
+}
+
+_GENERIC_MIME_TYPES = ('', 'application/octet-stream', 'binary/octet-stream')
+
+
+def resolved_mime_type(uploaded_file):
+    """The upload's MIME type, falling back to its file name when the
+    client sent none or a generic one, so a video isn't filed as a
+    document just because the multipart part said `octet-stream`."""
+    import mimetypes
+
+    declared = (getattr(uploaded_file, 'content_type', '') or '').lower()
+    if declared not in _GENERIC_MIME_TYPES:
+        return declared
+    name = (getattr(uploaded_file, 'name', '') or '').lower()
+    ext = name.rsplit('.', 1)[-1] if '.' in name else ''
+    return (
+        _EXTENSION_MIME_TYPES.get(ext)
+        or mimetypes.guess_type(name)[0]
+        or declared
+    )
+
 class ParticipantUserSerializer(PrivacyMaskedProfileMixin, serializers.ModelSerializer):
     live_note = serializers.SerializerMethodField()
 
@@ -711,8 +749,8 @@ class AudioWaveformField(serializers.Field):
 
 
 class AudioDetailsMixin(serializers.Serializer):
-    """The optional length and waveform a voice note or audio file is sent
-    with. Ignored for every other kind of media."""
+    """The optional length (audio, voice notes, videos) and waveform (audio
+    and voice notes only) a file is sent with. Ignored for other media."""
 
     duration_seconds = serializers.FloatField(
         required=False, min_value=0, max_value=AUDIO_MAX_DURATION_SECONDS
@@ -721,16 +759,17 @@ class AudioDetailsMixin(serializers.Serializer):
 
     @staticmethod
     def audio_fields(validated_data, media_type):
-        """The Message fields to save for [media_type]: empty unless it is
-        audio or a voice note."""
-        if media_type not in ('audio', 'voice'):
+        """The Message fields to save for [media_type]: a length for audio,
+        voice notes and videos (so the bubble shows `0:42` before the file
+        is fetched), and a waveform for the first two."""
+        if media_type not in ('audio', 'voice', 'video'):
             return {}
         fields = {}
         duration = validated_data.get('duration_seconds')
         if duration is not None:
             fields['attachment_duration_seconds'] = int(round(duration))
         waveform = validated_data.get('waveform')
-        if waveform:
+        if waveform and media_type != 'video':
             fields['attachment_waveform'] = waveform
         return fields
 
@@ -808,7 +847,8 @@ class MediaMessageUploadSerializer(AudioDetailsMixin, serializers.Serializer):
     def validate(self, data):
         uploaded_file = data['file']
         media_type = data['media_type']
-        mime_type = (uploaded_file.content_type or '').lower()
+        mime_type = resolved_mime_type(uploaded_file)
+        data['mime_type'] = mime_type
 
         if uploaded_file.size > self.MAX_FILE_SIZES[media_type]:
             limit_mb = self.MAX_FILE_SIZES[media_type] // (1024 * 1024)
