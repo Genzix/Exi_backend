@@ -319,14 +319,23 @@ def card_media(request, user, prefs):
     Products are taken in the order the owner listed them, skipping ones
     marked unavailable, so the owner decides which one leads.
     """
-    for product in business_card.public_catalog(request, prefs):
-        if product.get("is_available") is False:
+    from .views import _serialize_product  # local: views imports this module
+    from . import image_thumbs
+
+    for raw in prefs.get("products") or []:
+        if not isinstance(raw, dict) or raw.get("is_available") is False:
             continue
+        if not (raw.get("image_path") or raw.get("image_url") or raw.get("images")):
+            continue
+        # Only the product that leads is signed and thumbnailed, not the
+        # whole catalogue for every card in the feed.
+        product = _serialize_product(request, raw)
         url = _absolute(request, product.get("image_url"))
         if url:
             return {
                 "kind": "product",
                 "url": url,
+                "thumb_url": _absolute(request, product.get("thumbnail_url")) or url,
                 "product_id": product.get("id"),
                 "product_name": (product.get("name") or "").strip(),
                 "price": str(product.get("price") or ""),
@@ -334,7 +343,9 @@ def card_media(request, user, prefs):
             }
     logo = business_card.logo_url(request, user, prefs, fallback_to_photo=False)
     if logo:
-        return {"kind": "logo", "url": logo}
+        logo_path = business_card.logo_path_of(prefs)
+        thumb = image_thumbs.thumb_url(request, logo_path) if logo_path else ""
+        return {"kind": "logo", "url": logo, "thumb_url": thumb or logo}
     return {"kind": "none", "url": None}
 
 

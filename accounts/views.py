@@ -8,6 +8,8 @@ from datetime import timedelta
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
+
+from . import image_thumbs as _image_thumbs
 from django.core.validators import validate_email as django_validate_email
 from django.db import models
 from django.db.models import Count, Q
@@ -4168,6 +4170,8 @@ def _save_product_image(user, upload):
     path = default_storage.save(
         f"business/products/{user.id}/{uuid.uuid4().hex}/{name}", upload
     )
+    # Lists draw this small: make the small copy now, from the upload in hand.
+    _image_thumbs.ensure_thumb(path, source=upload)
     return path
 
 
@@ -4202,19 +4206,25 @@ def _serialize_product(request, product):
         if not isinstance(img, dict):
             continue
         url = _product_image_url(request, img.get("path") or "") or img.get("url", "")
+        # A small copy for lists; the full picture stays for the viewer.
+        thumb = _image_thumbs.thumb_url(request, img.get("path")) if img.get("path") else ""
         gallery.append({
             "id": img.get("id"),
             "url": url,
+            "thumb_url": thumb or url,
             "is_cover": bool(img.get("id") == cover_id or img.get("is_cover")),
         })
 
-    cover_url = _product_image_url(request, product.get("image_path") or "") or product.get("image_url", "")
+    cover_path = product.get("image_path") or ""
+    cover_url = _product_image_url(request, cover_path) or product.get("image_url", "")
+    cover_thumb = (_image_thumbs.thumb_url(request, cover_path) if cover_path else "") or cover_url
     if not gallery and cover_url:
         legacy_id = cover_id or "cover"
-        gallery = [{"id": legacy_id, "url": cover_url, "is_cover": True}]
+        gallery = [{"id": legacy_id, "url": cover_url, "thumb_url": cover_thumb, "is_cover": True}]
         cover_id = legacy_id
 
     out["image_url"] = cover_url
+    out["thumbnail_url"] = cover_thumb
     out["cover_image_id"] = cover_id
     out["images"] = gallery
     out.pop("image_path", None)
@@ -4302,7 +4312,7 @@ class BusinessProductsView(APIView):
             except ValueError as exc:
                 for item in gallery:
                     try:
-                        default_storage.delete(item["path"])
+                        _image_thumbs.delete_with_thumb(item["path"])
                     except Exception:
                         pass
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -4376,7 +4386,7 @@ class BusinessProductDetailView(APIView):
                 product["image_url"] = ""  # stored path takes precedence
                 if old_path:
                     try:
-                        default_storage.delete(old_path)
+                        _image_thumbs.delete_with_thumb(old_path)
                     except Exception:
                         pass
             except ValueError as exc:
@@ -4402,7 +4412,7 @@ class BusinessProductDetailView(APIView):
         image_path = (product or {}).get("image_path") or ""
         if image_path:
             try:
-                default_storage.delete(image_path)
+                _image_thumbs.delete_with_thumb(image_path)
             except Exception:
                 pass
 
@@ -4457,7 +4467,7 @@ class BusinessProductImageView(APIView):
         except ValueError as exc:
             for item in new_entries:
                 try:
-                    default_storage.delete(item["path"])
+                    _image_thumbs.delete_with_thumb(item["path"])
                 except Exception:
                     pass
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -4466,7 +4476,7 @@ class BusinessProductImageView(APIView):
             for old_img in product.get("images") or []:
                 if old_img.get("path"):
                     try:
-                        default_storage.delete(old_img["path"])
+                        _image_thumbs.delete_with_thumb(old_img["path"])
                     except Exception:
                         pass
 
@@ -4505,7 +4515,7 @@ class BusinessProductImageView(APIView):
                 target["path"] = _save_product_image(request.user, upload)
                 if old_path:
                     try:
-                        default_storage.delete(old_path)
+                        _image_thumbs.delete_with_thumb(old_path)
                     except Exception:
                         pass
             except ValueError as exc:
@@ -4550,7 +4560,7 @@ class BusinessProductImageView(APIView):
                 return Response({"detail": "Image not found."}, status=status.HTTP_404_NOT_FOUND)
             if removed.get("path"):
                 try:
-                    default_storage.delete(removed["path"])
+                    _image_thumbs.delete_with_thumb(removed["path"])
                 except Exception:
                     pass
             product["images"] = remaining
@@ -4558,12 +4568,12 @@ class BusinessProductImageView(APIView):
             for img in images:
                 if img.get("path"):
                     try:
-                        default_storage.delete(img["path"])
+                        _image_thumbs.delete_with_thumb(img["path"])
                     except Exception:
                         pass
             if product.get("image_path"):
                 try:
-                    default_storage.delete(product["image_path"])
+                    _image_thumbs.delete_with_thumb(product["image_path"])
                 except Exception:
                     pass
             product["images"] = []
@@ -7880,18 +7890,13 @@ class BusinessDetailsStepView(APIView):
             old_logo = logo_path
             logo_path = saved_path
             logo_url = _build_media_url(request, saved_path)
+            _image_thumbs.ensure_thumb(saved_path, source=logo_file)
             # The replaced logo is no longer referenced anywhere.
             if old_logo and old_logo != saved_path:
-                try:
-                    default_storage.delete(old_logo)
-                except Exception:
-                    pass
+                _image_thumbs.delete_with_thumb(old_logo)
         elif _parse_bool(data.get("remove_logo"), default=False):
             if logo_path:
-                try:
-                    default_storage.delete(logo_path)
-                except Exception:
-                    pass
+                _image_thumbs.delete_with_thumb(logo_path)
             logo_path = ""
             logo_url = None
 

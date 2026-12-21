@@ -130,6 +130,12 @@ def is_verified(prefs):
 # ---------------------------------------------------------------------------
 
 
+def logo_path_of(prefs):
+    """Where the business logo is stored; "" when none was uploaded."""
+    prefs = prefs or {}
+    return prefs.get("logo_path") or ((prefs.get("onboarding") or {}).get("details") or {}).get("logo_path") or ""
+
+
 def logo_url(request, user, prefs, fallback_to_photo=True):
     """
     The business logo; the owner's photo when no logo was uploaded, unless
@@ -140,7 +146,7 @@ def logo_url(request, user, prefs, fallback_to_photo=True):
     from .views import _build_media_url  # local: views imports this module
 
     prefs = prefs or {}
-    path = prefs.get("logo_path") or ((prefs.get("onboarding") or {}).get("details") or {}).get("logo_path")
+    path = logo_path_of(prefs)
     if path:
         return _build_media_url(request, path)
     if not fallback_to_photo:
