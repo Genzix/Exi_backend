@@ -2,12 +2,23 @@ from django.urls import path
 # pyrefly: ignore[missing-import]
 
 from .exi_ai import (
+    ChatAIPermissionsView,
     ChatTextRetiredView,
+    ComingUpView,
+    DailyDigestView,
     ExiControlsView,
+    ExiDataDeleteView,
+    ExiSyncView,
     ExiTodayView,
     INoticedActionView,
     INoticedListView,
+    MeetingBriefView,
+    RelationshipCheckInView,
+    RelationshipContactsView,
+    RelationshipInsightsView,
     ReminderDispatchView,
+    SilentHelperView,
+    WaitingOnView,
 )
 
 from chats.status_replies import StatusReplyView
@@ -547,4 +558,16 @@ urlpatterns = [
     path("exi-ai/today/", ExiTodayView.as_view()),
     path("exi-ai/controls/", ExiControlsView.as_view()),
     path("exi-ai/reminders/dispatch/", ReminderDispatchView.as_view()),
+    path("exi-ai/chats/<str:chat_id>/permissions/", ChatAIPermissionsView.as_view()),
+    path("exi-ai/sync/", ExiSyncView.as_view()),
+    path("exi-ai/data/", ExiDataDeleteView.as_view()),
+    path("exi-ai/relationships/contacts/", RelationshipContactsView.as_view()),
+    path("exi-ai/relationships/insights/", RelationshipInsightsView.as_view()),
+    path("exi-ai/relationships/check-in/", RelationshipCheckInView.as_view()),
+    path("exi-ai/silent-helper/", SilentHelperView.as_view()),
+    path("exi-ai/silent-helper/events/", SilentHelperView.as_view()),
+    path("exi-ai/coming-up/", ComingUpView.as_view()),
+    path("exi-ai/daily-digest/", DailyDigestView.as_view()),
+    path("exi-ai/waiting-on/", WaitingOnView.as_view()),
+    path("exi-ai/meeting-brief/", MeetingBriefView.as_view()),
 ]
