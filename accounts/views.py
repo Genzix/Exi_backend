@@ -4197,6 +4197,18 @@ def _sync_product_cover(product):
     product["images"] = images
 
 
+PRODUCT_UNIT_MAX = 20
+
+
+def _product_unit(raw):
+    """What a product's price is for, as the owner typed it ("kg", "per
+    litre", "cft"): one line, without a leading "per" or "/", which the app
+    adds. Empty when it's a price for the item."""
+    unit = " ".join(str(raw or "").split())
+    unit = re.sub(r"^(per\s+|/\s*)", "", unit, flags=re.IGNORECASE)
+    return unit[:PRODUCT_UNIT_MAX]
+
+
 def _serialize_product(request, product):
     """Return the product dict with resolved cover `image_url`, `cover_image_id`, and `images` gallery."""
     out = dict(product)
@@ -4325,6 +4337,8 @@ class BusinessProductsView(APIView):
             "category": (request.data.get("category") or "")[:50],
             "price": str(request.data.get("price") or "")[:50],
             "currency": (request.data.get("currency") or "INR")[:10],
+            # What the price is for: "kg", "litre", "cft", "permit"…
+            "unit": _product_unit(request.data.get("unit")),
             "image_path": image_path,
             "image_url": image_url,
             "images": gallery,
@@ -4375,6 +4389,8 @@ class BusinessProductDetailView(APIView):
         for field, maxlen in field_limits.items():
             if field in request.data:
                 product[field] = str(request.data[field] or "")[:maxlen]
+        if "unit" in request.data:
+            product["unit"] = _product_unit(request.data.get("unit"))
         if "is_available" in request.data:
             product["is_available"] = bool(request.data["is_available"])
 

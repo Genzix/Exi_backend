@@ -90,7 +90,8 @@ class CommunityTests(APITestCase):
         self.assertTrue(offer["is_urgent"])
         self.assertFalse(offer["is_mine"])
         self.assertEqual(offer["creator_name"], "Asker")
-        self.assertEqual(offer["distance_km"], 1.1)
+        # To the kilometre: the exact distance waits for the address.
+        self.assertEqual(offer["distance_km"], 1.0)
         self.assertEqual(len(offer["photo_urls"]), 2)
         # Nobody learns exactly where the person is.
         self.assertNotIn("position", offer)
@@ -569,3 +570,144 @@ class CommunityTests(APITestCase):
         url = f"{GIVE}{raffle['id']}/"
         self.help.post(f"{url}enter/")
         self.assertEqual(self.ask.post(f"{url}draw/").data["winners"], [self.helper.id])
+
+
+def befriend(a, b):
+    """[a] and [b] save each other's numbers: friends both ways."""
+    from accounts.user_preferences import get_section_preferences, update_section_preferences
+
+    for me, them in ((a, b), (b, a)):
+        prefs = get_section_preferences(me.id, "contacts") or {}
+        prefs.setdefault("contact_list", []).append({
+            "first_name": them.display_name,
+            "phone_number": them.phone,
+            "matched_user_id": them.id,
+            "addition_method": "phone",
+        })
+        update_section_preferences(me.id, "contacts", prefs)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class HelpAudienceReachAddressTests(APITestCase):
+    """Who sees a request, how far it reaches, and the address kept private
+    until the person who asked shares it."""
+
+    # The boards' fixtures, without running their tests a second time.
+    setUp = CommunityTests.setUp
+    person = CommunityTests.person
+    request_help = CommunityTests.request_help
+
+    def board(self, client, **params):
+        res = client.get(HELP, {"board": "true", **params})
+        self.assertEqual(res.status_code, 200, res.data)
+        return res.data["offers"]
+
+    def test_friends_only_reaches_friends(self):
+        befriend(self.asker, self.helper)
+        oid = self.request_help(audience="friends")["id"]
+        self.assertEqual([o["id"] for o in self.board(self.help, **NEAR)], [oid])
+        self.assertEqual(self.board(self.look, **NEAR), [])
+        self.assertEqual(self.look.get(f"{HELP}{oid}/", NEAR).status_code, 404)
+        res = self.look.post(f"{HELP}{oid}/respond/", NEAR, format="json")
+        self.assertEqual(res.status_code, 404)
+        self.assertEqual(self.board(self.ask)[0]["audience"], "friends")
+
+    def test_friends_of_friends_reach_one_step_further(self):
+        befriend(self.asker, self.helper)
+        befriend(self.helper, self.other)
+        _, stranger = self.person("Stranger", "+919876500009")
+        self.request_help(audience="friends_of_friends")
+        self.assertEqual(len(self.board(self.help, **NEAR)), 1)
+        self.assertEqual(len(self.board(self.look, **NEAR)), 1)
+        self.assertEqual(self.board(stranger, **NEAR), [])
+
+    def test_an_unknown_audience_is_everyone(self):
+        self.assertEqual(self.request_help(audience="aliens")["audience"], "everyone")
+        self.assertEqual(len(self.board(self.look, **NEAR)), 1)
+
+    def test_a_reach_keeps_it_to_people_that_close(self):
+        oid = self.request_help(reach_km="1")["id"]
+        self.assertEqual(self.board(self.help, **NEAR), [])  # 1.1 km away
+        self.assertEqual(len(self.board(self.help, **HERE)), 1)
+        # Where they are isn't known: the poster asked to keep it close.
+        self.assertEqual(self.board(self.help), [])
+        self.assertEqual(len(self.board(self.ask)), 1)
+        # Once they've offered, they keep seeing it wherever they go.
+        self.help.post(f"{HELP}{oid}/respond/", HERE, format="json")
+        self.assertEqual(len(self.board(self.help, lat=20, lng=79)), 1)
+        self.assertEqual(self.request_help(reach_km="5000")["reach_km"], community.MAX_REACH_KM)
+        self.assertIsNone(self.request_help(reach_km="")["reach_km"])
+
+    def test_the_address_waits_for_the_poster_to_share_it(self):
+        address = "Flat 4B, Lake View Apartments\n12th Cross, Near Gandhi Park, " + "x" * 300
+        oid = self.request_help(address=address, location="Near Gandhi Park")["id"]
+        url = f"{HELP}{oid}/"
+        mine = self.ask.get(url).data
+        self.assertEqual(mine["address"], address[: community.MAX_ADDRESS])
+        self.assertEqual(mine["address_state"], "shared")
+
+        seen = self.board(self.help, **NEAR)[0]
+        self.assertEqual((seen["address"], seen["address_state"]), ("", "locked"))
+        self.assertEqual(seen["location"], "Near Gandhi Park")
+        self.assertNotIn("Lake View", str(seen))
+        self.assertNotIn("address_shared_with", seen)
+        # Strangers get the distance to the kilometre, not to the door.
+        self.assertEqual(seen["distance_km"], 1.0)
+
+        ask_for_it = {"action": "request"}
+        res = self.help.post(f"{url}address/", ask_for_it, format="json")
+        self.assertEqual(res.status_code, 400)  # offer to help first
+        self.help.post(f"{url}respond/", NEAR, format="json")
+        res = self.help.post(f"{url}address/", ask_for_it, format="json")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["address_state"], "requested")
+        self.assertEqual(res.data["address"], "")
+        self.assertTrue(Notification.objects.filter(
+            recipient=self.asker, data__type="offer_help_address_request",
+        ).exists())
+
+        owner = self.ask.get(url).data
+        self.assertEqual(owner["address_request_count"], 1)
+        self.assertTrue(owner["helpers"][0]["wants_address"])
+        self.assertFalse(owner["helpers"][0]["address_shared"])
+
+        # Only the poster decides, and only for someone who offered.
+        share = {"action": "share", "user_id": self.helper.id}
+        self.assertEqual(self.help.post(f"{url}address/", share, format="json").status_code, 403)
+        res = self.ask.post(f"{url}address/", {**share, "user_id": self.other.id}, format="json")
+        self.assertEqual(res.status_code, 404)
+        res = self.ask.post(f"{url}address/", share, format="json")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertTrue(res.data["helpers"][0]["address_shared"])
+
+        shared = self.help.get(url, NEAR).data
+        self.assertEqual((shared["address_state"], shared["address"]), ("shared", mine["address"]))
+        self.assertEqual(shared["distance_km"], 1.1)
+        self.assertNotIn("Lake View", str(self.look.get(url, NEAR).data))
+
+        self.ask.post(f"{url}address/", {"action": "revoke", "user_id": self.helper.id}, format="json")
+        self.assertEqual(self.help.get(url, NEAR).data["address_state"], "locked")
+
+    def test_a_new_address_has_to_be_shared_again(self):
+        oid = self.request_help(address="Old house")["id"]
+        url = f"{HELP}{oid}/"
+        self.help.post(f"{url}respond/", NEAR, format="json")
+        self.ask.post(f"{url}address/", {"action": "share", "user_id": self.helper.id}, format="json")
+        self.assertEqual(self.help.get(url).data["address"], "Old house")
+        self.ask.patch(url, {"address": "New house"}, format="json")
+        self.assertEqual(self.help.get(url).data["address_state"], "locked")
+
+    def test_backing_out_or_being_declined_drops_the_address(self):
+        oid = self.request_help(address="Home")["id"]
+        url = f"{HELP}{oid}/"
+        self.help.post(f"{url}respond/", NEAR, format="json")
+        self.ask.post(f"{url}address/", {"action": "share", "user_id": self.helper.id}, format="json")
+        self.ask.post(f"{url}responders/{self.helper.id}/", {"action": "decline"}, format="json")
+        self.assertNotIn(self.helper.id, community.get_help_offer(oid)["address_shared_with"])
+
+    def test_no_address_no_asking(self):
+        oid = self.request_help()["id"]
+        self.help.post(f"{HELP}{oid}/respond/", NEAR, format="json")
+        res = self.help.post(f"{HELP}{oid}/address/", {"action": "request"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.board(self.help, **NEAR)[0]["address_state"], "none")
