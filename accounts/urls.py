@@ -1,13 +1,6 @@
 from django.urls import path
 # pyrefly: ignore[missing-import]
 
-from .exi_help import (
-    OfferHelpAddressAccessView,
-    OfferHelpDetailView,
-    OfferHelpListCreateView,
-    OfferHelpResponderView,
-    OfferHelpRespondView,
-)
 from .exi_ai import (
     ChatAIPermissionsView,
     ChatTextRetiredView,
@@ -209,7 +202,10 @@ from .views import (
     VaultDocumentDetailView,
     VaultDocumentShareView,
     VaultHistoryView,
-
+    OfferHelpListCreateView,
+    OfferHelpDetailView,
+    OfferHelpRespondView,
+    OfferHelpResponderView,
     GiveawayListCreateView,
     GiveawayDetailView,
     GiveawayEnterView,
@@ -539,7 +535,6 @@ urlpatterns = [
     path("community/offer-help/", OfferHelpListCreateView.as_view()),
     path("community/offer-help/<str:offer_id>/", OfferHelpDetailView.as_view()),
     path("community/offer-help/<str:offer_id>/respond/", OfferHelpRespondView.as_view()),
-    path("community/offer-help/<str:offer_id>/address-access/", OfferHelpAddressAccessView.as_view()),
     path(
         "community/offer-help/<str:offer_id>/responders/<int:user_id>/",
         OfferHelpResponderView.as_view(),

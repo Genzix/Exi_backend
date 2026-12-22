@@ -8,6 +8,8 @@ from datetime import timedelta
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
+
+from . import image_thumbs as _image_thumbs
 from django.core.validators import validate_email as django_validate_email
 from django.db import models
 from django.db.models import Count, Q
@@ -27,6 +29,7 @@ from .utils import (
     register_or_update_device,
     throttle_request,
 )
+from .presence import mark_offline
 from .sessions import (
     close_ended_sockets,
     current_device,
@@ -189,7 +192,7 @@ class LogoutView(APIView):
         mine = UserDevice.objects.filter(user=user)
         if request.data.get('all_devices') or request.data.get('revoke_all'):
             user.revoke_all_sessions()
-            user.set_offline()
+            mark_offline(user.id)
             end_sessions(mine)
         elif device is not None:
             end_sessions(mine.filter(pk=device.pk))
@@ -4168,6 +4171,8 @@ def _save_product_image(user, upload):
     path = default_storage.save(
         f"business/products/{user.id}/{uuid.uuid4().hex}/{name}", upload
     )
+    # Lists draw this small: make the small copy now, from the upload in hand.
+    _image_thumbs.ensure_thumb(path, source=upload)
     return path
 
 
@@ -4202,19 +4207,25 @@ def _serialize_product(request, product):
         if not isinstance(img, dict):
             continue
         url = _product_image_url(request, img.get("path") or "") or img.get("url", "")
+        # A small copy for lists; the full picture stays for the viewer.
+        thumb = _image_thumbs.thumb_url(request, img.get("path")) if img.get("path") else ""
         gallery.append({
             "id": img.get("id"),
             "url": url,
+            "thumb_url": thumb or url,
             "is_cover": bool(img.get("id") == cover_id or img.get("is_cover")),
         })
 
-    cover_url = _product_image_url(request, product.get("image_path") or "") or product.get("image_url", "")
+    cover_path = product.get("image_path") or ""
+    cover_url = _product_image_url(request, cover_path) or product.get("image_url", "")
+    cover_thumb = (_image_thumbs.thumb_url(request, cover_path) if cover_path else "") or cover_url
     if not gallery and cover_url:
         legacy_id = cover_id or "cover"
-        gallery = [{"id": legacy_id, "url": cover_url, "is_cover": True}]
+        gallery = [{"id": legacy_id, "url": cover_url, "thumb_url": cover_thumb, "is_cover": True}]
         cover_id = legacy_id
 
     out["image_url"] = cover_url
+    out["thumbnail_url"] = cover_thumb
     out["cover_image_id"] = cover_id
     out["images"] = gallery
     out.pop("image_path", None)
@@ -4302,7 +4313,7 @@ class BusinessProductsView(APIView):
             except ValueError as exc:
                 for item in gallery:
                     try:
-                        default_storage.delete(item["path"])
+                        _image_thumbs.delete_with_thumb(item["path"])
                     except Exception:
                         pass
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -4376,7 +4387,7 @@ class BusinessProductDetailView(APIView):
                 product["image_url"] = ""  # stored path takes precedence
                 if old_path:
                     try:
-                        default_storage.delete(old_path)
+                        _image_thumbs.delete_with_thumb(old_path)
                     except Exception:
                         pass
             except ValueError as exc:
@@ -4402,7 +4413,7 @@ class BusinessProductDetailView(APIView):
         image_path = (product or {}).get("image_path") or ""
         if image_path:
             try:
-                default_storage.delete(image_path)
+                _image_thumbs.delete_with_thumb(image_path)
             except Exception:
                 pass
 
@@ -4457,7 +4468,7 @@ class BusinessProductImageView(APIView):
         except ValueError as exc:
             for item in new_entries:
                 try:
-                    default_storage.delete(item["path"])
+                    _image_thumbs.delete_with_thumb(item["path"])
                 except Exception:
                     pass
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -4466,7 +4477,7 @@ class BusinessProductImageView(APIView):
             for old_img in product.get("images") or []:
                 if old_img.get("path"):
                     try:
-                        default_storage.delete(old_img["path"])
+                        _image_thumbs.delete_with_thumb(old_img["path"])
                     except Exception:
                         pass
 
@@ -4505,7 +4516,7 @@ class BusinessProductImageView(APIView):
                 target["path"] = _save_product_image(request.user, upload)
                 if old_path:
                     try:
-                        default_storage.delete(old_path)
+                        _image_thumbs.delete_with_thumb(old_path)
                     except Exception:
                         pass
             except ValueError as exc:
@@ -4550,7 +4561,7 @@ class BusinessProductImageView(APIView):
                 return Response({"detail": "Image not found."}, status=status.HTTP_404_NOT_FOUND)
             if removed.get("path"):
                 try:
-                    default_storage.delete(removed["path"])
+                    _image_thumbs.delete_with_thumb(removed["path"])
                 except Exception:
                     pass
             product["images"] = remaining
@@ -4558,12 +4569,12 @@ class BusinessProductImageView(APIView):
             for img in images:
                 if img.get("path"):
                     try:
-                        default_storage.delete(img["path"])
+                        _image_thumbs.delete_with_thumb(img["path"])
                     except Exception:
                         pass
             if product.get("image_path"):
                 try:
-                    default_storage.delete(product["image_path"])
+                    _image_thumbs.delete_with_thumb(product["image_path"])
                 except Exception:
                     pass
             product["images"] = []
@@ -4784,8 +4795,6 @@ class BusinessRecommendView(APIView):
             "recommendations_enabled": bool(biz_prefs.get("recommendations_enabled", True)),
             "recommendation_topics": list(biz_prefs.get("recommendation_topics") or []),
             "visibility_duration_days": biz_prefs.get("visibility_duration_days"),
-            "duration_hours": biz_prefs.get("duration_hours"),
-            "duration_options_hours": [3, 6, 24],
             "recommendation_count": len(active_endorsements) if active_endorsements else biz_prefs.get("recommendation_count", 0),
             "endorsements": active_endorsements,
         })
@@ -4803,16 +4812,6 @@ class BusinessRecommendView(APIView):
             if not isinstance(topics, list):
                 return Response({"detail": "recommendation_topics must be a list."}, status=status.HTTP_400_BAD_REQUEST)
             biz_prefs["recommendation_topics"] = [str(t).strip() for t in topics if str(t).strip()]
-        if "visibility_duration_hours" in request.data or "duration_hours" in request.data:
-            hrs = request.data.get("duration_hours", request.data.get("visibility_duration_hours"))
-            if hrs is not None:
-                try:
-                    hrs = int(hrs)
-                    if hrs <= 0:
-                        raise ValueError()
-                except (TypeError, ValueError):
-                    return Response({"detail": "duration_hours must be a positive integer (e.g. 3, 6, 24) or null."}, status=status.HTTP_400_BAD_REQUEST)
-            biz_prefs["duration_hours"] = hrs
         if "visibility_duration_days" in request.data:
             days = request.data.get("visibility_duration_days")
             if days is not None:
@@ -4892,14 +4891,12 @@ class BusinessRecommendView(APIView):
             )
 
         note = (request.data.get("personal_message") or request.data.get("note") or "").strip()
-        duration_hours = request.data.get("duration_hours") or biz_prefs.get("duration_hours")
         duration_days = biz_prefs.get("visibility_duration_days")
-        if duration_hours:
-            expires_at = (timezone.now() + timedelta(hours=int(duration_hours))).isoformat()
-        elif duration_days:
-            expires_at = (timezone.now() + timedelta(days=int(duration_days))).isoformat()
-        else:
-            expires_at = None
+        expires_at = (
+            (timezone.now() + timedelta(days=int(duration_days))).isoformat()
+            if duration_days
+            else None
+        )
 
         # Step 6: Increment business recommendation counter AND save the endorsement
         endorsement_record = {
@@ -4954,7 +4951,7 @@ class BusinessRecommendView(APIView):
             "recommended_by_name": getattr(request.user, "display_name", None) or request.user.username,
             "recommended_at": timezone.now().isoformat(),
             "can_view_catalog": len(biz_prefs.get("products", [])) > 0,
-            "products_preview": biz_prefs.get("products", [])[:3],
+            "products_preview": business_card.public_catalog(request, biz_prefs, limit=3),
         }
 
         delivered_chats = []
@@ -5110,7 +5107,11 @@ class PublicBusinessProfileView(APIView):
         categories = biz_prefs.get("categories", ["General"])
         opening_status = _calculate_opening_status(business_card.working_hours_of(biz_prefs))
         endorsements = biz_prefs.get("endorsements", [])
-        rec_count = biz_prefs.get("recommendation_count", len(endorsements))
+        from .endorsements import known_recommenders_for, recommendation_count
+
+        rec_count = recommendation_count(biz_user)
+        viewer = request.user if request.user and request.user.is_authenticated else None
+        known_recommenders = known_recommenders_for(request, viewer, biz_user)
         review_count = biz_prefs.get("review_count", 0)
         rating = biz_prefs.get("rating", 4.9)
         verified = business_card.is_verified(biz_prefs)
@@ -5148,10 +5149,11 @@ class PublicBusinessProfileView(APIView):
             "rating": rating,
             "review_count": review_count,
             "recommendation_count": rec_count,
+            "known_recommenders": known_recommenders,
             "social_proof": social_proof,
             "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
             "social_links": biz_prefs.get("social_links", {}),
-            "catalog": biz_prefs.get("products", []),
+            "catalog": business_card.public_catalog(request, biz_prefs),
             "offers": biz_prefs.get("offers", []),
             "share_url": share_url,
             "actions": {
@@ -5851,6 +5853,13 @@ def _resolve_matched_user_for_contact(contact_obj):
     return None
 
 
+def _contact_is_saved(contact_obj):
+    method = contact_obj.get("addition_method") or (
+        "phone" if contact_obj.get("phone_number") else "exi_id"
+    )
+    return method == "phone" or bool(contact_obj.get("saved"))
+
+
 def _enrich_contact_entry(request, owner_user, contact_obj):
     matched_user = _resolve_matched_user_for_contact(contact_obj)
     phone = contact_obj.get("phone_number", "")
@@ -5866,6 +5875,9 @@ def _enrich_contact_entry(request, owner_user, contact_obj):
         "phone_number": phone,
         "exi_id": exi_id,
         "addition_method": addition_method,
+        # A number is always saved; an exi-ID connection only once the owner
+        # chose "Save to contacts" or named them.
+        "is_saved": _contact_is_saved(contact_obj),
         "permissions": perms,
         "is_registered": bool(matched_user),
         "created_at": contact_obj.get("created_at"),
@@ -5891,7 +5903,14 @@ def _upsert_user_contact(
     matched_user=None,
     addition_method="phone",
     raw_permissions=None,
+    save=False,
 ):
+    """Adds or updates one of [owner_user]'s contacts.
+
+    [save]: the owner chose to save this exi-ID connection under a name
+    (a phone contact is always saved). Without it, connecting by exi ID
+    again never renames a contact the owner already saved.
+    """
     from chats.chat_permissions import sync_contact_permissions_to_direct_chat
 
     prefs = get_section_preferences(owner_user.id, "contacts") or {}
@@ -5926,6 +5945,12 @@ def _upsert_user_contact(
             or "Contact"
         )
 
+    # Reaching a saved number by exi ID doesn't make them exi-ID-only.
+    if existing and addition_method == "exi_id" and (
+        existing.get("addition_method") or ("phone" if existing.get("phone_number") else "exi_id")
+    ) == "phone":
+        addition_method = "phone"
+
     perms = _resolve_contact_permissions(
         addition_method,
         raw_permissions=raw_permissions,
@@ -5933,10 +5958,15 @@ def _upsert_user_contact(
     )
 
     if existing:
-        if resolved_first:
+        # An explicit save (or a number) names them; a plain exi-ID connect
+        # keeps the name the owner gave.
+        rename = addition_method == "phone" and phone_number or save or not _contact_is_saved(existing)
+        if rename and resolved_first:
             existing["first_name"] = resolved_first
-        if last_name is not None:
+        if rename and last_name is not None:
             existing["last_name"] = last_name
+        if save:
+            existing["saved"] = True
         if addition_method == "phone" and phone_number:
             existing["phone_number"] = phone_number
         elif "phone_number" not in existing:
@@ -5958,6 +5988,7 @@ def _upsert_user_contact(
             "exi_id": matched_user.exi_id if matched_user else "",
             "matched_user_id": matched_user.id if matched_user else None,
             "addition_method": addition_method,
+            "saved": addition_method == "phone" or bool(save),
             "permissions": perms,
             "created_at": now_iso,
             "updated_at": now_iso,
@@ -6058,6 +6089,9 @@ class ContactsView(APIView):
             matched_user=matched_user,
             addition_method=addition_method,
             raw_permissions=request.data,
+            # "Save to contacts" on an exi-ID connection: `{"exi_id",
+            # "first_name", "save": true}`.
+            save=str(request.data.get("save", "")).lower() in ("true", "1"),
         )
 
         response_data = _enrich_contact_entry(request, request.user, contact_obj)
@@ -6091,6 +6125,7 @@ class ContactDetailView(APIView):
         if not c:
             return Response({"detail": "Contact not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        previous_user = None
         if "first_name" in request.data:
             val = (request.data["first_name"] or "").strip()
             if not val:
@@ -6100,10 +6135,26 @@ class ContactDetailView(APIView):
         if "last_name" in request.data:
             c["last_name"] = (request.data["last_name"] or "").strip()
 
+        # Naming an exi-ID connection saves it to contacts.
+        if "first_name" in request.data or "last_name" in request.data:
+            c["saved"] = True
+
         if "phone_number" in request.data:
             phone_val = (request.data["phone_number"] or "").strip()
             if not phone_val and c.get("addition_method", "phone") == "phone" and not c.get("exi_id"):
                 return Response({"detail": "Phone number cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
+            number_changed = normalize_phone(phone_val) != normalize_phone(c.get("phone_number") or "")
+            if number_changed and c.get("addition_method") == "phone":
+                # A different number is a different person: drop the old match.
+                previous_user = _resolve_matched_user_for_contact(c)
+                new_user = _find_user_by_phone(phone_val) if phone_val else None
+                if new_user and new_user.id == request.user.id:
+                    return Response(
+                        {"detail": "Cannot add yourself as a contact."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                c["matched_user_id"] = new_user.id if new_user else None
+                c["exi_id"] = new_user.exi_id if new_user else ""
             c["phone_number"] = phone_val
 
         addition_method = c.get("addition_method") or ("phone" if c.get("phone_number") else "exi_id")
@@ -6117,6 +6168,9 @@ class ContactDetailView(APIView):
         self._save_contacts(request.user.id, contacts)
 
         matched_user = _resolve_matched_user_for_contact(c)
+        if previous_user and (not matched_user or matched_user.id != previous_user.id):
+            from chats.chat_permissions import refresh_direct_chat_connection_state
+            refresh_direct_chat_connection_state(request.user, previous_user)
         if matched_user:
             from chats.chat_permissions import sync_contact_permissions_to_direct_chat
             sync_contact_permissions_to_direct_chat(
@@ -6262,7 +6316,8 @@ class UserQRCodeView(APIView):
         return Response({
             "exi_id": user.exi_id,
             "username": user.username,
-            "handle": f"@{user.username}" if user.username else f"@{user.exi_id}",
+            "chosen_exi_id": user.chosen_exi_id,
+            "handle": user.public_handle,
             "display_name": (
                 identity["name"] if as_business
                 else user.display_name or user.full_name or user.username
@@ -6444,7 +6499,7 @@ class UserQRCodeView(APIView):
                     ],
                 },
                 "working_hours": business_card.working_hours_of(biz_prefs) if card["show_hours"] else {},
-                "catalog": biz_prefs.get("products", []),
+                "catalog": business_card.public_catalog(request, biz_prefs),
                 "share_url": share_url,
             }
 
@@ -7841,18 +7896,13 @@ class BusinessDetailsStepView(APIView):
             old_logo = logo_path
             logo_path = saved_path
             logo_url = _build_media_url(request, saved_path)
+            _image_thumbs.ensure_thumb(saved_path, source=logo_file)
             # The replaced logo is no longer referenced anywhere.
             if old_logo and old_logo != saved_path:
-                try:
-                    default_storage.delete(old_logo)
-                except Exception:
-                    pass
+                _image_thumbs.delete_with_thumb(old_logo)
         elif _parse_bool(data.get("remove_logo"), default=False):
             if logo_path:
-                try:
-                    default_storage.delete(logo_path)
-                except Exception:
-                    pass
+                _image_thumbs.delete_with_thumb(logo_path)
             logo_path = ""
             logo_url = None
 
@@ -8933,49 +8983,113 @@ class GoogleDriveDisconnectView(APIView):
 # COMMUNITY: OFFER HELP & GIVEAWAYS
 # ============================================================
 
+def _community_viewer(request):
+    """The caller, with their position from ``lat``/``lng`` in the query or
+    body, for the distances in the answer."""
+    from .community import Viewer, parse_position
+
+    position = parse_position(request.query_params) or parse_position(request.data)
+    return Viewer(request.user, request, position)
+
+
+def _community_photos(request):
+    """Every file sent, in the order of their field names (photo_1, photo_2…)."""
+    return [f for key in sorted(request.FILES) for f in request.FILES.getlist(key)]
+
+
+class _MessageToPoster:
+    """What someone answering a post wrote, sent to its poster in a chat
+    tagged with the post (see chats/community_posts.py)."""
+
+    def __init__(self, request, kind):
+        self.request = request
+        self.kind = kind
+        self.text = str(request.data.get("message") or "").strip()[:500]
+        self.message = None
+        self.error = None
+
+    def send(self, post):
+        """True once it is in the chat. An older app sends no words."""
+        from chats.community_posts import KIND_HELP, send_about_post
+
+        if not self.text:
+            return False
+        owner_id = post["creator_id" if self.kind == KIND_HELP else "host_id"]
+        owner = User.objects.filter(id=owner_id, is_active=True).first()
+        if owner is None:
+            self.error = "This person is no longer on exi."
+            return False
+        self.message, self.error = send_about_post(
+            self.request, owner, post, self.kind, self.text,
+            client_id=self.request.data.get("client_id") or "",
+        )
+        return self.message is not None
+
+    @property
+    def answer(self):
+        """``chat_id`` to open, or ``chat_error`` saying why there is none."""
+        return {
+            "chat_id": str(self.message.conversation_id) if self.message else None,
+            "chat_error": self.error,
+        }
+
+
 class OfferHelpListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        from .community import list_help_offers
+        from .community import BoardFilters, list_help_offers, present_help_offer
 
         mine = request.query_params.get("mine", "false").lower() == "true"
-        offers = list_help_offers(
+        viewer = _community_viewer(request)
+        offers, has_more = list_help_offers(
             request.user,
-            category=request.query_params.get("category"),
+            filters=BoardFilters(request.query_params, viewer.position),
             city=request.query_params.get("city"),
             q=request.query_params.get("q"),
             mine=mine,
+            board=request.query_params.get("board", "false").lower() == "true",
         )
-        return Response({"count": len(offers), "offers": offers})
+        viewer.load(o.get("creator_id") for o in offers)
+        return Response({
+            "count": len(offers),
+            "has_more": has_more,
+            "offers": [present_help_offer(o, viewer) for o in offers],
+        })
 
     def post(self, request):
-        from .community import create_help_offer
+        from .community import create_help_offer, present_help_offer
 
-        rec, err = create_help_offer(request.user, request.data)
+        rec, err = create_help_offer(request.user, request.data, _community_photos(request))
         if err:
             return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(rec, status=status.HTTP_201_CREATED)
+        return Response(present_help_offer(rec, _community_viewer(request)), status=status.HTTP_201_CREATED)
 
 
 class OfferHelpDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, offer_id):
-        from .community import get_help_offer
+        from .community import _blocked, get_help_offer, help_offer_helpers, present_help_offer
 
         rec = get_help_offer(offer_id)
-        if not rec:
+        if not rec or _blocked(request.user, rec.get("creator_id")):
             return Response({"detail": "Offer not found."}, status=status.HTTP_404_NOT_FOUND)
-        return Response(rec)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_help_offer(rec, viewer),
+            "helpers": help_offer_helpers(rec, viewer),
+        })
 
     def patch(self, request, offer_id):
-        from .community import update_help_offer
+        from .community import present_help_offer, update_help_offer
 
-        rec, err, code = update_help_offer(offer_id, request.user, request.data)
+        rec, err, code = update_help_offer(
+            offer_id, request.user, request.data, _community_photos(request)
+        )
         if err:
             return Response({"detail": err}, status=code)
-        return Response(rec)
+        return Response(present_help_offer(rec, _community_viewer(request)))
 
     def delete(self, request, offer_id):
         from .community import delete_help_offer
@@ -8987,54 +9101,114 @@ class OfferHelpDetailView(APIView):
 
 
 class OfferHelpRespondView(APIView):
+    """POST {"message", "client_id", "lat", "lng"} offers to help and starts
+    the chat about it; DELETE takes the offer back."""
+
     permission_classes = [permissions.IsAuthenticated]
 
-    def post(self, request, offer_id):
-        from .community import respond_help_offer
+    def delete(self, request, offer_id):
+        from .community import present_help_offer, withdraw_help_response
 
-        rec, err, code = respond_help_offer(offer_id, request.user, request.data.get("message", ""))
+        rec, err, code = withdraw_help_response(offer_id, request.user)
         if err:
             return Response({"detail": err}, status=code)
-        return Response(rec)
+        return Response(present_help_offer(rec, _community_viewer(request)))
+
+    def post(self, request, offer_id):
+        from .community import parse_position, present_help_offer, respond_help_offer
+
+        chat = _MessageToPoster(request, "help")
+        rec, err, code = respond_help_offer(
+            offer_id,
+            request.user,
+            chat.text,
+            position=parse_position(request.data),
+            deliver=chat.send,
+        )
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response({
+            **present_help_offer(rec, _community_viewer(request)), **chat.answer,
+        })
+
+
+class OfferHelpResponderView(APIView):
+    """POST {"action": "accept" | "decline"} — the person who asked answers
+    someone who offered to help. Answers with the remaining ``helpers``."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, offer_id, user_id):
+        from .community import decide_help_responder, help_offer_helpers, present_help_offer
+
+        action = str(request.data.get("action") or "").strip().lower()
+        rec, err, code = decide_help_responder(offer_id, request.user, user_id, action)
+        if err:
+            return Response({"detail": err}, status=code)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_help_offer(rec, viewer),
+            "helpers": help_offer_helpers(rec, viewer),
+        })
 
 
 class GiveawayListCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        from .community import list_giveaways
+        from .community import BoardFilters, list_giveaways, present_giveaway
 
         mine = request.query_params.get("mine", "false").lower() == "true"
-        items = list_giveaways(
+        viewer = _community_viewer(request)
+        items, has_more = list_giveaways(
             request.user,
-            status_filter=request.query_params.get("status"),
+            filters=BoardFilters(request.query_params, viewer.position),
             mine=mine,
             chat_id=request.query_params.get("chat_id"),
+            kind=request.query_params.get("kind"),
         )
-        return Response({"count": len(items), "giveaways": items})
+        viewer.load(i.get("host_id") for i in items)
+        return Response({
+            "count": len(items),
+            "has_more": has_more,
+            "giveaways": [present_giveaway(i, viewer) for i in items],
+        })
 
     def post(self, request):
-        from .community import create_giveaway
+        from .community import create_giveaway, present_giveaway
 
-        rec, err = create_giveaway(request.user, request.data)
+        rec, err = create_giveaway(request.user, request.data, _community_photos(request))
         if err:
             return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(rec, status=status.HTTP_201_CREATED)
+        return Response(present_giveaway(rec, _community_viewer(request)), status=status.HTTP_201_CREATED)
 
 
 class GiveawayDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, giveaway_id):
-        from .community import get_giveaway
+        from .community import _blocked, get_giveaway, giveaway_requesters, present_giveaway
 
         rec = get_giveaway(giveaway_id)
-        if not rec:
+        if not rec or _blocked(request.user, rec.get("host_id")):
             return Response({"detail": "Giveaway not found."}, status=status.HTTP_404_NOT_FOUND)
-        data = dict(rec)
-        data["entry_count"] = len(rec.get("participants") or [])
-        data["has_entered"] = request.user.id in (rec.get("participants") or [])
-        return Response(data)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_giveaway(rec, viewer),
+            "requesters": giveaway_requesters(rec, viewer),
+        })
+
+    def patch(self, request, giveaway_id):
+        """The owner edits an item, or hands it over with
+        {"status": "given" | "active"}."""
+        from .community import present_giveaway, update_giveaway
+
+        rec, err, code = update_giveaway(
+            giveaway_id, request.user, request.data, _community_photos(request)
+        )
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(present_giveaway(rec, _community_viewer(request)))
 
     def delete(self, request, giveaway_id):
         from .community import delete_giveaway
@@ -9045,16 +9219,76 @@ class GiveawayDetailView(APIView):
         return Response({"detail": msg}, status=status.HTTP_200_OK)
 
 
-class GiveawayEnterView(APIView):
+class GiveawayRequesterView(APIView):
+    """POST {"action": "accept" | "decline"} — the owner of an item answers
+    someone who asked for it. Answers with the remaining ``requesters``."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, giveaway_id, user_id):
+        from .community import decide_giveaway_requester, giveaway_requesters, present_giveaway
+
+        action = str(request.data.get("action") or "").strip().lower()
+        rec, err, code = decide_giveaway_requester(giveaway_id, request.user, user_id, action)
+        if err:
+            return Response({"detail": err}, status=code)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_giveaway(rec, viewer),
+            "requesters": giveaway_requesters(rec, viewer),
+        })
+
+
+class GiveawayAskView(APIView):
+    """POST {"message", "client_id"} — a question about an item, sent to its
+    owner in a chat, without asking for the item."""
+
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, giveaway_id):
-        from .community import enter_giveaway
+        from .community import giveaway_to_ask_about
 
-        rec, err, code = enter_giveaway(giveaway_id, request.user)
+        rec, err, code = giveaway_to_ask_about(giveaway_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        chat = _MessageToPoster(request, "giveaway")
+        if not chat.text:
+            return Response({"detail": "Write a message first."}, status=status.HTTP_400_BAD_REQUEST)
+        if not chat.send(rec):
+            return Response({"detail": chat.error}, status=status.HTTP_403_FORBIDDEN)
+        return Response(chat.answer)
+
+
+class GiveawayEnterView(APIView):
+    """POST {"message", "client_id", "lat", "lng"} asks for an item and starts
+    the chat about it (or enters a raffle); DELETE takes the request back."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request, giveaway_id):
+        from .community import present_giveaway, withdraw_giveaway_request
+
+        rec, err, code = withdraw_giveaway_request(giveaway_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(present_giveaway(rec, _community_viewer(request)))
+
+    def post(self, request, giveaway_id):
+        from .community import enter_giveaway, parse_position, present_giveaway
+
+        chat = _MessageToPoster(request, "giveaway")
+        rec, err, code = enter_giveaway(
+            giveaway_id,
+            request.user,
+            chat.text,
+            position=parse_position(request.data),
+            deliver=chat.send,
+        )
         if err:
             return Response({"detail": err}, status=code)
         return Response({
+            **present_giveaway(rec, _community_viewer(request)),
+            **chat.answer,
             "detail": "Entered giveaway.",
             "giveaway_id": giveaway_id,
             "entry_count": len(rec.get("participants") or []),
@@ -9066,9 +9300,9 @@ class GiveawayDrawView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, giveaway_id):
-        from .community import draw_giveaway_winners
+        from .community import draw_giveaway_winners, present_giveaway
 
         rec, err, code = draw_giveaway_winners(giveaway_id, request.user)
         if err:
             return Response({"detail": err}, status=code)
-        return Response(rec)
+        return Response(present_giveaway(rec, _community_viewer(request)))
