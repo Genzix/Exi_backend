@@ -4795,6 +4795,8 @@ class BusinessRecommendView(APIView):
             "recommendations_enabled": bool(biz_prefs.get("recommendations_enabled", True)),
             "recommendation_topics": list(biz_prefs.get("recommendation_topics") or []),
             "visibility_duration_days": biz_prefs.get("visibility_duration_days"),
+            "duration_hours": biz_prefs.get("duration_hours"),
+            "duration_options_hours": [3, 6, 24],
             "recommendation_count": len(active_endorsements) if active_endorsements else biz_prefs.get("recommendation_count", 0),
             "endorsements": active_endorsements,
         })
@@ -4812,6 +4814,16 @@ class BusinessRecommendView(APIView):
             if not isinstance(topics, list):
                 return Response({"detail": "recommendation_topics must be a list."}, status=status.HTTP_400_BAD_REQUEST)
             biz_prefs["recommendation_topics"] = [str(t).strip() for t in topics if str(t).strip()]
+        if "visibility_duration_hours" in request.data or "duration_hours" in request.data:
+            hrs = request.data.get("duration_hours", request.data.get("visibility_duration_hours"))
+            if hrs is not None:
+                try:
+                    hrs = int(hrs)
+                    if hrs <= 0:
+                        raise ValueError()
+                except (TypeError, ValueError):
+                    return Response({"detail": "duration_hours must be a positive integer (e.g. 3, 6, 24) or null."}, status=status.HTTP_400_BAD_REQUEST)
+            biz_prefs["duration_hours"] = hrs
         if "visibility_duration_days" in request.data:
             days = request.data.get("visibility_duration_days")
             if days is not None:
@@ -4891,12 +4903,14 @@ class BusinessRecommendView(APIView):
             )
 
         note = (request.data.get("personal_message") or request.data.get("note") or "").strip()
+        duration_hours = request.data.get("duration_hours") or biz_prefs.get("duration_hours")
         duration_days = biz_prefs.get("visibility_duration_days")
-        expires_at = (
-            (timezone.now() + timedelta(days=int(duration_days))).isoformat()
-            if duration_days
-            else None
-        )
+        if duration_hours:
+            expires_at = (timezone.now() + timedelta(hours=int(duration_hours))).isoformat()
+        elif duration_days:
+            expires_at = (timezone.now() + timedelta(days=int(duration_days))).isoformat()
+        else:
+            expires_at = None
 
         # Step 6: Increment business recommendation counter AND save the endorsement
         endorsement_record = {
@@ -9070,12 +9084,18 @@ class OfferHelpDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, offer_id):
-        from .community import _blocked, get_help_offer, help_offer_helpers, present_help_offer
+        from .community import (
+            _blocked, can_see_request, get_help_offer, help_offer_helpers, present_help_offer,
+        )
 
         rec = get_help_offer(offer_id)
-        if not rec or _blocked(request.user, rec.get("creator_id")):
-            return Response({"detail": "Offer not found."}, status=status.HTTP_404_NOT_FOUND)
         viewer = _community_viewer(request)
+        if (
+            not rec
+            or _blocked(request.user, rec.get("creator_id"))
+            or not can_see_request(rec, request.user, viewer.position)
+        ):
+            return Response({"detail": "Offer not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response({
             **present_help_offer(rec, viewer),
             "helpers": help_offer_helpers(rec, viewer),
@@ -9143,6 +9163,32 @@ class OfferHelpResponderView(APIView):
 
         action = str(request.data.get("action") or "").strip().lower()
         rec, err, code = decide_help_responder(offer_id, request.user, user_id, action)
+        if err:
+            return Response({"detail": err}, status=code)
+        viewer = _community_viewer(request)
+        return Response({
+            **present_help_offer(rec, viewer),
+            "helpers": help_offer_helpers(rec, viewer),
+        })
+
+
+class OfferHelpAddressView(APIView):
+    """POST — the private address on a help request.
+
+    Someone who offered to help: ``{"action": "request"}``.
+    The person who asked: ``{"action": "share" | "decline" | "revoke",
+    "user_id": <helper>}``. Answers with the request and its ``helpers``.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, offer_id):
+        from .community import help_address_access, help_offer_helpers, present_help_offer
+
+        action = str(request.data.get("action") or "").strip().lower()
+        rec, err, code = help_address_access(
+            offer_id, request.user, action, request.data.get("user_id"),
+        )
         if err:
             return Response({"detail": err}, status=code)
         viewer = _community_viewer(request)

@@ -27,6 +27,15 @@ HELP_CATEGORIES = (
 MAX_CATEGORY_LABEL = 30
 HELP_URGENCIES = ("flexible", "today", "soon", "now")
 HELP_STATUSES = ("open", "in_progress", "completed", "cancelled")
+# Who may see a request: the poster's friends (people they know both ways,
+# see endorsements.known_people), friends of those friends, or anyone on exi.
+HELP_AUDIENCES = ("friends", "friends_of_friends", "everyone")
+# How far from the poster a request reaches, in km. None: any distance.
+MAX_REACH_KM = 100
+# The full address is private and free text: long enough for any real one.
+MAX_ADDRESS = 1000
+# What strangers see of how far a request is, until it's theirs to know.
+COARSE_KM = 1.0
 GIVEAWAY_ELIGIBILITY = ("everyone", "contacts", "group")
 # "raffle" is a prize draw; "item" is one thing a neighbour hands on for free
 # (the app's Give Away board).
@@ -473,6 +482,9 @@ def _answer_cards(rec, rows, accepted_id, viewer, owner):
             # Phone numbers are proven by OTP at sign-up.
             "is_verified": bool(person.phone),
             "completed_helps": completed.get(uid, 0),
+            # Help requests only: where the poster's address stands with them.
+            "address_shared": uid in (rec.get("address_shared_with") or []),
+            "wants_address": uid in (rec.get("address_requests") or []),
             "mutual_contacts": mutual,
             "unresolved_reports": Report.objects.filter(
                 reported_user_id=uid, status="pending"
@@ -485,24 +497,137 @@ def _answer_cards(rec, rows, accepted_id, viewer, owner):
 # Offer Help
 # ---------------------------------------------------------------------------
 
+def _audience(data, default="everyone"):
+    value = str(data.get("audience") or "").strip().lower()
+    return value if value in HELP_AUDIENCES else default
+
+
+def _reach_km(value):
+    """A poster's reach in km, or None for any distance. Unreadable, zero or
+    negative is "any distance"; past MAX_REACH_KM is MAX_REACH_KM."""
+    try:
+        km = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(km) or km <= 0:
+        return None
+    return min(round(km, 1), float(MAX_REACH_KM))
+
+
+def _address(data):
+    """The private address as typed: line breaks kept, nothing else odd."""
+    text = str(data.get("address") or "").replace("\r\n", "\n").strip()
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    return "\n".join(line for line in lines if line)[:MAX_ADDRESS]
+
+
+class Circle:
+    """Who [user] knows, worked out once per request to the board: their
+    friends (known both ways) and, on demand, each poster's."""
+
+    def __init__(self, user):
+        self.user = user
+        self._friends = {}
+
+    def friends(self, user_id):
+        if user_id not in self._friends:
+            from django.contrib.auth import get_user_model
+
+            from .endorsements import known_people
+
+            person = (
+                self.user if user_id == self.user.id
+                else get_user_model().objects.filter(id=user_id, is_active=True).first()
+            )
+            self._friends[user_id] = set(known_people(person)) if person else set()
+        return self._friends[user_id]
+
+    def reaches(self, owner_id, audience):
+        """Whether a post by [owner_id] for [audience] reaches this user."""
+        me = self.user.id
+        if owner_id == me or audience not in ("friends", "friends_of_friends"):
+            return True
+        theirs = self.friends(owner_id)
+        if me in theirs:
+            return True
+        return audience == "friends_of_friends" and bool(theirs & self.friends(me))
+
+
+def _involved(rec, user_id):
+    """The poster, or someone who offered and wasn't turned down: they keep
+    seeing the request whatever its audience and reach."""
+    if rec.get("creator_id") == user_id:
+        return True
+    row = _row_of(rec.get("responders") or [], user_id)
+    return row is not None and row.get("status") != "declined"
+
+
+def can_see_request(rec, user, position=None, circle=None):
+    """Whether [user], at [position], may see request [rec]: it is for people
+    like them and, when the poster set a reach, they are within it. A reach
+    can't be checked without both positions; then it is left out, the way a
+    poster who limited it would want."""
+    if _involved(rec, user.id):
+        return True
+    circle = circle or Circle(user)
+    if not circle.reaches(rec.get("creator_id"), rec.get("audience") or "everyone"):
+        return False
+    reach = rec.get("reach_km")
+    if reach is None:
+        return True
+    km = distance_km(position, rec.get("position"))
+    if km is None:
+        return rec.get("position") is None
+    return km <= reach
+
+
+def _address_state(rec, user_id):
+    """For someone other than the poster: ``none`` (no address on it),
+    ``locked``, ``requested`` or ``shared``."""
+    if not rec.get("address"):
+        return "none"
+    if user_id in (rec.get("address_shared_with") or []):
+        return "shared"
+    if user_id in (rec.get("address_requests") or []):
+        return "requested"
+    return "locked"
+
+
+def _coarse(km):
+    """A distance to the nearest COARSE_KM (never 0), so a precise one can't
+    be used to find someone's door from a few places around it."""
+    if km is None:
+        return None
+    return max(COARSE_KM, round(km / COARSE_KM) * COARSE_KM)
+
+
 def present_help_offer(rec, viewer):
     """[rec] as [viewer] may see it."""
     me = viewer.user.id
     mine = rec.get("creator_id") == me
     responders = rec.get("responders") or []
     who = viewer.person(rec.get("creator_id"), rec.get("creator_name", ""))
-    out = {k: v for k, v in rec.items() if k not in ("position", "photos")}
+    private = ("position", "photos", "address", "address_shared_with", "address_requests")
+    out = {k: v for k, v in rec.items() if k not in private}
     # What someone wrote when offering is between them and the poster.
     out["responders"] = [
         {k: v for k, v in r.items() if k != "position"}
         for r in responders if mine or r.get("user_id") == me
     ]
     my_offer = _answer_state(_row_of(responders, me), rec.get("accepted_helper_id"))
+    address = _address_state(rec, me) if not mine else ("shared" if rec.get("address") else "none")
+    km = viewer.distance_to(rec)
     out.update(
+        audience=rec.get("audience") or "everyone",
+        reach_km=rec.get("reach_km"),
+        # The poster's own, or what they chose to share with this person.
+        address=rec.get("address", "") if address == "shared" else "",
+        address_state=address,
+        address_request_count=len(rec.get("address_requests") or []) if mine else 0,
+        distance_km=km if mine or address == "shared" else _coarse(km),
         creator_name=who["name"],
         creator_avatar_url=who["avatar_url"],
         photo_urls=viewer.photos(rec),
-        distance_km=viewer.distance_to(rec),
         urgency=rec.get("urgency"),
         is_urgent=rec.get("urgency") == "now",
         is_mine=mine,
@@ -546,6 +671,8 @@ def decide_help_responder(offer_id, user, responder_id, action):
         if row is None:
             return None, "This person hasn't offered to help.", 404
         after = _decide(rec.get("responders") or [], row, before, action)
+        if action == "decline":
+            _forget_address(rec, row["user_id"])
         rec["accepted_helper_id"] = after
         if after != before:
             rec["status"] = "in_progress" if after else "open"
@@ -617,7 +744,13 @@ def create_help_offer(user, data, photos=()):
         "category": category,
         "category_label": category_label(data, category),
         "city": str(data.get("city") or "").strip()[:100],
+        # The area everyone sees ("Near Gandhi Park"); the address is private.
         "location": str(data.get("location") or "").strip()[:255],
+        "address": _address(data),
+        "address_shared_with": [],
+        "address_requests": [],
+        "audience": _audience(data),
+        "reach_km": _reach_km(data.get("reach_km")),
         "position": parse_position(data),
         "urgency": urgency,
         "photos": paths,
@@ -635,7 +768,7 @@ def get_help_offer(offer_id):
     return _read_json(os.path.join(OFFER_HELP_DIR, f"{offer_id}.json"))
 
 
-def list_help_offers(user, *, filters=None, city=None, q=None, mine=False, board=False):
+def list_help_offers(user, *, filters=None, city=None, q=None, mine=False, board=False, position=None):
     """``(offers, has_more)``, newest first. With [board], only what belongs on
     the app's board: open requests, plus the ones the user asked or is helping
     with, until closed. A board stops at BOARD_LIMIT, counted after [filters],
@@ -648,9 +781,14 @@ def list_help_offers(user, *, filters=None, city=None, q=None, mine=False, board
             or (i.get("status") == "in_progress"
                 and user.id in (i.get("creator_id"), i.get("accepted_helper_id")))
         ]
+    if position is None and filters is not None:
+        position = filters.position
+    circle = Circle(user)
     out = []
     for item in items:
         if mine and item.get("creator_id") != user.id:
+            continue
+        if not can_see_request(item, user, position, circle):
             continue
         if filters and not filters.allow_request(item, user):
             continue
@@ -706,6 +844,17 @@ def update_help_offer(offer_id, user, data, photos=()):
             rec["city"] = str(data["city"] or "").strip()[:100]
         if "location" in data:
             rec["location"] = str(data["location"] or "").strip()[:255]
+        if "address" in data:
+            address = _address(data)
+            if address != rec.get("address"):
+                # A new address isn't what anyone was given: ask again.
+                rec["address_shared_with"] = []
+                rec["address_requests"] = []
+            rec["address"] = address
+        if "audience" in data:
+            rec["audience"] = _audience(data, rec.get("audience") or "everyone")
+        if "reach_km" in data:
+            rec["reach_km"] = _reach_km(data.get("reach_km"))
         if new_status in HELP_STATUSES:
             rec["status"] = new_status
         if "helped_by" in data:
@@ -750,6 +899,10 @@ def respond_help_offer(offer_id, user, message="", position=None, deliver=None):
     """[user] offers to help. [deliver], given the request, sends what they
     wrote into the chat with the person who asked; true when it got there."""
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
+    # Who knows whom reads the database: settle it before taking the lock.
+    rec = _read_json(path)
+    if not rec or not can_see_request(rec, user, position):
+        return None, "Offer not found.", 404
     with _locked(OFFER_HELP_DIR):
         rec = _read_json(path)
         if not rec or _blocked(user, rec.get("creator_id")):
@@ -795,6 +948,7 @@ def withdraw_help_response(offer_id, user):
         if rec.get("status") not in ("open", "in_progress"):
             return None, "This request is already closed.", 400
         rec["responders"].remove(row)
+        _forget_address(rec, user.id)
         was_accepted = rec.get("accepted_helper_id") == user.id
         if was_accepted:
             rec["accepted_helper_id"] = None
@@ -810,6 +964,87 @@ def withdraw_help_response(offer_id, user):
             {"type": "offer_help_withdrawn", "offer_id": offer_id},
         )
     return rec, None, 200
+
+
+def _forget_address(rec, user_id):
+    for key in ("address_shared_with", "address_requests"):
+        ids = rec.get(key) or []
+        if user_id in ids:
+            rec[key] = [i for i in ids if i != user_id]
+
+
+ADDRESS_ACTIONS = ("request", "share", "revoke", "decline")
+
+
+def help_address_access(offer_id, user, action, target_id=None):
+    """The address on a request stays with the poster until they share it.
+
+    Someone who offered to help asks for it (``request``). The poster
+    ``share``s it with one of them (asked or not), ``decline``s an ask, or
+    ``revoke``s it again. Returns ``(record, error, status)``.
+    """
+    path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
+    if action not in ADDRESS_ACTIONS:
+        return None, f"action must be one of: {', '.join(ADDRESS_ACTIONS)}.", 400
+    with _locked(OFFER_HELP_DIR):
+        rec = _read_json(path)
+        if not rec or _blocked(user, rec.get("creator_id")):
+            return None, "Offer not found.", 404
+        if rec.get("status") not in ("open", "in_progress"):
+            return None, "This request is already closed.", 400
+        if not rec.get("address"):
+            return None, "There's no address on this request.", 400
+        shared = rec.setdefault("address_shared_with", [])
+        asks = rec.setdefault("address_requests", [])
+        owner = rec.get("creator_id") == user.id
+
+        if action == "request":
+            if owner:
+                return None, "It's your own address.", 400
+            if not _involved(rec, user.id):
+                return None, "Offer to help first, then ask for the address.", 400
+            asked = user.id not in shared and user.id not in asks
+            if asked:
+                asks.append(user.id)
+            notify_id = rec["creator_id"] if asked else None
+        else:
+            if not owner:
+                return None, "Only the person who asked can do this.", 403
+            row = _row_of(_standing(rec.get("responders") or []), target_id)
+            if row is None:
+                return None, "This person hasn't offered to help.", 404
+            uid = row["user_id"]
+            notify_id = None
+            if action == "share":
+                if uid not in shared:
+                    shared.append(uid)
+                    notify_id = uid
+                _forget_from(asks, uid)
+            else:
+                _forget_address(rec, uid)
+        rec["updated_at"] = timezone.now().isoformat()
+        _write_json(path, rec)
+
+    if notify_id and action == "request":
+        _notify(
+            notify_id, user,
+            "Someone asked for your address",
+            f"{_name(user)} asked for the address on '{rec['title']}'. Only you can share it.",
+            {"type": "offer_help_address_request", "offer_id": offer_id},
+        )
+    elif notify_id:
+        _notify(
+            notify_id, user,
+            "Address shared with you",
+            f"{_name(user)} shared the address for '{rec['title']}'.",
+            {"type": "offer_help_address_shared", "offer_id": offer_id},
+        )
+    return rec, None, 200
+
+
+def _forget_from(ids, user_id):
+    while user_id in ids:
+        ids.remove(user_id)
 
 
 # ---------------------------------------------------------------------------

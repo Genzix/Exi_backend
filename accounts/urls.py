@@ -206,6 +206,7 @@ from .views import (
     OfferHelpDetailView,
     OfferHelpRespondView,
     OfferHelpResponderView,
+    OfferHelpAddressView,
     GiveawayListCreateView,
     GiveawayDetailView,
     GiveawayEnterView,
@@ -535,6 +536,7 @@ urlpatterns = [
     path("community/offer-help/", OfferHelpListCreateView.as_view()),
     path("community/offer-help/<str:offer_id>/", OfferHelpDetailView.as_view()),
     path("community/offer-help/<str:offer_id>/respond/", OfferHelpRespondView.as_view()),
+    path("community/offer-help/<str:offer_id>/address/", OfferHelpAddressView.as_view()),
     path(
         "community/offer-help/<str:offer_id>/responders/<int:user_id>/",
         OfferHelpResponderView.as_view(),

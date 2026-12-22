@@ -80,6 +80,10 @@ User = get_user_model()
 MAX_TAGS = 3
 MAX_TAG_LENGTH = 40
 MAX_NOTE_LENGTH = 140
+# How long a recommendation shows on friends' home feeds, in hours: the
+# recommender picks one. A day when they don't say (older apps).
+FEED_DURATIONS_HOURS = (3, 6, 24)
+DEFAULT_FEED_HOURS = 24
 #: Ratings from 1 up to (not including) this are private feedback, not a
 #: recommendation; the app enforces the same line before posting anywhere.
 MIN_PUBLIC_RATING = 3
@@ -390,6 +394,26 @@ def _bump_count(business_id, delta):
     update_section_preferences(business_id, "business", prefs)
 
 
+def _clean_duration(raw):
+    """``duration_hours`` as sent: one of FEED_DURATIONS_HOURS, or None when
+    it wasn't. Anything else is refused with ValueError."""
+    if raw in (None, ""):
+        return None
+    try:
+        hours = int(raw)
+    except (TypeError, ValueError):
+        hours = None
+    if hours not in FEED_DURATIONS_HOURS:
+        choices = ", ".join(str(h) for h in FEED_DURATIONS_HOURS)
+        raise ValueError(f"duration_hours must be one of {choices}.")
+    return hours
+
+
+def _on_feed(now):
+    """Recommendations still on friends' feeds at [now]."""
+    return Q(feed_until__isnull=True) | Q(feed_until__gt=now)
+
+
 def serialize_endorsement(request, e, prefs=None):
     biz = e.business
     prefs = prefs if prefs is not None else (get_section_preferences(biz.id, "business") or {})
@@ -401,6 +425,9 @@ def serialize_endorsement(request, e, prefs=None):
         "rating": e.rating,
         "tags": list(e.tags or []),
         "note": e.note,
+        "duration_hours": e.duration_hours,
+        "feed_until": e.feed_until.isoformat() if e.feed_until else None,
+        "duration_options_hours": list(FEED_DURATIONS_HOURS),
         "created_at": e.created_at.isoformat(),
         "updated_at": e.updated_at.isoformat(),
     }
@@ -579,28 +606,39 @@ class BusinessEndorsementView(APIView):
         try:
             rating = _clean_rating(data.get("rating"))
             tags = _clean_tags(data.get("tags"))
+            hours = _clean_duration(data.get("duration_hours"))
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         note = str(data.get("note") or "").strip()[:MAX_NOTE_LENGTH]
 
-        before = (
+        existing = (
             BusinessEndorsement.objects.filter(recommender=request.user, business=biz)
-            .values_list("rating", "tags", "note")
+            .values_list("rating", "tags", "note", "duration_hours")
             .first()
         )
+        before = existing[:3] if existing else None
+        # Not said: the one picked before, else a day.
+        if hours is None:
+            hours = (existing[3] if existing else None) or DEFAULT_FEED_HOURS
+        fields = {"rating": rating, "tags": tags, "note": note, "duration_hours": hours}
+        # News goes back on the feed for its full window; re-saving the
+        # same thing leaves the clock alone.
+        if before != (rating, tags, note) or (existing and existing[3] != hours):
+            fields["feed_until"] = timezone.now() + timedelta(hours=hours)
         created = False
         try:
             with transaction.atomic():
                 e, created = BusinessEndorsement.objects.update_or_create(
                     recommender=request.user,
                     business=biz,
-                    defaults={"rating": rating, "tags": tags, "note": note},
+                    defaults=fields,
                 )
         except IntegrityError:
             # Two devices recommending at once: the other one won, so update it.
             e = BusinessEndorsement.objects.get(recommender=request.user, business=biz)
-            e.rating, e.tags, e.note = rating, tags, note
-            e.save(update_fields=["rating", "tags", "note", "updated_at"])
+            for key, value in fields.items():
+                setattr(e, key, value)
+            e.save(update_fields=[*fields, "updated_at"])
         if created:
             _bump_count(biz.id, +1)
         # Only news is news: re-saving the same review tells nobody.
@@ -721,6 +759,7 @@ def build_friend_feed(request, viewer, limit=FEED_DEFAULT_LIMIT):
     since = now - timedelta(days=FEED_WINDOW_DAYS)
     live = (
         BusinessEndorsement.objects.filter(
+            _on_feed(now),
             updated_at__gte=since,
             business__is_active=True,
             business__is_business=True,
@@ -799,6 +838,7 @@ def build_friend_feed(request, viewer, limit=FEED_DEFAULT_LIMIT):
                 "tags": list(e.tags or []),
                 "note": e.note,
                 "recommended_at": e.updated_at.isoformat(),
+                "feed_until": e.feed_until.isoformat() if e.feed_until else None,
             })
 
         conv = conv_with.get(biz.id)

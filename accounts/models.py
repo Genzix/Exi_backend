@@ -349,6 +349,11 @@ class BusinessEndorsement(models.Model):
     rating = models.PositiveSmallIntegerField(default=0)
     tags = models.JSONField(default=list, blank=True)
     note = models.CharField(max_length=140, blank=True)
+    # How long it shows on friends' home feeds (3, 6 or 24 hours), and the
+    # moment it stops. It still counts for the business afterwards. Null on
+    # recommendations from before there was a choice: they age out as before.
+    duration_hours = models.PositiveSmallIntegerField(null=True, blank=True)
+    feed_until = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
