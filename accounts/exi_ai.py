@@ -481,3 +481,294 @@ class MeetingBriefView(APIView):
             if e.get("status", "active") == "active" and e.get("category") in ("appointment", "meeting", "work")
         ]
         return Response({"count": len(meetings), "briefs": meetings[:10]})
+
+
+# ===========================================================================
+# Phase 2: Life Areas & Inside-Chat Assistants
+# ===========================================================================
+
+def _add_phase2_item(user_id, bucket, payload):
+    import uuid
+    prefs = _get_prefs(user_id)
+    phase2 = prefs.setdefault("phase2", {})
+    items = phase2.setdefault(bucket, [])
+    now_iso = timezone.now().isoformat()
+    record = {
+        "id": f"p2-{uuid.uuid4().hex[:10]}",
+        "bucket": bucket,
+        "status": "active",
+        "created_at": now_iso,
+        **payload,
+    }
+    items.insert(0, record)
+    phase2[bucket] = items[:200]
+    if payload.get("due_at"):
+        sh = prefs.setdefault("silent_helper_events", [])
+        sh.insert(0, {
+            "id": record["id"],
+            "title": payload.get("title") or payload.get("name") or bucket,
+            "category": bucket,
+            "due_at": payload["due_at"],
+            "status": "active",
+            "created_at": now_iso,
+        })
+        prefs["silent_helper_events"] = sh[:200]
+    _save_prefs(user_id, prefs)
+    return record
+
+
+class Phase2HealthView(APIView):
+    """GET / POST /api/exi-ai/phase2/health/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        items = (prefs.get("phase2") or {}).get("health") or []
+        return Response({"count": len(items), "items": items})
+
+    def post(self, request):
+        title = (request.data.get("title") or request.data.get("medicine_name") or "").strip()
+        if not title:
+            return Response({"detail": "title is required."}, status=status.HTTP_400_BAD_REQUEST)
+        rec = _add_phase2_item(request.user.id, "health", {
+            "title": title,
+            "kind": (request.data.get("kind") or "medicine_refill").strip(),
+            "due_at": request.data.get("due_at"),
+            "notes": (request.data.get("notes") or "").strip(),
+        })
+        return Response({"saved": True, "item": rec}, status=status.HTTP_201_CREATED)
+
+
+class Phase2SmartVaultView(APIView):
+    """GET / POST /api/exi-ai/phase2/vault/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        items = (prefs.get("phase2") or {}).get("vault") or []
+        return Response({"count": len(items), "items": items})
+
+    def post(self, request):
+        title = (request.data.get("title") or "").strip()
+        if not title:
+            return Response({"detail": "title is required."}, status=status.HTTP_400_BAD_REQUEST)
+        rec = _add_phase2_item(request.user.id, "vault", {
+            "title": title,
+            "kind": (request.data.get("kind") or "warranty").strip(),
+            "due_at": request.data.get("due_at"),
+            "document_ref": request.data.get("document_ref"),
+        })
+        return Response({"saved": True, "item": rec}, status=status.HTTP_201_CREATED)
+
+
+class Phase2MoneyDocsView(APIView):
+    """GET / POST /api/exi-ai/phase2/money-docs/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        items = (prefs.get("phase2") or {}).get("money_docs") or []
+        return Response({"count": len(items), "items": items})
+
+    def post(self, request):
+        title = (request.data.get("title") or "").strip()
+        if not title:
+            return Response({"detail": "title is required."}, status=status.HTTP_400_BAD_REQUEST)
+        rec = _add_phase2_item(request.user.id, "money_docs", {
+            "title": title,
+            "kind": (request.data.get("kind") or "bill").strip(),
+            "amount": request.data.get("amount"),
+            "due_at": request.data.get("due_at"),
+        })
+        return Response({"saved": True, "item": rec}, status=status.HTTP_201_CREATED)
+
+
+class Phase2WorkCalendarView(APIView):
+    """GET / POST /api/exi-ai/phase2/work-calendar/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        items = (prefs.get("phase2") or {}).get("work_calendar") or []
+        return Response({"count": len(items), "items": items})
+
+    def post(self, request):
+        title = (request.data.get("title") or "").strip()
+        if not title:
+            return Response({"detail": "title is required."}, status=status.HTTP_400_BAD_REQUEST)
+        rec = _add_phase2_item(request.user.id, "work_calendar", {
+            "title": title,
+            "kind": (request.data.get("kind") or "follow_up").strip(),
+            "due_at": request.data.get("due_at"),
+            "calendar_synced": bool(request.data.get("calendar_synced", False)),
+        })
+        return Response({"saved": True, "item": rec}, status=status.HTTP_201_CREATED)
+
+
+class Phase2CelebrationsView(APIView):
+    """GET / POST /api/exi-ai/phase2/celebrations/ (Gift Assistant + Celebration Planner)"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        items = (prefs.get("phase2") or {}).get("celebrations") or []
+        return Response({"count": len(items), "items": items})
+
+    def post(self, request):
+        title = (request.data.get("title") or request.data.get("occasion") or "").strip()
+        if not title:
+            return Response({"detail": "title or occasion is required."}, status=status.HTTP_400_BAD_REQUEST)
+        rec = _add_phase2_item(request.user.id, "celebrations", {
+            "title": title,
+            "person": (request.data.get("person") or "").strip() or None,
+            "gift_ideas": list(request.data.get("gift_ideas") or []),
+            "budget": request.data.get("budget"),
+            "due_at": request.data.get("due_at"),
+        })
+        return Response({"saved": True, "item": rec}, status=status.HTTP_201_CREATED)
+
+
+class Phase2KnowledgeCardsView(APIView):
+    """POST /api/exi-ai/phase2/knowledge-cards/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        topic = (request.data.get("topic") or "").strip().lower()
+        cards = {
+            "passport": {"title": "Passport Renewal", "summary": "Check validity (6+ months required for most international travel).", "source": "Official Travel Guidelines"},
+            "visa": {"title": "Visa Information", "summary": "Verify entry requirements and processing timelines before booking.", "source": "Official Immigration Portal"},
+            "insurance": {"title": "Insurance Policy", "summary": "Keep policy number and renewal date in Smart Vault for quick claims.", "source": "EXI Smart Vault"},
+            "medicine": {"title": "Medicine Information", "summary": "General information only; always follow your doctor's prescribed dosage.", "source": "General Health Reference"},
+            "government": {"title": "Government Services", "summary": "Keep DigiLocker / official IDs up to date before appointments.", "source": "Official Citizen Services"},
+        }
+        card = cards.get(topic)
+        if not card:
+            return Response({"found": False})
+        return Response({"found": True, "card": card})
+
+
+# ===========================================================================
+# Phase 3: Family Space, Caregiver Mode, Family Safety, Coach, ABHA & Weekly
+# ===========================================================================
+
+class Phase3FamilySpaceView(APIView):
+    """GET / POST /api/exi-ai/phase3/family-space/ (Shared calendar, lists, tasks, shared promises)"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        items = (prefs.get("phase3") or {}).get("family_space") or []
+        return Response({"count": len(items), "items": items})
+
+    def post(self, request):
+        import uuid
+        title = (request.data.get("title") or "").strip()
+        if not title:
+            return Response({"detail": "title is required."}, status=status.HTTP_400_BAD_REQUEST)
+        prefs = _get_prefs(request.user.id)
+        p3 = prefs.setdefault("phase3", {})
+        items = p3.setdefault("family_space", [])
+        rec = {
+            "id": f"fam-{uuid.uuid4().hex[:10]}",
+            "title": title,
+            "kind": (request.data.get("kind") or "shared_promise").strip(),
+            "member_ids": list(request.data.get("member_ids") or []),
+            "due_at": request.data.get("due_at"),
+            "status": "active",
+            "created_at": timezone.now().isoformat(),
+        }
+        items.insert(0, rec)
+        p3["family_space"] = items[:200]
+        _save_prefs(request.user.id, prefs)
+        return Response({"saved": True, "item": rec}, status=status.HTTP_201_CREATED)
+
+
+class Phase3FamilySafetyView(APIView):
+    """GET / POST /api/exi-ai/phase3/family-safety/ (Caregiver Mode + Two-sided Family Safety consent)"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        safety = (prefs.get("phase3") or {}).get("family_safety") or {"caregiver_mode": False, "consented_members": []}
+        return Response(safety)
+
+    def post(self, request):
+        prefs = _get_prefs(request.user.id)
+        p3 = prefs.setdefault("phase3", {})
+        safety = p3.setdefault("family_safety", {"caregiver_mode": False, "consented_members": []})
+        if "caregiver_mode" in request.data:
+            safety["caregiver_mode"] = bool(request.data.get("caregiver_mode"))
+        if request.data.get("member_id"):
+            mid = int(request.data["member_id"])
+            consent = bool(request.data.get("consent", True))
+            members = [m for m in safety.get("consented_members", []) if m.get("user_id") != mid]
+            if consent:
+                members.append({"user_id": mid, "two_sided_consent": True, "updated_at": timezone.now().isoformat()})
+            safety["consented_members"] = members
+        _save_prefs(request.user.id, prefs)
+        return Response(safety)
+
+
+class Phase3ConversationCoachView(APIView):
+    """POST /api/exi-ai/phase3/conversation-coach/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        text = (request.data.get("text") or "").strip()
+        if not text:
+            return Response({"detail": "text is required."}, status=status.HTTP_400_BAD_REQUEST)
+        harsh_markers = ("always", "never", "stupid", "useless", "annoying", "hate", "why can't you")
+        needs_coaching = any(w in text.lower() for w in harsh_markers)
+        suggestion = (
+            "I wanted to share how I'm feeling about this—could we talk through it when you have a moment?"
+            if needs_coaching
+            else text
+        )
+        return Response({
+            "needs_coaching": needs_coaching,
+            "original_text": text,
+            "suggested_text": suggestion,
+        })
+
+
+class Phase3AbhaView(APIView):
+    """GET / POST /api/exi-ai/phase3/abha/ (ABHA ID & consented health/lab records)"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        abha = (prefs.get("phase3") or {}).get("abha") or {"linked": False, "abha_id": None, "records": []}
+        return Response(abha)
+
+    def post(self, request):
+        prefs = _get_prefs(request.user.id)
+        p3 = prefs.setdefault("phase3", {})
+        abha = p3.setdefault("abha", {"linked": False, "abha_id": None, "records": []})
+        if request.data.get("abha_id"):
+            abha["abha_id"] = str(request.data["abha_id"]).strip()
+            abha["linked"] = True
+        if request.data.get("record_title"):
+            abha.setdefault("records", []).insert(0, {
+                "title": str(request.data["record_title"]).strip(),
+                "added_at": timezone.now().isoformat(),
+            })
+        _save_prefs(request.user.id, prefs)
+        return Response(abha)
+
+
+class Phase3WeeklySummaryView(APIView):
+    """GET /api/exi-ai/phase3/weekly-summary/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        prefs = _get_prefs(request.user.id)
+        commitments = prefs.get("commitments") or []
+        done_count = sum(1 for c in commitments if c.get("status") == "done")
+        active_count = sum(1 for c in commitments if c.get("status") in ("active", "snoozed"))
+        family_count = len((prefs.get("phase3") or {}).get("family_space") or [])
+        return Response({
+            "title": "Your EXI Weekly Summary",
+            "completed_promises": done_count,
+            "active_promises": active_count,
+            "family_items": family_count,
+        })
