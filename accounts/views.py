@@ -9381,11 +9381,25 @@ _EXI_HELP_STORE_KEY = "exi_help_requests"
 
 
 def _help_get_all():
-    return (get_section_preferences(0, _EXI_HELP_STORE_KEY) or {}).get("items") or []
+    import json, os
+    from .user_preferences import PREFS_DIR
+    path = os.path.join(PREFS_DIR, "exi_help_requests.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f) or []
+    except Exception:
+        return []
 
 
 def _help_save_all(items):
-    update_section_preferences(0, _EXI_HELP_STORE_KEY, {"items": items[:500]})
+    import json, os
+    from .user_preferences import PREFS_DIR
+    os.makedirs(PREFS_DIR, exist_ok=True)
+    path = os.path.join(PREFS_DIR, "exi_help_requests.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(items[:500], f)
 
 
 def _help_haversine_km(lat1, lon1, lat2, lon2):
@@ -9593,7 +9607,7 @@ class OfferHelpRespondView(APIView):
 class OfferHelpResponderView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
-    def post(self, request, offer_id, responder_id):
+    def post(self, request, offer_id, responder_id=None, user_id=None):
         items = _help_get_all()
         offer = next((o for o in items if o.get("id") == offer_id), None)
         if not offer or offer.get("owner_id") != request.user.id:
@@ -9601,7 +9615,14 @@ class OfferHelpResponderView(APIView):
         decision = (request.data.get("action") or "").strip().lower()
         if decision not in ("accept", "reject"):
             return Response({"detail": "action must be 'accept' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
-        resp = next((r for r in (offer.get("responders") or []) if r.get("id") == responder_id), None)
+        resp = next(
+            (
+                r for r in (offer.get("responders") or [])
+                if (responder_id is not None and r.get("id") == responder_id)
+                or (user_id is not None and r.get("user_id") == int(user_id))
+            ),
+            None,
+        )
         if not resp:
             return Response({"detail": "Responder not found."}, status=status.HTTP_404_NOT_FOUND)
         resp["status"] = "accepted" if decision == "accept" else "rejected"
