@@ -9447,6 +9447,7 @@ def _help_serialize(offer, viewer_id):
     out = {
         "id": offer["id"],
         "owner_id": offer["owner_id"],
+        "display_name": offer.get("display_name") or offer.get("owner_name") or "Someone",
         "title": offer.get("title", ""),
         "description": offer.get("description", ""),
         "category": offer.get("category", "general"),
@@ -9509,9 +9510,11 @@ class OfferHelpListCreateView(APIView):
             return Response({"detail": f"Address must be at most {_EXI_HELP_MAX_ADDR} characters."}, status=status.HTTP_400_BAD_REQUEST)
         radius_km, lat, lng = request.data.get("radius_km"), request.data.get("latitude"), request.data.get("longitude")
         now_iso = timezone.now().isoformat()
+        display_name = getattr(request.user, "display_name", None) or getattr(request.user, "full_name", None) or request.user.username
         offer = {
             "id": f"help-{uuid.uuid4().hex[:10]}",
             "owner_id": request.user.id,
+            "display_name": display_name,
             "title": title,
             "description": (request.data.get("description") or "").strip(),
             "category": (request.data.get("category") or "general").strip().lower(),
