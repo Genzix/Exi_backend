@@ -9381,25 +9381,11 @@ _EXI_HELP_STORE_KEY = "exi_help_requests"
 
 
 def _help_get_all():
-    import json, os
-    from .user_preferences import PREFS_DIR
-    path = os.path.join(PREFS_DIR, "exi_help_requests.json")
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f).get("items") or []
-    except Exception:
-        return []
+    return (get_section_preferences(0, _EXI_HELP_STORE_KEY) or {}).get("items") or []
 
 
 def _help_save_all(items):
-    import json, os
-    from .user_preferences import PREFS_DIR
-    os.makedirs(PREFS_DIR, exist_ok=True)
-    path = os.path.join(PREFS_DIR, "exi_help_requests.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"items": items[:500]}, f)
+    update_section_preferences(0, _EXI_HELP_STORE_KEY, {"items": items[:500]})
 
 
 def _help_haversine_km(lat1, lon1, lat2, lon2):
