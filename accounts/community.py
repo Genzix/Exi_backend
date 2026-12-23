@@ -131,8 +131,10 @@ class BoardFilters:
     Read from the query: ``category``, ``urgency`` and ``status`` take several
     values, repeated or comma separated. ``category_label`` (a poster's own
     category) and ``condition`` are free text, so they are only repeated.
-    ``radius_km`` needs the caller's ``lat``/``lng``. Anything unreadable is
-    ignored, the way a missing position is.
+    ``radius_km`` needs the caller's ``lat``/``lng``. ``circle`` (one of
+    HELP_AUDIENCES) keeps posts by people that close to the caller: their
+    friends, or friends and friends of friends; ``everyone`` is no filter.
+    Anything unreadable is ignored, the way a missing position is.
     """
 
     def __init__(self, params, position=None):
@@ -143,6 +145,9 @@ class BoardFilters:
         self.statuses = self._codes(params, "status")
         self.position = position
         self.radius_km = self._radius(params.get("radius_km"))
+        circle = str(params.get("circle") or "").strip().lower()
+        self.circle = circle if circle in ("friends", "friends_of_friends") else None
+        self._circles = {}
 
     @staticmethod
     def _texts(params, key):
@@ -177,16 +182,25 @@ class BoardFilters:
         km = distance_km(self.position, rec.get("position"))
         return km is None or km <= self.radius_km
 
-    def allow_request(self, rec, user):
+    def _known(self, owner_id, user, circle=None):
+        # Your own posts always show, as with distance.
+        if not self.circle or owner_id == user.id:
+            return True
+        if circle is None:
+            circle = self._circles.setdefault(user.id, Circle(user))
+        return circle.knows(owner_id, self.circle)
+
+    def allow_request(self, rec, user, circle=None):
         # Not saying how soon is the same as "whenever".
         urgency = rec.get("urgency") or "flexible"
         return (
             self._category(rec)
             and (not self.urgencies or urgency in self.urgencies)
             and self._near(rec, rec.get("creator_id") == user.id)
+            and self._known(rec.get("creator_id"), user, circle)
         )
 
-    def allow_giveaway(self, rec, user):
+    def allow_giveaway(self, rec, user, circle=None):
         return (
             self._category(rec)
             and (not self.statuses or rec.get("status") in self.statuses)
@@ -195,6 +209,7 @@ class BoardFilters:
                 or (rec.get("condition") or "").casefold() in self.conditions
             )
             and self._near(rec, rec.get("host_id") == user.id)
+            and self._known(rec.get("host_id"), user, circle)
         )
 
 
@@ -340,6 +355,15 @@ class Viewer:
         self.position = position
         self._people = {}
         self._cards = {}
+        self._circle = None
+
+    @property
+    def circle(self):
+        """Who this person knows, shared by the board's filters and the
+        posts it shows, so each poster's friends are read once."""
+        if self._circle is None:
+            self._circle = Circle(self.user)
+        return self._circle
 
     def load(self, ids):
         from django.contrib.auth import get_user_model
@@ -438,10 +462,13 @@ def _new_row(user, message, position):
     }
 
 
-def _answer_cards(rec, rows, accepted_id, viewer, owner):
+def _answer_cards(rec, rows, accepted_id, viewer, owner, chat_once_accepted=False):
     """The people in [rows] for a post's "Requests" sheet. The poster
     ([owner]) sees everyone still in the running, with what helps them
-    choose. Anyone else sees only themselves."""
+    choose. Anyone else sees only themselves.
+
+    With [chat_once_accepted] (help requests) the poster gets someone's exi
+    ID, the way to start a chat, only once they have accepted them."""
     from chats.models import Report
 
     from .endorsements import _blocked_between, known_people
@@ -473,7 +500,10 @@ def _answer_cards(rec, rows, accepted_id, viewer, owner):
         out.append({
             "user_id": uid,
             **viewer.person(uid),
-            "exi_id": viewer.exi_id(uid),
+            "exi_id": (
+                viewer.exi_id(uid)
+                if not chat_once_accepted or uid in (accepted_id, me) else ""
+            ),
             "message": r.get("message", ""),
             "responded_at": r.get("responded_at"),
             "accepted": accepted_id == uid,
@@ -544,13 +574,33 @@ class Circle:
 
     def reaches(self, owner_id, audience):
         """Whether a post by [owner_id] for [audience] reaches this user."""
+        if owner_id == self.user.id or audience not in ("friends", "friends_of_friends"):
+            return True
+        return self.knows(owner_id, audience)
+
+    def knows(self, owner_id, how_close):
+        """Whether [owner_id] is this user's friend or, for
+        ``friends_of_friends``, shares a friend with them."""
+        rel = self.relation(owner_id)
+        return rel in ("self", "friends") or (
+            how_close == "friends_of_friends" and rel == "friends_of_friends"
+        )
+
+    def relation(self, owner_id):
+        """How close [owner_id] is to this user: ``self``, ``friends``,
+        ``friends_of_friends`` or ``everyone`` (nobody in common)."""
         me = self.user.id
-        if owner_id == me or audience not in ("friends", "friends_of_friends"):
-            return True
-        theirs = self.friends(owner_id)
-        if me in theirs:
-            return True
-        return audience == "friends_of_friends" and bool(theirs & self.friends(me))
+        if owner_id == me:
+            return "self"
+        mine = self.friends(me)
+        # Friends are known both ways, so this user's list settles it
+        # without reading the poster's; theirs is read only when this user
+        # has friends to share with them.
+        if owner_id in mine:
+            return "friends"
+        if mine and self.friends(owner_id) & mine:
+            return "friends_of_friends"
+        return "everyone"
 
 
 def _involved(rec, user_id):
@@ -569,8 +619,14 @@ def can_see_request(rec, user, position=None, circle=None):
     poster who limited it would want."""
     if _involved(rec, user.id):
         return True
+    return _within(rec, rec.get("creator_id"), user, position, circle)
+
+
+def _within(rec, owner_id, user, position, circle):
+    """Whether post [rec] by [owner_id] is for [user]: its audience and reach;
+    see can_see_request."""
     circle = circle or Circle(user)
-    if not circle.reaches(rec.get("creator_id"), rec.get("audience") or "everyone"):
+    if not circle.reaches(owner_id, rec.get("audience") or "everyone"):
         return False
     reach = rec.get("reach_km")
     if reach is None:
@@ -611,7 +667,7 @@ def present_help_offer(rec, viewer):
     out = {k: v for k, v in rec.items() if k not in private}
     # What someone wrote when offering is between them and the poster.
     out["responders"] = [
-        {k: v for k, v in r.items() if k != "position"}
+        {k: v for k, v in r.items() if k not in ("position", "chat_pending")}
         for r in responders if mine or r.get("user_id") == me
     ]
     my_offer = _answer_state(_row_of(responders, me), rec.get("accepted_helper_id"))
@@ -620,6 +676,8 @@ def present_help_offer(rec, viewer):
     out.update(
         audience=rec.get("audience") or "everyone",
         reach_km=rec.get("reach_km"),
+        # How close the poster is to the viewer, for the board's filter.
+        owner_circle=viewer.circle.relation(rec.get("creator_id")),
         # The poster's own, or what they chose to share with this person.
         address=rec.get("address", "") if address == "shared" else "",
         address_state=address,
@@ -639,10 +697,9 @@ def present_help_offer(rec, viewer):
             rec.get("status") == "in_progress" and bool(rec.get("helper_done_at"))
         ),
         response_count=len(_standing(responders)) if mine else 0,
-        # Only for someone the two of them now have a reason to talk.
+        # The way to start a chat: only once the poster has accepted them.
         creator_exi_id=(
-            viewer.exi_id(rec.get("creator_id"))
-            if my_offer in ("pending", "accepted") else ""
+            viewer.exi_id(rec.get("creator_id")) if my_offer == "accepted" else ""
         ),
     )
     return out
@@ -653,12 +710,18 @@ def help_offer_helpers(rec, viewer):
     return _answer_cards(
         rec, rec.get("responders") or [], rec.get("accepted_helper_id"), viewer,
         owner=rec.get("creator_id") == viewer.user.id,
+        chat_once_accepted=True,
     )
 
 
-def decide_help_responder(offer_id, user, responder_id, action):
+def decide_help_responder(offer_id, user, responder_id, action, deliver=None):
     """The person who asked takes ([action] ``accept``) or turns down
-    (``decline``) someone's offer to help."""
+    (``decline``) someone's offer to help.
+
+    No chat opens before this: what the helper wrote when offering is held
+    on their row, and on acceptance [deliver] (given the request and the
+    row) sends it into the chat between them, once."""
+    held = None
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
     with _locked(OFFER_HELP_DIR):
         rec = _read_json(path)
@@ -678,6 +741,8 @@ def decide_help_responder(offer_id, user, responder_id, action):
         after = _decide(rec.get("responders") or [], row, before, action)
         if action == "decline":
             _forget_address(rec, row["user_id"])
+        if after == row["user_id"] and row.pop("chat_pending", False):
+            held = dict(row)
         rec["accepted_helper_id"] = after
         if after != before:
             rec["status"] = "in_progress" if after else "open"
@@ -686,6 +751,11 @@ def decide_help_responder(offer_id, user, responder_id, action):
         rec["updated_at"] = timezone.now().isoformat()
         _write_json(path, rec)
 
+    if held and deliver:
+        try:
+            deliver(rec, held)
+        except Exception:
+            logger.exception("held help offer could not be delivered")
     if after != before:
         if after:
             _notify(
@@ -845,7 +915,9 @@ def get_help_offer(offer_id):
     return _read_json(os.path.join(OFFER_HELP_DIR, f"{offer_id}.json"))
 
 
-def list_help_offers(user, *, filters=None, city=None, q=None, mine=False, board=False, position=None):
+def list_help_offers(
+    user, *, filters=None, city=None, q=None, mine=False, board=False, position=None, circle=None,
+):
     """``(offers, has_more)``, newest first. With [board], only what belongs on
     the app's board: open requests, plus the ones the user asked or is helping
     with, until closed. A board stops at BOARD_LIMIT, counted after [filters],
@@ -860,14 +932,14 @@ def list_help_offers(user, *, filters=None, city=None, q=None, mine=False, board
         ]
     if position is None and filters is not None:
         position = filters.position
-    circle = Circle(user)
+    circle = circle or Circle(user)
     out = []
     for item in items:
         if mine and item.get("creator_id") != user.id:
             continue
         if not can_see_request(item, user, position, circle):
             continue
-        if filters and not filters.allow_request(item, user):
+        if filters and not filters.allow_request(item, user, circle):
             continue
         if city and city.strip().lower() not in (item.get("city") or "").lower():
             continue
@@ -980,9 +1052,10 @@ def delete_help_offer(offer_id, user):
     return True, "Offer deleted.", 200
 
 
-def respond_help_offer(offer_id, user, message="", position=None, deliver=None):
-    """[user] offers to help. [deliver], given the request, sends what they
-    wrote into the chat with the person who asked; true when it got there."""
+def respond_help_offer(offer_id, user, message="", position=None):
+    """[user] offers to help. What they wrote waits on their row for the
+    person who asked: no chat opens until they accept (decide_help_responder).
+    """
     path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
     # Who knows whom reads the database: settle it before taking the lock.
     rec = _read_json(path)
@@ -1002,19 +1075,19 @@ def respond_help_offer(offer_id, user, message="", position=None, deliver=None):
             return None, "They've already found other help.", 400
         if row is None:
             now_iso = timezone.now().isoformat()
-            responders.append({**_new_row(user, message, position), "responded_at": now_iso})
+            new = {**_new_row(user, message, position), "responded_at": now_iso}
+            new["chat_pending"] = bool(new["message"])
+            responders.append(new)
             rec["updated_at"] = now_iso
             _write_json(path, rec)
 
-    delivered = deliver(rec) if deliver else False
     if row is None:
         _notify(
             rec["creator_id"],
             user,
-            "New response to your help offer",
-            f"{_name(user)} responded to '{rec['title']}'.",
+            "Someone offered to help",
+            f"{_name(user)} offered to help with '{rec['title']}'. Review and accept to chat.",
             {"type": "offer_help_response", "offer_id": offer_id},
-            push=not delivered,
         )
     return rec, None, 200
 
@@ -1147,6 +1220,17 @@ def _askers(rec):
     ]
 
 
+def can_see_giveaway(rec, user, position=None, circle=None):
+    """Whether [user] may see giveaway [rec]; see can_see_request. The host
+    and anyone who asked and wasn't turned down always can."""
+    if rec.get("host_id") == user.id:
+        return True
+    row = _row_of(_askers(rec), user.id)
+    if row is not None and row.get("status") != "declined":
+        return True
+    return _within(rec, rec.get("host_id"), user, position, circle)
+
+
 def present_giveaway(rec, viewer):
     """[rec] as [viewer] may see it."""
     me = viewer.user.id
@@ -1157,6 +1241,9 @@ def present_giveaway(rec, viewer):
     out = {k: v for k, v in rec.items() if k not in private}
     out.update(
         kind=rec.get("kind") or "raffle",
+        audience=rec.get("audience") or "everyone",
+        reach_km=rec.get("reach_km"),
+        owner_circle=viewer.circle.relation(rec.get("host_id")),
         host_name=who["name"],
         host_avatar_url=who["avatar_url"],
         photo_urls=viewer.photos(rec),
@@ -1293,6 +1380,10 @@ def update_giveaway(giveaway_id, user, data, photos=()):
             rec["condition"] = str(data["condition"] or "").strip()[:40]
         if "location" in data:
             rec["location"] = str(data["location"] or "").strip()[:255]
+        if "audience" in data:
+            rec["audience"] = _audience(data, rec.get("audience") or "everyone")
+        if "reach_km" in data:
+            rec["reach_km"] = _reach_km(data.get("reach_km"))
         if not new_status:
             return
         if new_status == "active" and rec.get("status") == "given":
@@ -1388,6 +1479,8 @@ def create_giveaway(user, data, photos=()):
         "category_label": category_label(data, category),
         "condition": str(data.get("condition") or "").strip()[:40],
         "location": str(data.get("location") or "").strip()[:255],
+        "audience": _audience(data),
+        "reach_km": _reach_km(data.get("reach_km")),
         "position": parse_position(data),
         "photos": paths,
         "participants": [],
@@ -1404,17 +1497,24 @@ def get_giveaway(giveaway_id):
     return _read_json(os.path.join(GIVEAWAYS_DIR, f"{giveaway_id}.json"))
 
 
-def list_giveaways(user, *, filters=None, mine=False, chat_id=None, kind=None):
+def list_giveaways(
+    user, *, filters=None, mine=False, chat_id=None, kind=None, position=None, circle=None,
+):
     """``(giveaways, has_more)``, newest first; see list_help_offers."""
     kind = (kind or "").strip().lower()
     items = _without_blocked(_list_dir_records(GIVEAWAYS_DIR), user, "host_id")
     if kind:
         items = [i for i in items if (i.get("kind") or "raffle") == kind]
+    if position is None and filters is not None:
+        position = filters.position
+    circle = circle or Circle(user)
     out = []
     for item in items:
         if mine and item.get("host_id") != user.id:
             continue
-        if filters and not filters.allow_giveaway(item, user):
+        if not can_see_giveaway(item, user, position, circle):
+            continue
+        if filters and not filters.allow_giveaway(item, user, circle):
             continue
         if chat_id and item.get("conversation_id") != str(chat_id):
             continue
@@ -1464,10 +1564,13 @@ def withdraw_giveaway_request(giveaway_id, user):
     return rec, None, 200
 
 
-def giveaway_to_ask_about(giveaway_id, user):
+def giveaway_to_ask_about(giveaway_id, user, position=None):
     """The item [user] wants to ask its owner about, while it is there."""
     rec = get_giveaway(giveaway_id)
-    if not rec or rec.get("kind") != "item" or _blocked(user, rec.get("host_id")):
+    if (
+        not rec or rec.get("kind") != "item" or _blocked(user, rec.get("host_id"))
+        or not can_see_giveaway(rec, user, position)
+    ):
         return None, "Giveaway not found.", 404
     if rec.get("host_id") == user.id:
         return None, "This is your own item.", 400
@@ -1479,6 +1582,10 @@ def giveaway_to_ask_about(giveaway_id, user):
 def enter_giveaway(giveaway_id, user, message="", position=None, deliver=None):
     """Enters a raffle, or asks for an item; see respond_help_offer for
     [deliver]."""
+    # Who knows whom reads the database: settle it before taking the lock.
+    rec = get_giveaway(giveaway_id)
+    if rec and not can_see_giveaway(rec, user, position):
+        return None, "Giveaway not found.", 404
     with _locked(GIVEAWAYS_DIR):
         rec, err, code, is_new = _enter(giveaway_id, user, message, position)
     if err or rec.get("kind") != "item":

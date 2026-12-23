@@ -7,12 +7,15 @@ status_replies.py):
 
 * The tag is a **snapshot** taken at send time (``Message.community_post``),
   so the chat still reads right after the post was edited, closed or removed.
+* An offer to help is held until the person who asked accepts it: only
+  then does it go into the chat (accounts.community.decide_help_responder).
 * Neighbours are strangers: a chat opened here starts messages-only, and
   never goes across a block or a "no messages from you" setting.
 * Sends are idempotent on ``client_id``, like every other send.
 """
 
 import logging
+from types import SimpleNamespace
 
 from django.core.cache import cache
 from django.db import transaction
@@ -84,8 +87,10 @@ def tag_for_message(ref, conversation):
     return snapshot_of(post, kind)
 
 
-def send_about_post(request, recipient, post, kind, text, client_id=""):
-    """Sends [text] to [recipient], tagged with [post].
+def send_about_post(request, recipient, post, kind, text, client_id="", sender=None):
+    """Sends [text] to [recipient], tagged with [post], from [sender] (the
+    one making [request] unless given: an accepted helper's offer goes into
+    the chat when the person who asked accepts it).
 
     Returns ``(message, None)``, or ``(None, why)`` when they can't be
     messaged.
@@ -102,12 +107,14 @@ def send_about_post(request, recipient, post, kind, text, client_id=""):
         open_direct_conversation,
     )
 
-    sender = request.user
+    sender = sender or request.user
     if is_blocked(sender, recipient) or not can_message(sender, recipient):
         return None, "This user does not accept messages from you."
 
     conversation, _ = open_direct_conversation(sender, recipient, via_exi_id=True)
-    refused = guard_message_send(request, conversation)
+    refused = guard_message_send(
+        request if sender == request.user else SimpleNamespace(user=sender), conversation
+    )
     if refused:
         return None, refused.data.get("detail")
 

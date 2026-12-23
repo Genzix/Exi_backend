@@ -9079,6 +9079,7 @@ class OfferHelpListCreateView(APIView):
             q=request.query_params.get("q"),
             mine=mine,
             board=request.query_params.get("board", "false").lower() == "true",
+            circle=viewer.circle,
         )
         viewer.load(o.get("creator_id") for o in offers)
         return Response({
@@ -9109,7 +9110,7 @@ class OfferHelpDetailView(APIView):
         if (
             not rec
             or _blocked(request.user, rec.get("creator_id"))
-            or not can_see_request(rec, request.user, viewer.position)
+            or not can_see_request(rec, request.user, viewer.position, viewer.circle)
         ):
             return Response({"detail": "Offer not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response({
@@ -9137,8 +9138,9 @@ class OfferHelpDetailView(APIView):
 
 
 class OfferHelpRespondView(APIView):
-    """POST {"message", "client_id", "lat", "lng"} offers to help and starts
-    the chat about it; DELETE takes the offer back."""
+    """POST {"message", "lat", "lng"} offers to help; DELETE takes the offer
+    back. No chat opens until the person who asked accepts: the message
+    waits for them on the offer (``chat_id`` is always null here)."""
 
     permission_classes = [permissions.IsAuthenticated]
 
@@ -9153,18 +9155,17 @@ class OfferHelpRespondView(APIView):
     def post(self, request, offer_id):
         from .community import parse_position, present_help_offer, respond_help_offer
 
-        chat = _MessageToPoster(request, "help")
         rec, err, code = respond_help_offer(
             offer_id,
             request.user,
-            chat.text,
+            str(request.data.get("message") or "").strip(),
             position=parse_position(request.data),
-            deliver=chat.send,
         )
         if err:
             return Response({"detail": err}, status=code)
         return Response({
-            **present_help_offer(rec, _community_viewer(request)), **chat.answer,
+            **present_help_offer(rec, _community_viewer(request)),
+            "chat_id": None, "chat_error": None,
         })
 
 
@@ -9175,16 +9176,35 @@ class OfferHelpResponderView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, offer_id, user_id):
+        from chats.community_posts import KIND_HELP, send_about_post
+
         from .community import decide_help_responder, help_offer_helpers, present_help_offer
 
+        sent = {}
+
+        def deliver(rec, row):
+            """The helper's offer, from them, opens the chat now accepted."""
+            helper = User.objects.filter(id=row["user_id"], is_active=True).first()
+            if helper is None:
+                return
+            sent["message"], sent["error"] = send_about_post(
+                request, request.user, rec, KIND_HELP, row["message"],
+                client_id=f"offer-{rec['id']}-{helper.id}", sender=helper,
+            )
+
         action = str(request.data.get("action") or "").strip().lower()
-        rec, err, code = decide_help_responder(offer_id, request.user, user_id, action)
+        rec, err, code = decide_help_responder(
+            offer_id, request.user, user_id, action, deliver=deliver,
+        )
         if err:
             return Response({"detail": err}, status=code)
         viewer = _community_viewer(request)
+        message = sent.get("message")
         return Response({
             **present_help_offer(rec, viewer),
             "helpers": help_offer_helpers(rec, viewer),
+            "chat_id": str(message.conversation_id) if message else None,
+            "chat_error": sent.get("error"),
         })
 
 
@@ -9228,6 +9248,7 @@ class GiveawayListCreateView(APIView):
             mine=mine,
             chat_id=request.query_params.get("chat_id"),
             kind=request.query_params.get("kind"),
+            circle=viewer.circle,
         )
         viewer.load(i.get("host_id") for i in items)
         return Response({
@@ -9249,12 +9270,18 @@ class GiveawayDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, giveaway_id):
-        from .community import _blocked, get_giveaway, giveaway_requesters, present_giveaway
+        from .community import (
+            _blocked, can_see_giveaway, get_giveaway, giveaway_requesters, present_giveaway,
+        )
 
         rec = get_giveaway(giveaway_id)
-        if not rec or _blocked(request.user, rec.get("host_id")):
-            return Response({"detail": "Giveaway not found."}, status=status.HTTP_404_NOT_FOUND)
         viewer = _community_viewer(request)
+        if (
+            not rec
+            or _blocked(request.user, rec.get("host_id"))
+            or not can_see_giveaway(rec, request.user, viewer.position, viewer.circle)
+        ):
+            return Response({"detail": "Giveaway not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response({
             **present_giveaway(rec, viewer),
             "requesters": giveaway_requesters(rec, viewer),
@@ -9310,7 +9337,9 @@ class GiveawayAskView(APIView):
     def post(self, request, giveaway_id):
         from .community import giveaway_to_ask_about
 
-        rec, err, code = giveaway_to_ask_about(giveaway_id, request.user)
+        rec, err, code = giveaway_to_ask_about(
+            giveaway_id, request.user, _community_viewer(request).position
+        )
         if err:
             return Response({"detail": err}, status=code)
         chat = _MessageToPoster(request, "giveaway")

@@ -306,38 +306,59 @@ class CommunityTests(APITestCase):
     def told(self, user, kind):
         return Notification.objects.filter(recipient=user, data__type=kind).count()
 
-    def test_offering_starts_a_chat_tagged_with_the_request(self):
+    def test_no_chat_until_the_asker_accepts_then_the_offer_opens_it(self):
         made = self.request_help(photo_1=photo())
+        oid = made["id"]
         words = {"message": "On my way", "client_id": "c1"}
         with mock.patch("chats.utils.send_push_to_user") as push:
-            res = self.offer(made["id"], **words)
+            res = self.offer(oid, **words)
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["my_offer"], "pending")
-        self.assertEqual(res.data["creator_exi_id"], self.asker.exi_id)
-        # One alert on their phone (the message), one row in the app.
+        # Nothing in any chat, and no way to start one, on either side.
+        self.assertIsNone(res.data["chat_id"])
+        self.assertEqual(res.data["creator_exi_id"], "")
+        self.assertEqual(Message.objects.count(), 0)
         self.assertEqual(push.call_count, 1)
         self.assertEqual(self.told(self.asker, "offer_help_response"), 1)
+        card = self.ask.get(f"{HELP}{oid}/").data["helpers"][0]
+        self.assertEqual((card["message"], card["exi_id"]), ("On my way", ""))
+        self.assertNotIn("chat_pending", res.data["responders"][0])
+        # A retry is the same offer.
+        self.offer(oid, **words)
+        self.assertEqual(self.told(self.asker, "offer_help_response"), 1)
+        # What they wrote is for the asker alone.
+        seen = self.look.get(f"{HELP}{oid}/").data
+        self.assertEqual((seen["responders"], seen["creator_exi_id"]), ([], ""))
 
+        decide = f"{HELP}{oid}/responders/{self.helper.id}/"
+        res = self.ask.post(decide, {"action": "accept"}, format="json")
+        self.assertEqual(res.data["helpers"][0]["exi_id"], self.helper.exi_id)
+        self.assertEqual(
+            self.help.get(f"{HELP}{oid}/").data["creator_exi_id"], self.asker.exi_id
+        )
+        # The helper's offer, from them, opens the chat, tagged with the request.
+        msg = Message.objects.get()
+        self.assertEqual((msg.sender, msg.content), (self.helper, "On my way"))
+        self.assertEqual(res.data["chat_id"], str(msg.conversation_id))
         page = self.ask.get(f"/api/chats/{res.data['chat_id']}/messages/").json()
         rows = page["results"] if isinstance(page, dict) else page
-        self.assertEqual(rows[0]["content"], "On my way")
         tag = rows[0]["community_post"]
-        self.assertEqual((tag["kind"], tag["post_id"]), ("help", made["id"]))
+        self.assertEqual((tag["kind"], tag["post_id"]), ("help", oid))
         self.assertEqual((tag["title"], tag["owner_id"]), ("Need petrol", self.asker.id))
         self.assertTrue(tag["photo_url"])
         self.assertNotIn("photo_path", tag)
 
-        # A retry is the same offer and the same message.
-        again = self.offer(made["id"], **words)
-        self.assertEqual(again.data["chat_id"], res.data["chat_id"])
-        self.assertEqual(Message.objects.count(), 1)
-        self.assertEqual(self.told(self.asker, "offer_help_response"), 1)
-
-        # What they wrote, and their exi ID, are for the asker alone.
-        seen = self.look.get(f"{HELP}{made['id']}/").data
-        self.assertEqual((seen["responders"], seen["creator_exi_id"]), ([], ""))
-        card = self.ask.get(f"{HELP}{made['id']}/").data["helpers"][0]
-        self.assertEqual((card["message"], card["exi_id"]), ("On my way", self.helper.exi_id))
+        # Taken back and accepted again: still only the one message.
+        self.offer(oid, self.look)
+        self.ask.post(
+            f"{HELP}{oid}/responders/{self.other.id}/", {"action": "accept"}, format="json"
+        )
+        self.ask.post(decide, {"action": "accept"}, format="json")
+        self.assertEqual(Message.objects.filter(sender=self.helper).count(), 1)
+        # The one not accepted gets no chat and no exi ID.
+        helpers = {h["user_id"]: h for h in self.ask.get(f"{HELP}{oid}/").data["helpers"]}
+        self.assertEqual(helpers[self.other.id]["exi_id"], "")
+        self.assertFalse(Message.objects.filter(sender=self.other).exists())
 
     def test_a_later_message_can_be_tagged_with_the_post(self):
         item = self.give(photo_1=photo()).data
@@ -376,12 +397,17 @@ class CommunityTests(APITestCase):
 
     def test_an_offer_counts_even_when_they_take_no_messages(self):
         oid = self.request_help()["id"]
-        with mock.patch("accounts.utils.can_message", return_value=False):
-            res = self.offer(oid, message="Hi")
+        res = self.offer(oid, message="Hi")
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.ask.get(f"{HELP}{oid}/").data["response_count"], 1)
+        with mock.patch("accounts.utils.can_message", return_value=False):
+            res = self.ask.post(
+                f"{HELP}{oid}/responders/{self.helper.id}/", {"action": "accept"},
+                format="json",
+            )
+        self.assertEqual((res.status_code, res.data["status"]), (200, "in_progress"))
         self.assertIsNone(res.data["chat_id"])
         self.assertIn("does not accept", res.data["chat_error"])
-        self.assertEqual(self.ask.get(f"{HELP}{oid}/").data["response_count"], 1)
         self.assertEqual(Message.objects.count(), 0)
 
     def test_changing_helper_and_closing_credits_the_right_one(self):
@@ -696,6 +722,41 @@ class HelpAudienceReachAddressTests(APITestCase):
         self.assertEqual(len(self.board(self.help, lat=20, lng=79)), 1)
         self.assertEqual(self.request_help(reach_km="5000")["reach_km"], community.MAX_REACH_KM)
         self.assertIsNone(self.request_help(reach_km="")["reach_km"])
+
+    def test_a_giveaway_has_an_audience_and_reach_too(self):
+        befriend(self.asker, self.helper)
+        res = CommunityTests.give(self, photo_1=photo(), audience="friends", reach_km="5")
+        self.assertEqual(res.status_code, 201, res.data)
+        gid = res.data["id"]
+        self.assertEqual((res.data["audience"], res.data["reach_km"]), ("friends", 5.0))
+        items = lambda c: [g["id"] for g in c.get(GIVE, {"kind": "item", **NEAR}).data["giveaways"]]
+        self.assertEqual(items(self.help), [gid])
+        self.assertEqual(items(self.look), [])
+        self.assertEqual(self.look.get(f"{GIVE}{gid}/", NEAR).status_code, 404)
+        self.assertEqual(
+            self.look.post(f"{GIVE}{gid}/enter/", NEAR, format="json").status_code, 404
+        )
+        res = self.ask.patch(f"{GIVE}{gid}/", {"audience": "everyone", "reach_km": ""}, format="multipart")
+        self.assertEqual((res.data["audience"], res.data["reach_km"]), ("everyone", None))
+        self.assertEqual(items(self.look), [gid])
+
+    def test_the_circle_filter_keeps_posts_by_people_you_know(self):
+        befriend(self.asker, self.helper)
+        befriend(self.helper, self.other)
+        oid = self.request_help()["id"]
+        self.assertEqual(len(self.board(self.look, **NEAR)), 1)
+        self.assertEqual(self.board(self.look, circle="friends", **NEAR), [])
+        self.assertEqual(
+            [o["id"] for o in self.board(self.look, circle="friends_of_friends", **NEAR)], [oid]
+        )
+        self.assertEqual(len(self.board(self.help, circle="friends", **NEAR)), 1)
+        self.assertEqual(len(self.board(self.look, circle="everyone", **NEAR)), 1)
+        # Each post says how close its poster is, for the app's own filtering.
+        self.assertEqual(self.board(self.look, **NEAR)[0]["owner_circle"], "friends_of_friends")
+        self.assertEqual(self.board(self.help, **NEAR)[0]["owner_circle"], "friends")
+        self.assertEqual(self.board(self.ask)[0]["owner_circle"], "self")
+        # Your own posts are always yours to see.
+        self.assertEqual(len(self.board(self.ask, circle="friends")), 1)
 
     def test_the_address_waits_for_the_poster_to_share_it(self):
         address = "Flat 4B, Lake View Apartments\n12th Cross, Near Gandhi Park, " + "x" * 300
