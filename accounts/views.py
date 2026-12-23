@@ -9370,358 +9370,67 @@ class GiveawayDrawView(APIView):
         return Response(present_giveaway(rec, _community_viewer(request)))
 
 
-# ===========================================================================
-# EXI Help (Offer Help) — Audience, Radius, Status Flow & Address Privacy
-# ===========================================================================
 
-_EXI_HELP_AUDIENCES = ("friends", "friends_of_friends", "everyone")
-_EXI_HELP_STATUSES = ("OPEN", "IN_PROGRESS", "AWAITING_CONFIRMATION", "RESOLVED", "CLOSED", "CANCELLED", "EXPIRED")
-_EXI_HELP_MAX_ADDR = 2000
-_EXI_HELP_STORE_KEY = "exi_help_requests"
+def _help_answer(request, rec, with_helpers=True):
+    """A help request as the person asking may see it, with its helpers."""
+    from .community import help_offer_helpers, present_help_offer
 
-
-def _help_get_all():
-    import json, os
-    from .user_preferences import PREFS_DIR
-    path = os.path.join(PREFS_DIR, "exi_help_requests.json")
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f) or []
-    except Exception:
-        return []
-
-
-def _help_save_all(items):
-    import json, os
-    from .user_preferences import PREFS_DIR
-    os.makedirs(PREFS_DIR, exist_ok=True)
-    path = os.path.join(PREFS_DIR, "exi_help_requests.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(items[:500], f)
-
-
-def _help_haversine_km(lat1, lon1, lat2, lon2):
-    import math
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-
-
-def _help_friend_ids(user_id):
-    contacts = (get_section_preferences(user_id, "contacts") or {}).get("contact_list") or []
-    return {c.get("matched_user_id") for c in contacts if c.get("matched_user_id")}
-
-
-def _help_is_blocked(user_a_id, user_b_id):
-    return BlockedUser.objects.filter(
-        Q(blocker_id=user_a_id, blocked_id=user_b_id) | Q(blocker_id=user_b_id, blocked_id=user_a_id)
-    ).exists()
-
-
-def _help_can_view(viewer_id, owner_id, audience):
-    if viewer_id == owner_id:
-        return True
-    if _help_is_blocked(viewer_id, owner_id):
-        return False
-    if audience == "everyone":
-        return True
-    owner_friends = _help_friend_ids(owner_id)
-    if viewer_id in owner_friends:
-        return True
-    if audience == "friends_of_friends":
-        for fid in owner_friends:
-            if viewer_id in _help_friend_ids(fid):
-                return True
-    return False
-
-
-def _help_serialize(offer, viewer_id):
-    is_owner = offer.get("owner_id") == viewer_id
-    approved_ids = set(offer.get("approved_address_user_ids") or [])
-    can_see_exact = is_owner or (viewer_id in approved_ids)
-    out = {
-        "id": offer["id"],
-        "owner_id": offer["owner_id"],
-        "display_name": offer.get("display_name") or offer.get("owner_name") or "Someone",
-        "title": offer.get("title", ""),
-        "description": offer.get("description", ""),
-        "category": offer.get("category", "general"),
-        "priority": offer.get("priority", "normal"),
-        "audience": offer.get("audience", "everyone"),
-        "radius_km": offer.get("radius_km"),
-        "approximate_area": offer.get("approximate_area", ""),
-        "photos": offer.get("photos") or [],
-        "status": offer.get("status", "OPEN"),
-        "accepted_helper_id": offer.get("accepted_helper_id"),
-        "conversation_id": offer.get("conversation_id"),
-        "responders": offer.get("responders") or [],
-        "address_access_granted": can_see_exact,
-        "created_at": offer.get("created_at"),
-        "updated_at": offer.get("updated_at"),
-    }
-    if can_see_exact:
-        out["exact_address"] = offer.get("exact_address", "")
-        out["latitude"] = offer.get("latitude")
-        out["longitude"] = offer.get("longitude")
+    viewer = _community_viewer(request)
+    out = present_help_offer(rec, viewer)
+    if with_helpers:
+        out["helpers"] = help_offer_helpers(rec, viewer)
     return out
 
 
-class OfferHelpListCreateView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        items = _help_get_all()
-        lat_raw = request.query_params.get("lat")
-        lng_raw = request.query_params.get("lng")
-        viewer_lat = float(lat_raw) if lat_raw is not None else None
-        viewer_lng = float(lng_raw) if lng_raw is not None else None
-        visible = []
-        for offer in items:
-            if not _help_can_view(request.user.id, offer.get("owner_id"), offer.get("audience", "everyone")):
-                continue
-            radius_km = offer.get("radius_km")
-            o_lat, o_lng = offer.get("latitude"), offer.get("longitude")
-            if (
-                offer.get("owner_id") != request.user.id
-                and radius_km is not None
-                and viewer_lat is not None and viewer_lng is not None
-                and o_lat is not None and o_lng is not None
-            ):
-                if _help_haversine_km(viewer_lat, viewer_lng, float(o_lat), float(o_lng)) > float(radius_km):
-                    continue
-            visible.append(_help_serialize(offer, request.user.id))
-        return Response({"count": len(visible), "items": visible})
-
-    def post(self, request):
-        import uuid
-        title = (request.data.get("title") or "").strip()
-        if not title:
-            return Response({"detail": "title is required."}, status=status.HTTP_400_BAD_REQUEST)
-        audience = (request.data.get("audience") or "everyone").strip().lower()
-        if audience not in _EXI_HELP_AUDIENCES:
-            return Response({"detail": "Invalid audience."}, status=status.HTTP_400_BAD_REQUEST)
-        exact_address = (request.data.get("exact_address") or request.data.get("address") or "").strip()
-        if len(exact_address) > _EXI_HELP_MAX_ADDR:
-            return Response({"detail": f"Address must be at most {_EXI_HELP_MAX_ADDR} characters."}, status=status.HTTP_400_BAD_REQUEST)
-        radius_km, lat, lng = request.data.get("radius_km"), request.data.get("latitude"), request.data.get("longitude")
-        now_iso = timezone.now().isoformat()
-        display_name = getattr(request.user, "display_name", None) or getattr(request.user, "full_name", None) or request.user.username
-        offer = {
-            "id": f"help-{uuid.uuid4().hex[:10]}",
-            "owner_id": request.user.id,
-            "display_name": display_name,
-            "title": title,
-            "description": (request.data.get("description") or "").strip(),
-            "category": (request.data.get("category") or "general").strip().lower(),
-            "priority": (request.data.get("priority") or "normal").strip().lower(),
-            "audience": audience,
-            "radius_km": float(radius_km) if radius_km is not None else None,
-            "approximate_area": (request.data.get("approximate_area") or request.data.get("location") or "").strip(),
-            "exact_address": exact_address,
-            "latitude": float(lat) if lat is not None else None,
-            "longitude": float(lng) if lng is not None else None,
-            "photos": list(request.data.get("photos") or []),
-            "status": "OPEN",
-            "accepted_helper_id": None,
-            "conversation_id": None,
-            "responders": [],
-            "approved_address_user_ids": [],
-            "pending_address_user_ids": [],
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        }
-        items = _help_get_all()
-        items.insert(0, offer)
-        _help_save_all(items)
-        return Response(_help_serialize(offer, request.user.id), status=status.HTTP_201_CREATED)
-
-
-class OfferHelpDetailView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, offer_id):
-        offer = next((o for o in _help_get_all() if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        if not _help_can_view(request.user.id, offer.get("owner_id"), offer.get("audience", "everyone")):
-            return Response({"detail": "Not authorized to view this help request."}, status=status.HTTP_403_FORBIDDEN)
-        return Response(_help_serialize(offer, request.user.id))
-
-    def patch(self, request, offer_id):
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        if offer.get("owner_id") != request.user.id:
-            return Response({"detail": "Only the requester can update this help request."}, status=status.HTTP_403_FORBIDDEN)
-        new_status = (request.data.get("status") or "").strip().upper()
-        if new_status:
-            if new_status not in _EXI_HELP_STATUSES:
-                return Response({"detail": "Invalid status."}, status=status.HTTP_400_BAD_REQUEST)
-            offer["status"] = new_status
-        offer["updated_at"] = timezone.now().isoformat()
-        _help_save_all(items)
-        return Response(_help_serialize(offer, request.user.id))
-
-    def delete(self, request, offer_id):
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        if offer.get("owner_id") != request.user.id:
-            return Response({"detail": "Only the requester can delete this help request."}, status=status.HTTP_403_FORBIDDEN)
-        _help_save_all([o for o in items if o.get("id") != offer_id])
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
-
-class OfferHelpRespondView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request, offer_id):
-        import uuid
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        if offer.get("status") != "OPEN":
-            return Response({"detail": "Help request is no longer open."}, status=status.HTTP_400_BAD_REQUEST)
-        if _help_is_blocked(request.user.id, offer.get("owner_id")):
-            return Response({"detail": "Not authorized."}, status=status.HTTP_403_FORBIDDEN)
-        if any(r.get("user_id") == request.user.id for r in (offer.get("responders") or [])):
-            return Response({"detail": "You have already offered help for this request."}, status=status.HTTP_409_CONFLICT)
-        responder = {
-            "id": f"resp-{uuid.uuid4().hex[:8]}",
-            "user_id": request.user.id,
-            "message": (request.data.get("message") or "").strip(),
-            "status": "pending",
-            "created_at": timezone.now().isoformat(),
-        }
-        offer.setdefault("responders", []).append(responder)
-        offer["updated_at"] = timezone.now().isoformat()
-        _help_save_all(items)
-        return Response(responder, status=status.HTTP_201_CREATED)
-
-
-class OfferHelpResponderView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request, offer_id, responder_id=None, user_id=None):
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer or offer.get("owner_id") != request.user.id:
-            return Response({"detail": "Not found or forbidden."}, status=status.HTTP_404_NOT_FOUND)
-        decision = (request.data.get("action") or "").strip().lower()
-        if decision not in ("accept", "reject"):
-            return Response({"detail": "action must be 'accept' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
-        resp = next(
-            (
-                r for r in (offer.get("responders") or [])
-                if (responder_id is not None and r.get("id") == responder_id)
-                or (user_id is not None and r.get("user_id") == int(user_id))
-            ),
-            None,
-        )
-        if not resp:
-            return Response({"detail": "Responder not found."}, status=status.HTTP_404_NOT_FOUND)
-        resp["status"] = "accepted" if decision == "accept" else "rejected"
-        if decision == "accept":
-            from chats.models import Conversation, ConversationParticipant
-            offer["status"] = "IN_PROGRESS"
-            offer["accepted_helper_id"] = resp["user_id"]
-            conv = (
-                Conversation.objects.filter(type="direct", participants=request.user)
-                .filter(participants__id=resp["user_id"])
-                .first()
-            )
-            if not conv:
-                conv = Conversation.objects.create(type="direct")
-                ConversationParticipant.objects.create(conversation=conv, user=request.user)
-                ConversationParticipant.objects.create(conversation=conv, user_id=resp["user_id"])
-            offer["conversation_id"] = str(conv.id)
-        offer["updated_at"] = timezone.now().isoformat()
-        _help_save_all(items)
-        return Response(_help_serialize(offer, request.user.id))
-
-
 class OfferHelpAddressAccessView(APIView):
+    """Older name of ``address/``. Also takes ``approve`` for ``share`` and
+    ``reject`` for ``decline``."""
+
     permission_classes = [permissions.IsAuthenticated]
+    _ALIASES = {"approve": "share", "reject": "decline"}
 
     def post(self, request, offer_id):
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        action = (request.data.get("action") or "").strip().lower()
-        if action == "request":
-            pending = offer.setdefault("pending_address_user_ids", [])
-            if request.user.id not in pending:
-                pending.append(request.user.id)
-            _help_save_all(items)
-            return Response({"requested": True, "offer_id": offer_id})
-        if offer.get("owner_id") != request.user.id:
-            return Response({"detail": "Only the requester can manage address access."}, status=status.HTTP_403_FORBIDDEN)
-        target_uid = request.data.get("user_id")
-        if not target_uid:
-            return Response({"detail": "user_id is required."}, status=status.HTTP_400_BAD_REQUEST)
-        target_uid = int(target_uid)
-        approved = offer.setdefault("approved_address_user_ids", [])
-        pending = offer.setdefault("pending_address_user_ids", [])
-        if target_uid in pending:
-            pending.remove(target_uid)
-        if action == "approve":
-            if target_uid not in approved:
-                approved.append(target_uid)
-        elif action in ("reject", "revoke"):
-            if target_uid in approved:
-                approved.remove(target_uid)
-        else:
-            return Response({"detail": "Invalid action."}, status=status.HTTP_400_BAD_REQUEST)
-        _help_save_all(items)
-        return Response({"ok": True, "approved_address_user_ids": approved})
+        from .community import help_address_access
+
+        action = str(request.data.get("action") or "").strip().lower()
+        rec, err, code = help_address_access(
+            offer_id, request.user, self._ALIASES.get(action, action),
+            request.data.get("user_id"),
+        )
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(_help_answer(request, rec))
 
 
 class OfferHelpCompleteView(APIView):
+    """POST — the accepted helper taps "Help Completed". The request waits for
+    the person who asked to confirm it (``confirm/``)."""
+
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, offer_id):
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        if offer.get("accepted_helper_id") != request.user.id:
-            return Response({"detail": "Only the accepted helper can mark help completed."}, status=status.HTTP_403_FORBIDDEN)
-        if offer.get("status") != "IN_PROGRESS":
-            return Response({"detail": "Help request is not in progress."}, status=status.HTTP_400_BAD_REQUEST)
-        offer["status"] = "AWAITING_CONFIRMATION"
-        offer["updated_at"] = timezone.now().isoformat()
-        _help_save_all(items)
-        return Response(_help_serialize(offer, request.user.id))
+        from .community import mark_help_done
+
+        rec, err, code = mark_help_done(offer_id, request.user)
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(_help_answer(request, rec, with_helpers=False))
 
 
 class OfferHelpConfirmView(APIView):
+    """POST — the person who asked confirms they were helped: the request is
+    resolved and the helper credited. ``{"helped": false}`` instead says it
+    didn't happen, and the request goes back to in progress."""
+
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, offer_id):
-        items = _help_get_all()
-        offer = next((o for o in items if o.get("id") == offer_id), None)
-        if not offer:
-            return Response({"detail": "Help request not found."}, status=status.HTTP_404_NOT_FOUND)
-        if offer.get("owner_id") != request.user.id:
-            return Response({"detail": "Only the requester can confirm completion."}, status=status.HTTP_403_FORBIDDEN)
-        if offer.get("status") != "AWAITING_CONFIRMATION":
-            return Response({"detail": "Help request is not awaiting confirmation."}, status=status.HTTP_400_BAD_REQUEST)
-        offer["status"] = "CLOSED"
-        offer["resolved"] = True
-        offer["updated_at"] = timezone.now().isoformat()
-        _help_save_all(items)
-        helper_id = offer.get("accepted_helper_id")
-        if helper_id:
-            stats = get_section_preferences(helper_id, "help_stats") or {}
-            stats["completed_help_count"] = int(stats.get("completed_help_count", 0)) + 1
-            update_section_preferences(helper_id, "help_stats", stats)
-        return Response(_help_serialize(offer, request.user.id))
+        from .community import confirm_help_done
+
+        helped = request.data.get("helped", True)
+        if isinstance(helped, str):
+            helped = helped.strip().lower() not in ("false", "0", "no", "")
+        rec, err, code = confirm_help_done(offer_id, request.user, bool(helped))
+        if err:
+            return Response({"detail": err}, status=code)
+        return Response(_help_answer(request, rec))

@@ -634,6 +634,10 @@ def present_help_offer(rec, viewer):
         has_responded=my_offer is not None,
         my_offer=my_offer,
         accepted_helper_id=rec.get("accepted_helper_id"),
+        # The helper tapped "Help Completed"; the poster still has to confirm.
+        awaiting_confirmation=(
+            rec.get("status") == "in_progress" and bool(rec.get("helper_done_at"))
+        ),
         response_count=len(_standing(responders)) if mine else 0,
         # Only for someone the two of them now have a reason to talk.
         creator_exi_id=(
@@ -662,6 +666,7 @@ def decide_help_responder(offer_id, user, responder_id, action):
             return None, "Offer not found.", 404
         if rec.get("creator_id") != user.id:
             return None, "Only the person who asked can do this.", 403
+        action = {"reject": "decline"}.get(action, action)
         if action not in ("accept", "decline"):
             return None, "action must be 'accept' or 'decline'.", 400
         if rec.get("status") not in ("open", "in_progress"):
@@ -676,6 +681,8 @@ def decide_help_responder(offer_id, user, responder_id, action):
         rec["accepted_helper_id"] = after
         if after != before:
             rec["status"] = "in_progress" if after else "open"
+            # "Help Completed" was the old helper's word, not the new one's.
+            rec.pop("helper_done_at", None)
         rec["updated_at"] = timezone.now().isoformat()
         _write_json(path, rec)
 
@@ -715,6 +722,76 @@ def _notify_help_closed(user_ids, user, rec):
             f"{_name(user)} is sorted with '{rec['title']}'. Thanks for offering.",
             {"type": "offer_help_closed", "offer_id": rec["id"]},
         )
+
+
+def mark_help_done(offer_id, user):
+    """The accepted helper says the help is done ("Help Completed"). It stays
+    in progress until the person who asked confirms (confirm_help_done), so
+    nobody can close someone else's request or credit themselves."""
+    path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
+    with _locked(OFFER_HELP_DIR):
+        rec = _read_json(path)
+        if not rec or _blocked(user, rec.get("creator_id")):
+            return None, "Offer not found.", 404
+        if rec.get("accepted_helper_id") != user.id:
+            return None, "Only the accepted helper can mark this as done.", 403
+        if rec.get("status") != "in_progress":
+            return None, "This request isn't in progress.", 400
+        first = not rec.get("helper_done_at")
+        if first:
+            rec["helper_done_at"] = rec["updated_at"] = timezone.now().isoformat()
+            _write_json(path, rec)
+    if first:
+        _notify(
+            rec["creator_id"],
+            user,
+            "Did you get the help?",
+            f"{_name(user)} marked '{rec['title']}' as done. Confirm to resolve it.",
+            {"type": "offer_help_done", "offer_id": offer_id},
+        )
+    return rec, None, 200
+
+
+def confirm_help_done(offer_id, user, helped=True):
+    """The person who asked answers the helper's "Help Completed": with
+    [helped] the request is resolved and the helper credited; without, it
+    stays in progress and the helper is told."""
+    if not helped:
+        path = os.path.join(OFFER_HELP_DIR, f"{offer_id}.json")
+        with _locked(OFFER_HELP_DIR):
+            rec = _read_json(path)
+            err = _confirm_check(rec, user)
+            if err:
+                return (None, *err)
+            rec.pop("helper_done_at", None)
+            rec["updated_at"] = timezone.now().isoformat()
+            _write_json(path, rec)
+        _notify(
+            rec["accepted_helper_id"],
+            user,
+            "Not done yet",
+            f"{_name(user)} says '{rec['title']}' isn't sorted yet.",
+            {"type": "offer_help_not_done", "offer_id": offer_id},
+        )
+        return rec, None, 200
+    rec = get_help_offer(offer_id)
+    err = _confirm_check(rec, user)
+    if err:
+        return (None, *err)
+    return update_help_offer(
+        offer_id, user,
+        {"status": "completed", "helped_by": str(rec["accepted_helper_id"])},
+    )
+
+
+def _confirm_check(rec, user):
+    if not rec:
+        return "Offer not found.", 404
+    if rec.get("creator_id") != user.id:
+        return "Only the person who asked can confirm this.", 403
+    if rec.get("status") != "in_progress" or not rec.get("helper_done_at"):
+        return "The helper hasn't marked this as done.", 400
+    return None
 
 
 def create_help_offer(user, data, photos=()):
@@ -855,8 +932,16 @@ def update_help_offer(offer_id, user, data, photos=()):
             rec["audience"] = _audience(data, rec.get("audience") or "everyone")
         if "reach_km" in data:
             rec["reach_km"] = _reach_km(data.get("reach_km"))
-        if new_status in HELP_STATUSES:
+        if new_status in HELP_STATUSES and new_status != rec.get("status"):
             rec["status"] = new_status
+            now_iso = timezone.now().isoformat()
+            if new_status in ("completed", "cancelled"):
+                rec["closed_at"] = now_iso
+                if new_status == "completed":
+                    rec["resolved_at"] = now_iso
+            else:
+                for key in ("closed_at", "resolved_at", "helper_done_at"):
+                    rec.pop(key, None)
         if "helped_by" in data:
             row = _row_of(rec.get("responders") or [], helped_by) if helped_by else None
             rec["accepted_helper_id"] = row["user_id"] if row else None
@@ -953,6 +1038,7 @@ def withdraw_help_response(offer_id, user):
         if was_accepted:
             rec["accepted_helper_id"] = None
             rec["status"] = "open"
+            rec.pop("helper_done_at", None)
         rec["updated_at"] = timezone.now().isoformat()
         _write_json(path, rec)
     if was_accepted:

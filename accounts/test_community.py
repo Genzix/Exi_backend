@@ -409,6 +409,65 @@ class CommunityTests(APITestCase):
         self.assertEqual(self.told(self.helper, "offer_help_completed"), 1)
         self.assertEqual(self.told(self.other, "offer_help_closed"), 1)
 
+    def test_helper_marks_done_and_asker_confirms(self):
+        oid = self.request_help()["id"]
+        url = f"{HELP}{oid}/"
+        self.offer(oid)
+        # Not accepted yet: nothing to complete.
+        self.assertEqual(self.help.post(f"{url}complete/").status_code, 403)
+        self.ask.post(f"{url}responders/{self.helper.id}/", {"action": "accept"}, format="json")
+        self.assertEqual(self.ask.post(f"{url}confirm/").status_code, 400)
+        self.assertEqual(self.look.post(f"{url}complete/").status_code, 403)
+
+        res = self.help.post(f"{url}complete/")
+        self.assertEqual((res.status_code, res.data["status"]), (200, "in_progress"))
+        self.assertTrue(res.data["awaiting_confirmation"])
+        self.help.post(f"{url}complete/")
+        self.assertEqual(self.told(self.asker, "offer_help_done"), 1)
+
+        # "Not yet" sends it back to in progress.
+        res = self.ask.post(f"{url}confirm/", {"helped": False}, format="json")
+        self.assertFalse(res.data["awaiting_confirmation"])
+        self.assertEqual(self.told(self.helper, "offer_help_not_done"), 1)
+
+        self.help.post(f"{url}complete/")
+        self.assertEqual(self.help.post(f"{url}confirm/").status_code, 403)
+        res = self.ask.post(f"{url}confirm/")
+        self.assertEqual((res.status_code, res.data["status"]), (200, "completed"))
+        self.assertTrue(res.data["resolved_at"])
+        self.assertEqual(self.told(self.helper, "offer_help_completed"), 1)
+        self.assertEqual(self.help.post(f"{url}complete/").status_code, 400)
+
+        again = self.request_help()["id"]
+        self.offer(again)
+        helpers = self.ask.get(f"{HELP}{again}/").data["helpers"]
+        self.assertEqual(helpers[0]["completed_helps"], 1)
+
+    def test_a_new_helper_starts_without_the_old_ones_done(self):
+        oid = self.request_help()["id"]
+        url = f"{HELP}{oid}/"
+        self.offer(oid)
+        self.offer(oid, self.look)
+        self.ask.post(f"{url}responders/{self.helper.id}/", {"action": "accept"}, format="json")
+        self.help.post(f"{url}complete/")
+        res = self.ask.post(f"{url}responders/{self.other.id}/", {"action": "accept"}, format="json")
+        self.assertFalse(res.data["awaiting_confirmation"])
+        self.assertEqual(self.ask.post(f"{url}confirm/").status_code, 400)
+
+    def test_old_action_names_still_work(self):
+        oid = self.request_help(address="12 Lake Road")["id"]
+        url = f"{HELP}{oid}/"
+        self.offer(oid)
+        res = self.ask.post(
+            f"{url}address-access/", {"action": "approve", "user_id": self.helper.id},
+            format="json",
+        )
+        self.assertTrue(res.data["helpers"][0]["address_shared"])
+        res = self.ask.post(
+            f"{url}responders/{self.helper.id}/", {"action": "reject"}, format="json"
+        )
+        self.assertEqual(res.data["helpers"], [])
+
     def test_closing_with_nobodys_help_credits_nobody(self):
         oid = self.request_help()["id"]
         url = f"{HELP}{oid}/"
