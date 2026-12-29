@@ -4799,6 +4799,18 @@ class BusinessRecommendView(APIView):
         return active
 
     def get(self, request, business_id=None):
+        if request.query_params.get("scope") == "mine" or (
+            not business_id
+            and not request.query_params.get("business_id")
+            and not request.query_params.get("business_exi_id")
+            and not getattr(request.user, "is_business", False)
+        ):
+            rec_prefs = get_section_preferences(request.user.id, "recommended_businesses") or {}
+            return Response({
+                "received_recommendations": rec_prefs.get("received") or [],
+                "sent_recommendations": rec_prefs.get("sent") or [],
+            })
+
         biz_user = self._resolve_business_user(request, business_id)
         if not biz_user:
             return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -5093,6 +5105,25 @@ class BusinessRecommendView(APIView):
                     "message": msg_body,
                     "is_registered": False,
                 })
+
+        # Save into recommender's sent list and each recipient's received list
+        rec_entry = {
+            "business_id": biz_user.id,
+            "business_exi_id": biz_user.exi_id,
+            "business_name": biz_name,
+            "note": note,
+            "topic": topic or None,
+            "recommended_by_id": request.user.id,
+            "recommended_by_name": getattr(request.user, "display_name", None) or request.user.username,
+            "share_url": share_url,
+            "created_at": timezone.now().isoformat(),
+            "expires_at": expires_at,
+        }
+        sender_rec = get_section_preferences(request.user.id, "recommended_businesses") or {}
+        sent_list = [r for r in (sender_rec.get("sent") or []) if r.get("business_id") != biz_user.id]
+        sent_list.insert(0, rec_entry)
+        sender_rec["sent"] = sent_list[:100]
+        update_section_preferences(request.user.id, "recommended_businesses", sender_rec)
 
         return Response({
             "detail": f"Business recommended successfully to {len(delivered_chats)} conversation(s).",
