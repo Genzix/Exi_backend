@@ -11,6 +11,15 @@ from .views import (
     OfferHelpRespondView,
 )
 
+from .admin_auth import (
+    AdminLoginView,
+    AdminLogoutView,
+    AdminMeView,
+    AdminRoleListView,
+    AdminStaffListView,
+    AdminStaffRoleView,
+)
+
 from .exi_ai import (
     ChatAIPermissionsView,
     ChatTextRetiredView,
@@ -373,7 +382,13 @@ urlpatterns = [
     path("security/deactivate/", DeactivateAccountView.as_view()),
     path("security/delete-account/", DeleteAccountView.as_view()),
 
-    # Module 10 — Admin panel (staff only)
+    # Module 10 — Admin panel (admin login + role, see admin_roles.py)
+    path("admin/auth/login/", AdminLoginView.as_view()),
+    path("admin/auth/logout/", AdminLogoutView.as_view()),
+    path("admin/auth/me/", AdminMeView.as_view()),
+    path("admin/roles/", AdminRoleListView.as_view()),
+    path("admin/staff/", AdminStaffListView.as_view()),
+    path("admin/staff/<int:user_id>/role/", AdminStaffRoleView.as_view()),
     path("admin/users/", AdminUserListView.as_view()),
     path("admin/users/<int:user_id>/", AdminUserDetailView.as_view()),
     path("admin/users/<int:user_id>/ban/", AdminUserBanView.as_view()),

@@ -71,6 +71,7 @@ INSTALLED_APPS = [
     'chats',
     'integrations',
     'assist',
+    'adminpanel',
     'channels',
 ]
 
@@ -454,6 +455,9 @@ GOOGLE_DRIVE_SCOPES = [
 # session (accounts/sessions.py). On: logging in on a new device logs out the
 # others (their JWTs, push tokens and open sockets).
 SINGLE_DEVICE_LOGIN = os.environ.get('SINGLE_DEVICE_LOGIN', 'False').lower() in ('true', '1', 'yes')
+
+# How long an admin panel login lasts (accounts/admin_auth.py). No refresh.
+ADMIN_SESSION_MINUTES = int(os.environ.get('ADMIN_SESSION_MINUTES', '480'))
 
 
 # Django REST Framework

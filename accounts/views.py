@@ -902,14 +902,16 @@ from datetime import timedelta
 from django.db.models import Count, Q
 from django.db.models.functions import TruncDate
 from django.utils import timezone
-from rest_framework.permissions import IsAdminUser
+from django.db import transaction
 
+from adminpanel.pagination import AdminPagination
+from adminpanel.serializers import BanInputSerializer, EvidenceSerializer, ReportDecisionSerializer
+from adminpanel.services import ban_user, unban_user, warn_user
+from .admin_roles import AdminPermission, can, refuse_target
 from .models import AdminActivityLog, UserDevice
 from .serializers import (
     AdminActivityLogSerializer,
-    AdminBanSerializer,
     AdminReportSerializer,
-    AdminReportUpdateSerializer,
     AdminUserDetailSerializer,
     AdminUserListSerializer,
     AdminUserUpdateSerializer,
@@ -917,33 +919,19 @@ from .serializers import (
 from .utils import log_admin_action
 
 
-def _admin_ban_user(user, reason=''):
-    user.is_active = False
-    user.set_offline()
-    user.revoke_all_sessions()
-    user.save(update_fields=['is_active', 'is_online', 'last_seen', 'token_version'])
-    end_sessions(UserDevice.objects.filter(user=user))
-    close_ended_sockets(user.id)
-    return user
-
-
-def _admin_unban_user(user):
-    user.is_active = True
-    user.save(update_fields=['is_active'])
-    return user
-
-
 class AdminUserListView(generics.ListAPIView):
     """List / search users for staff."""
 
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "users.view"
     serializer_class = AdminUserListSerializer
+    pagination_class = AdminPagination
 
     def get_queryset(self):
         qs = User.objects.all().annotate(
             reports_received_count=Count('reports_received', distinct=True),
             reports_filed_count=Count('reports_filed', distinct=True),
-        )
+        ).prefetch_related('groups')
         q = (self.request.query_params.get('q') or '').strip()
         if q:
             qs = qs.filter(
@@ -964,7 +952,8 @@ class AdminUserListView(generics.ListAPIView):
 
 
 class AdminUserDetailView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = {"GET": "users.view", "PATCH": "users.edit"}
 
     def get(self, request, user_id):
         try:
@@ -991,43 +980,14 @@ class AdminUserDetailView(APIView):
         except User.DoesNotExist:
             return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        if user.is_superuser and not request.user.is_superuser:
-            return Response(
-                {'detail': 'Cannot modify a superuser.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        refused = refuse_target(request.user, user)
+        if refused is not None:
+            return refused
 
         serializer = AdminUserUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         changes = {}
-
-        if 'is_staff' in data:
-            if not request.user.is_superuser:
-                return Response(
-                    {'detail': 'Only superusers can change staff status.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-            if user.id == request.user.id and data['is_staff'] is False:
-                return Response(
-                    {'detail': 'You cannot remove your own staff access.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            user.is_staff = data['is_staff']
-            changes['is_staff'] = data['is_staff']
-
-        if 'is_active' in data:
-            if user.id == request.user.id and data['is_active'] is False:
-                return Response(
-                    {'detail': 'You cannot deactivate your own account here.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            user.is_active = data['is_active']
-            changes['is_active'] = data['is_active']
-            if not data['is_active']:
-                user.revoke_all_sessions()
-                end_sessions(UserDevice.objects.filter(user=user))
-        close_ended_sockets(user.id)
 
         for field in ('display_name', 'full_name'):
             if field in data:
@@ -1050,7 +1010,8 @@ class AdminUserDetailView(APIView):
 
 
 class AdminUserBanView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "users.ban"
 
     def post(self, request, user_id):
         try:
@@ -1060,14 +1021,16 @@ class AdminUserBanView(APIView):
 
         if user.id == request.user.id:
             return Response({'detail': 'You cannot ban yourself.'}, status=status.HTTP_400_BAD_REQUEST)
-        if user.is_superuser and not request.user.is_superuser:
-            return Response({'detail': 'Cannot ban a superuser.'}, status=status.HTTP_403_FORBIDDEN)
+        refused = refuse_target(request.user, user)
+        if refused is not None:
+            return refused
 
-        serializer = AdminBanSerializer(data=request.data)
+        serializer = BanInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        reason = serializer.validated_data.get('reason', '')
+        reason = serializer.validated_data['reason']
+        hours = serializer.validated_data.get('hours')
 
-        _admin_ban_user(user, reason)
+        ban = ban_user(user, by=request.user, reason=reason, hours=hours)
         log_admin_action(
             request,
             action='user_ban',
@@ -1075,18 +1038,20 @@ class AdminUserBanView(APIView):
             target_user=user,
             target_type='user',
             target_id=user.id,
-            metadata={'reason': reason},
+            metadata={'reason': reason, 'hours': hours, 'ban_id': ban.id},
         )
         return Response(
             {
                 'detail': 'User banned successfully.',
+                'expires_at': ban.expires_at,
                 'user': AdminUserListSerializer(user).data,
             }
         )
 
 
 class AdminUserUnbanView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "users.ban"
 
     def post(self, request, user_id):
         try:
@@ -1094,7 +1059,14 @@ class AdminUserUnbanView(APIView):
         except User.DoesNotExist:
             return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        _admin_unban_user(user)
+        refused = refuse_target(request.user, user)
+        if refused is not None:
+            return refused
+
+        if not unban_user(user, by=request.user):
+            return Response(
+                {'detail': 'This user is not banned.'}, status=status.HTTP_409_CONFLICT
+            )
         log_admin_action(
             request,
             action='user_unban',
@@ -1112,13 +1084,18 @@ class AdminUserUnbanView(APIView):
 
 
 class AdminUserForceLogoutView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "users.logout"
 
     def post(self, request, user_id):
         try:
             user = User.objects.get(id=user_id)
         except User.DoesNotExist:
             return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        refused = refuse_target(request.user, user)
+        if refused is not None:
+            return refused
 
         user.revoke_all_sessions()
         end_sessions(UserDevice.objects.filter(user=user))
@@ -1135,8 +1112,10 @@ class AdminUserForceLogoutView(APIView):
 
 
 class AdminReportListView(generics.ListAPIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "reports.view"
     serializer_class = AdminReportSerializer
+    pagination_class = AdminPagination
 
     def get_queryset(self):
         from chats.models import Report
@@ -1155,7 +1134,8 @@ class AdminReportListView(generics.ListAPIView):
 
 
 class AdminReportDetailView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = {"GET": "reports.view", "PATCH": "reports.manage"}
 
     def get(self, request, report_id):
         from chats.models import Report
@@ -1164,7 +1144,24 @@ class AdminReportDetailView(APIView):
             report = Report.objects.select_related('reporter', 'reported_user').get(id=report_id)
         except Report.DoesNotExist:
             return Response({'detail': 'Report not found.'}, status=status.HTTP_404_NOT_FOUND)
-        return Response(AdminReportSerializer(report).data)
+        # Reported messages are private: note who read them.
+        log_admin_action(
+            request,
+            action='other',
+            summary=f'Viewed report {report.id}',
+            target_user=report.reported_user,
+            target_type='report',
+            target_id=report.id,
+        )
+        target = report.reported_user
+        return Response({
+            **AdminReportSerializer(report).data,
+            'evidence': EvidenceSerializer(
+                report.evidence.select_related('sender'), many=True
+            ).data,
+            'previous_bans': target.bans.count(),
+            'previous_warnings': target.warnings_received.count(),
+        })
 
     def patch(self, request, report_id):
         from chats.models import Report
@@ -1174,25 +1171,42 @@ class AdminReportDetailView(APIView):
         except Report.DoesNotExist:
             return Response({'detail': 'Report not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        serializer = AdminReportUpdateSerializer(data=request.data)
+        serializer = ReportDecisionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        action = data.get('action')
+        target = report.reported_user
 
-        old_status = report.status
-        report.status = data['status']
-        notes_extra = (data.get('resolution_notes') or '').strip()
-        if notes_extra:
-            stamp = timezone.now().isoformat()
-            addition = f'\n[staff {request.user.exi_id} @ {stamp}] {notes_extra}'
-            report.notes = (report.notes or '') + addition
-        report.save(update_fields=['status', 'notes'])
+        # Before anything is saved: a refused ban leaves the report as it was.
+        if action in ('warn', 'ban'):
+            if action == 'ban' and not can(request.user, 'users.ban'):
+                return Response(
+                    {'detail': 'You cannot ban accounts.'}, status=status.HTTP_403_FORBIDDEN
+                )
+            if target.id == request.user.id:
+                return Response(
+                    {'detail': 'You cannot decide on your own account.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            refused = refuse_target(request.user, target)
+            if refused is not None:
+                return refused
 
-        banned = False
-        if data.get('ban_user'):
-            target = report.reported_user
-            if target.id != request.user.id and not (target.is_superuser and not request.user.is_superuser):
-                _admin_ban_user(target, reason=f'Report {report.id}')
-                banned = True
+        with transaction.atomic():
+            old_status = report.status
+            report.status = data['status']
+            notes_extra = (data.get('resolution_notes') or '').strip()
+            if notes_extra:
+                stamp = timezone.now().isoformat()
+                addition = f'\n[staff {request.user.exi_id} @ {stamp}] {notes_extra}'
+                report.notes = (report.notes or '') + addition
+            report.save(update_fields=['status', 'notes'])
+
+            if action == 'ban':
+                ban = ban_user(
+                    target, by=request.user, reason=data['reason'],
+                    hours=data.get('hours'), report=report,
+                )
                 log_admin_action(
                     request,
                     action='user_ban',
@@ -1200,33 +1214,41 @@ class AdminReportDetailView(APIView):
                     target_user=target,
                     target_type='report',
                     target_id=report.id,
-                    metadata={'report_id': str(report.id)},
+                    metadata={
+                        'report_id': str(report.id),
+                        'ban_id': ban.id,
+                        'reason': ban.reason,
+                        'hours': data.get('hours'),
+                    },
                 )
+            elif action == 'warn':
+                warn_user(target, by=request.user, reason=data['reason'], report=report)
 
-        action_map = {
-            'reviewed': 'report_review',
-            'resolved': 'report_resolve',
-            'pending': 'moderation_action',
-        }
-        log_admin_action(
-            request,
-            action=action_map.get(report.status, 'moderation_action'),
-            summary=f'Report {report.id}: {old_status} → {report.status}',
-            target_user=report.reported_user,
-            target_type='report',
-            target_id=report.id,
-            metadata={
-                'old_status': old_status,
-                'new_status': report.status,
-                'banned': banned,
-            },
-        )
+            action_map = {
+                'reviewed': 'report_review',
+                'resolved': 'report_resolve',
+                'pending': 'moderation_action',
+            }
+            log_admin_action(
+                request,
+                action='report_dismiss' if action == 'dismiss' else action_map[report.status],
+                summary=f'Report {report.id}: {old_status} → {report.status}',
+                target_user=target,
+                target_type='report',
+                target_id=report.id,
+                metadata={
+                    'old_status': old_status,
+                    'new_status': report.status,
+                    'decision': action,
+                },
+            )
 
         return Response(
             {
                 'detail': 'Report updated.',
                 'report': AdminReportSerializer(report).data,
-                'user_banned': banned,
+                'user_banned': action == 'ban',
+                'user_warned': action == 'warn',
             }
         )
 
@@ -1234,7 +1256,8 @@ class AdminReportDetailView(APIView):
 class AdminModerationOverviewView(APIView):
     """Basic moderation dashboard counters."""
 
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "dashboard.view"
 
     def get(self, request):
         from chats.models import Report
@@ -1268,8 +1291,10 @@ class AdminModerationOverviewView(APIView):
 
 
 class AdminActivityLogListView(generics.ListAPIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "audit.view"
     serializer_class = AdminActivityLogSerializer
+    pagination_class = AdminPagination
 
     def get_queryset(self):
         qs = AdminActivityLog.objects.select_related('actor', 'target_user').all()
@@ -1288,7 +1313,8 @@ class AdminActivityLogListView(generics.ListAPIView):
 class AdminAnalyticsView(APIView):
     """Usage analytics aggregated from existing tables."""
 
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "analytics.view"
 
     def get(self, request):
         from chats.models import Call, Conversation, Message, Report
@@ -8650,7 +8676,8 @@ class BusinessVerificationDecisionView(APIView):
     The step that turns "under review" into the verified seal, after someone
     has looked at the proof document.
     """
-    permission_classes = [permissions.IsAdminUser]
+    permission_classes = [AdminPermission]
+    admin_permission = "business.verify"
 
     def post(self, request, user_id):
         biz_user = User.objects.filter(id=user_id, is_business=True).first()
@@ -8680,6 +8707,15 @@ class BusinessVerificationDecisionView(APIView):
                 "verified": decision == "approve",
                 "verification_note": "" if decision == "approve" else note,
             },
+        )
+        log_admin_action(
+            request,
+            action="moderation_action",
+            summary=f"Business {biz_user.exi_id}: verification {decision}",
+            target_user=biz_user,
+            target_type="business",
+            target_id=biz_user.id,
+            metadata={"decision": decision, "note": note},
         )
         return Response({
             "detail": "Business verified." if decision == "approve" else "Business verification rejected.",

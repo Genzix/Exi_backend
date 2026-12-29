@@ -1222,6 +1222,7 @@ class DeleteAccountSerializer(serializers.Serializer):
 class AdminUserListSerializer(serializers.ModelSerializer):
     reports_received_count = serializers.IntegerField(read_only=True, required=False)
     reports_filed_count = serializers.IntegerField(read_only=True, required=False)
+    admin_role = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -1236,6 +1237,7 @@ class AdminUserListSerializer(serializers.ModelSerializer):
             'is_active',
             'is_staff',
             'is_superuser',
+            'admin_role',
             'is_online',
             'is_business',
             'profile_setup_complete',
@@ -1246,6 +1248,11 @@ class AdminUserListSerializer(serializers.ModelSerializer):
             'reports_filed_count',
         ]
         read_only_fields = fields
+
+    def get_admin_role(self, obj):
+        from .admin_roles import role_of
+
+        return role_of(obj)
 
 
 class AdminUserDetailSerializer(AdminUserListSerializer):
@@ -1280,20 +1287,19 @@ class AdminUserDetailSerializer(AdminUserListSerializer):
 
 
 class AdminUserUpdateSerializer(serializers.Serializer):
-    is_active = serializers.BooleanField(required=False)
-    is_staff = serializers.BooleanField(required=False)
     display_name = serializers.CharField(required=False, allow_blank=True, max_length=50)
     full_name = serializers.CharField(required=False, allow_blank=True, max_length=100)
 
-
-class AdminBanSerializer(serializers.Serializer):
-    reason = serializers.CharField(required=False, allow_blank=True, max_length=255)
-
-
-class AdminReportUpdateSerializer(serializers.Serializer):
-    status = serializers.ChoiceField(choices=['pending', 'reviewed', 'resolved'])
-    resolution_notes = serializers.CharField(required=False, allow_blank=True, max_length=2000)
-    ban_user = serializers.BooleanField(required=False, default=False)
+    def validate(self, data):
+        if 'is_staff' in self.initial_data:
+            raise serializers.ValidationError(
+                {'is_staff': 'Staff access is given with PUT /api/admin/staff/<id>/role/.'}
+            )
+        if 'is_active' in self.initial_data:
+            raise serializers.ValidationError(
+                {'is_active': 'Use /api/admin/users/<id>/ban/ or /unban/.'}
+            )
+        return data
 
 
 class AdminActivityLogSerializer(serializers.ModelSerializer):
