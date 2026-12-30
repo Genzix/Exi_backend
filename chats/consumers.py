@@ -727,6 +727,7 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             )
         elif att_type in ("business", "business_card"):
             biz_id = att_payload.get("business_id")
+            from accounts.business_card import shows_seal
             from accounts.user_preferences import get_section_preferences, update_section_preferences
             from django.contrib.auth import get_user_model
             User = get_user_model()
@@ -760,7 +761,7 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
                     "can_enquire": True,
                     "recommended_by_id": user_id,
                     "rating": biz_prefs.get("rating", 4.9),
-                    "is_verified": biz_prefs.get("verified", True),
+                    "is_verified": shows_seal(biz_user, biz_prefs),
                     "created_at": timezone.now().isoformat(),
                 }),
                 message_type="business",

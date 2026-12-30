@@ -25,6 +25,7 @@ def check_and_deliver_time_capsules():
     time has arrived, transitions them from 'scheduled' to 'sent', marks them unlocked,
     broadcasts WebSocket events, and sends notifications to recipients.
     """
+    from adminpanel.models import DisabledGroup
     from chats.models import Message, ConversationParticipant, Notification
     from chats.serializers import MessageSerializer
     from chats.utils import notify_new_message, _sender_display_name
@@ -34,6 +35,11 @@ def check_and_deliver_time_capsules():
         is_scheduled=True,
         scheduled_for__lte=now,
         status='scheduled'
+    ).exclude(
+        # Held while staff have the group disabled; sent if it is restored.
+        conversation_id__in=DisabledGroup.objects.filter(
+            ended_at__isnull=True
+        ).values('conversation_id')
     ).select_related('conversation', 'sender')
 
     count = 0

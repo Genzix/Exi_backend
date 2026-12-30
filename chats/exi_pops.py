@@ -68,7 +68,12 @@ def catalogue():
 
 def pop_content(data, now_iso):
     """The JSON stored in Message.content for an EXI Pop."""
+    # A GIF or animated reaction from the admin panel. Only its id: the link
+    # is made when the message is read. An app that doesn't know it plays
+    # `pop_type` as always.
+    media = {"media_id": data["media_id"]} if data.get("media_id") else {}
     return {
+        **media,
         "attachment_type": "exi_pop",
         "pop_type": data.get("pop_type", "confetti"),
         "text": data.get("content", ""),

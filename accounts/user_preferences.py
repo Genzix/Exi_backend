@@ -1579,129 +1579,260 @@ def create_chat_backup(user, include_videos=True):
     }
 
 
-def restore_chat_backup(user, backup_data):
-    """Idempotently restore user settings, conversations, participants, and messages from backup_data."""
-    import uuid as _uuid
+# ---------- Restoring a backup ----------
+#
+# The backup comes from the user's phone or Drive, so it may have been edited.
+# It can only do what they could do in the app themselves: bring back chats
+# they are in, messages of their own, and settings that are theirs to choose.
+
+# Everything else in a backup (PINs, locks, codes, Google tokens, what others
+# wrote about a business...) is ignored: the server still has its own copy.
+_RESTORABLE_SETTINGS = (
+    "notifications", "chats", "appearance", "storage", "privacy", "calls",
+    "exi_intelligence", "chat_backup", "safety", "exi_help", "location",
+    "group_settings", "exi_card", "health_card_settings", "favorites",
+    "chat_lists", "chat_themes", "profile",
+)
+# Of the "business" section. Not whether it is verified, its rating or
+# recommendations, nor anything pointing at a stored file.
+_RESTORABLE_BUSINESS = {
+    "categories": list,
+    "description": str,
+    "working_hours": dict,
+    "social_links": dict,
+    "present_as_business": bool,
+    "recommendations_enabled": bool,
+}
+# Logs of something that happened, or cards the server vouches for: the app
+# can't send these as it likes, so a backup can't bring them either.
+_UNRESTORABLE_MESSAGES = ("call", "poll", "capsule", "business")
+
+
+def _is_server_only(value, key=""):
+    """Whether [value], stored under [key], is or holds something the server
+    trusts: where a file is kept (it signs links to it), or a secret."""
+    key = str(key).lower()
+    if key == "path" or key.endswith(("_path", "_hash", "_token", "_enc", "_secret", "otp")):
+        return True
+    if isinstance(value, dict):
+        return any(_is_server_only(v, k) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_is_server_only(v) for v in value)
+    return False
+
+
+def _restorable_settings(user_id, data):
+    """What of a backup's settings may be put back."""
+    from .business_card import normalize_card_display
+
+    def fits(section, key, value):
+        """The same kind of value as the default, where there is one."""
+        default = DEFAULT_PREFERENCES.get(section, {}).get(key)
+        return default is None or type(value) is type(default)
+
+    clean = {}
+    for section in _RESTORABLE_SETTINGS:
+        values = data.get(section)
+        if isinstance(values, dict):
+            clean[section] = {
+                key: value for key, value in values.items()
+                if not _is_server_only(value, key) and fits(section, key, value)
+            }
+
+    business = data.get("business")
+    if isinstance(business, dict):
+        kept = {
+            key: business[key] for key, kind in _RESTORABLE_BUSINESS.items()
+            if isinstance(business.get(key), kind) and not _is_server_only(business[key])
+        }
+        if "categories" in kept:
+            kept["categories"] = [
+                str(c).strip()[:50] for c in kept["categories"] if str(c).strip()
+            ][:10]
+        if "description" in kept:
+            kept["description"] = kept["description"].strip()[:300]
+        if isinstance(business.get("card_display"), dict):
+            current = get_section_preferences(user_id, "business") or {}
+            kept["card_display"] = normalize_card_display(
+                business["card_display"], base=current.get("card_display")
+            )
+        clean["business"] = kept
+    return {section: values for section, values in clean.items() if values}
+
+
+def _backup_uuid(value):
+    try:
+        return uuid.UUID(str(value))
+    except ValueError:
+        return uuid.uuid4()
+
+
+def _backup_int(value, highest):
+    """[value] as a whole number from 1 to [highest], else None."""
+    ok = isinstance(value, int) and not isinstance(value, bool) and 0 < value <= highest
+    return value if ok else None
+
+
+def _restored_conversation(user, item):
+    """The chat [item] of a backup is about, with [user] in it, or None when
+    it isn't theirs to open."""
     from django.contrib.auth import get_user_model
-    from django.utils.dateparse import parse_datetime
-    from chats.models import Conversation, ConversationParticipant, Message
-    from chats.group_views import _save_group_meta
+    from accounts.utils import can_message
+    from chats.group_views import _clean_description, _clean_group_name
+    from chats.group_views import _default_group_meta, _save_group_meta
+    from chats.models import Conversation, ConversationParticipant
+    from chats.utils import is_blocked
+    from chats.views import open_direct_conversation
 
+    chat_id = _backup_uuid(item.get("conversation_id"))
+    chat = Conversation.objects.filter(id=chat_id).first()
+    if chat is not None:
+        mine = ConversationParticipant.objects.filter(conversation=chat, user=user)
+        if chat.type != "direct":
+            # In a group this means they left or were removed; in a direct
+            # chat, only that they took it off their own list.
+            mine = mine.filter(deleted_at__isnull=True)
+        return chat if mine.exists() else None
+
+    # Gone from the server: made again.
+    timer = _backup_int(item.get("disappearing_duration"), 365 * 86400)
+    if item.get("type") == "group":
+        # As a new group of their own: a backup doesn't prove who ran the old
+        # one, and the others would have to be asked.
+        meta = item.get("group_meta") if isinstance(item.get("group_meta"), dict) else {}
+        chat = Conversation.objects.create(id=chat_id, type="group", disappearing_duration=timer)
+        ConversationParticipant.objects.create(conversation=chat, user=user)
+        name = _clean_group_name(meta.get("name"))[0] or "Group"
+        description = _clean_description(meta.get("description"))[0] or ""
+        _save_group_meta(chat.id, _default_group_meta(name, user.id, description))
+        return chat
+
+    info = item.get("other_participant")
+    info = info if isinstance(info, dict) else {}
     User = get_user_model()
+    other = None
+    for field in ("exi_id", "phone", "id"):
+        value = info.get(field)
+        if other is None and value and isinstance(value, (str, int)) and (
+            field != "id" or str(value).isdecimal()
+        ):
+            other = User.objects.filter(**{field: value}).first()
+    if other is None or other == user:
+        # Their account is gone: only this person's side is left.
+        chat = Conversation.objects.create(id=chat_id, disappearing_duration=timer)
+        ConversationParticipant.objects.create(conversation=chat, user=user)
+        return chat
+    if is_blocked(user, other) or not can_message(user, other):
+        return None
+    have_one = Conversation.objects.filter(type="direct", participants=user).filter(
+        participants=other
+    ).exists()
+    if not have_one:
+        chat = Conversation.objects.create(id=chat_id, disappearing_duration=timer)
+        ConversationParticipant.objects.create(conversation=chat, user=user)
+        # Off the other's list until something is really sent to them.
+        ConversationParticipant.objects.create(
+            conversation=chat, user=other, deleted_at=timezone.now()
+        )
+    return open_direct_conversation(user, other)[0]
 
-    # 1. Restore user preferences (preserving live Google Drive OAuth tokens)
+
+def _restore_message(user, chat, item):
+    """Put back one of [user]'s own messages. False when it isn't one, or
+    its time in a disappearing chat is over."""
+    from django.utils.dateparse import parse_datetime
+    from chats.models import Message
+
+    if item.get("is_me") is not True:
+        return False
+    kind = item.get("message_type") or "text"
+    if kind in _UNRESTORABLE_MESSAGES or kind not in dict(Message.MESSAGE_TYPES):
+        return False
+
+    now = timezone.now()
+    try:
+        sent_at = parse_datetime(str(item.get("created_at") or "")) or now
+        if timezone.is_naive(sent_at):
+            sent_at = timezone.make_aware(sent_at)
+        sent_at = min(sent_at, now)
+    except (ValueError, OverflowError):
+        sent_at = now
+    expires_at = None
+    if chat.disappearing_duration:
+        expires_at = sent_at + timedelta(seconds=chat.disappearing_duration)
+        if expires_at <= now:
+            return False
+
+    def text(key, longest=None):
+        value = item.get(key)
+        return value[:longest] if isinstance(value, str) else ""
+
+    is_encrypted = item.get("is_encrypted") is True
+    message = Message.objects.create(
+        id=_backup_uuid(item.get("id")),
+        conversation=chat,
+        sender=user,
+        content=text("content"),
+        is_encrypted=is_encrypted,
+        ciphertext=text("ciphertext"),
+        encryption_version=_backup_int(item.get("encryption_version"), 32767) or 0,
+        sender_device_id=text("sender_device_id", 64),
+        message_type=kind,
+        status=item["status"] if item.get("status") in ("sent", "delivered", "read") else "sent",
+        attachment_name=text("attachment_name", 255),
+        attachment_mime_type=text("attachment_mime_type", 100),
+        attachment_size=_backup_int(item.get("attachment_size"), 2 ** 40),
+        expires_at=expires_at,
+    )
+    Message.objects.filter(id=message.id).update(created_at=sent_at)
+    return True
+
+
+def restore_chat_backup(user, backup_data):
+    """Put back the user's settings, chats and own messages from a backup.
+    Safe to repeat: what is still on the server is left as it is."""
+    from chats.models import ConversationParticipant, Message
+    from chats.utils import check_send_permission
+
     settings_data = backup_data.get("settings")
     if isinstance(settings_data, dict):
-        clean_settings = json.loads(json.dumps(settings_data))
-        clean_settings.pop("google_drive", None)
-        if clean_settings:
-            update_user_preferences(user.id, clean_settings)
+        # A copy, so nothing here is shared with the caller's data.
+        clean = _restorable_settings(user.id, json.loads(json.dumps(settings_data)))
+        if clean:
+            update_user_preferences(user.id, clean)
 
-    restored_conversations = 0
-    restored_messages = 0
-    skipped_messages = 0
-
-    conversations = backup_data.get("conversations") or []
+    chats = restored = skipped = 0
+    items = backup_data.get("conversations")
     with transaction.atomic():
-        for conv_item in conversations:
-            if not isinstance(conv_item, dict):
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
                 continue
-            raw_cid = conv_item.get("conversation_id")
-            try:
-                conv_uuid = _uuid.UUID(str(raw_cid))
-            except Exception:
-                conv_uuid = _uuid.uuid4()
-
-            conv_type = conv_item.get("type") if conv_item.get("type") in ("direct", "group") else "direct"
-            conv, _ = Conversation.objects.get_or_create(
-                id=conv_uuid,
-                defaults={
-                    "type": conv_type,
-                    "disappearing_duration": conv_item.get("disappearing_duration"),
-                },
-            )
-            restored_conversations += 1
-
-            participant, _ = ConversationParticipant.objects.get_or_create(
-                conversation=conv,
-                user=user,
-            )
-            participant.deleted_at = None
-            participant.is_archived = bool(conv_item.get("is_archived", False))
-            participant.is_pinned = bool(conv_item.get("is_pinned", False))
-            participant.is_muted = bool(conv_item.get("is_muted", False))
-            participant.save(
-                update_fields=["deleted_at", "is_archived", "is_pinned", "is_muted"]
+            chat = _restored_conversation(user, item)
+            if chat is None:
+                continue
+            chats += 1
+            ConversationParticipant.objects.filter(conversation=chat, user=user).update(
+                deleted_at=None,
+                is_archived=bool(item.get("is_archived", False)),
+                is_pinned=bool(item.get("is_pinned", False)),
+                is_muted=bool(item.get("is_muted", False)),
             )
 
-            other_info = conv_item.get("other_participant")
-            if conv_type == "direct" and isinstance(other_info, dict):
-                other_user = None
-                if other_info.get("exi_id"):
-                    other_user = User.objects.filter(exi_id=other_info["exi_id"]).first()
-                if not other_user and other_info.get("phone"):
-                    other_user = User.objects.filter(phone=other_info["phone"]).first()
-                if not other_user and other_info.get("id"):
-                    other_user = User.objects.filter(id=other_info["id"]).first()
-                if other_user and other_user.id != user.id:
-                    ConversationParticipant.objects.get_or_create(
-                        conversation=conv,
-                        user=other_user,
-                    )
-
-            if conv_type == "group" and isinstance(conv_item.get("group_meta"), dict):
-                try:
-                    _save_group_meta(conv.id, conv_item["group_meta"])
-                except Exception:
-                    pass
-
-            for msg_item in conv_item.get("messages") or []:
-                if not isinstance(msg_item, dict):
+            messages = item.get("messages")
+            # Blocked, or the group is disabled: nothing new goes in.
+            may_write = check_send_permission(user, chat)[0]
+            for message in messages if isinstance(messages, list) else []:
+                if not isinstance(message, dict):
                     continue
-                raw_mid = msg_item.get("id")
-                try:
-                    msg_uuid = _uuid.UUID(str(raw_mid))
-                except Exception:
-                    msg_uuid = _uuid.uuid4()
-
-                if Message.objects.filter(id=msg_uuid).exists():
-                    skipped_messages += 1
-                    continue
-
-                sender = user if msg_item.get("is_me") else None
-                if not sender and msg_item.get("sender_exi_id"):
-                    sender = User.objects.filter(exi_id=msg_item["sender_exi_id"]).first()
-                if not sender and msg_item.get("sender_phone"):
-                    sender = User.objects.filter(phone=msg_item["sender_phone"]).first()
-                if not sender and msg_item.get("sender_id"):
-                    sender = User.objects.filter(id=msg_item["sender_id"]).first()
-                if not sender:
-                    sender = user
-
-                created_dt = parse_datetime(str(msg_item.get("created_at") or ""))
-                msg_obj = Message.objects.create(
-                    id=msg_uuid,
-                    conversation=conv,
-                    sender=sender,
-                    content=msg_item.get("content") or "",
-                    is_encrypted=bool(msg_item.get("is_encrypted", False)),
-                    ciphertext=msg_item.get("ciphertext") or "",
-                    encryption_version=int(msg_item.get("encryption_version") or 0),
-                    sender_device_id=msg_item.get("sender_device_id") or "",
-                    message_type=msg_item.get("message_type") or "text",
-                    status=msg_item.get("status") or "sent",
-                    attachment_name=msg_item.get("attachment_name") or "",
-                    attachment_mime_type=msg_item.get("attachment_mime_type") or "",
-                    attachment_size=msg_item.get("attachment_size"),
-                )
-                if created_dt:
-                    Message.objects.filter(id=msg_obj.id).update(created_at=created_dt)
-                restored_messages += 1
+                if Message.objects.filter(id=_backup_uuid(message.get("id"))).exists():
+                    skipped += 1
+                elif may_write and _restore_message(user, chat, message):
+                    restored += 1
 
     return {
-        "total_conversations_restored": restored_conversations,
-        "total_messages_restored": restored_messages,
-        "skipped_existing_messages": skipped_messages,
+        "total_conversations_restored": chats,
+        "total_messages_restored": restored,
+        "skipped_existing_messages": skipped,
     }
 
 
@@ -3169,6 +3300,10 @@ def accept_group_invitation(user, invitation_id):
         target_inv["status"] = "expired"
         _save_user_invitations(user.id, invitations)
         return False, "Group no longer exists.", None
+
+    from chats.utils import GROUP_DISABLED, group_is_disabled
+    if group_is_disabled(conv.id):
+        return False, GROUP_DISABLED, None
 
     p, created = ConversationParticipant.objects.get_or_create(
         conversation=conv,

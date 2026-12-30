@@ -86,6 +86,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # Maintenance mode, and features switched off in the admin panel.
+    'adminpanel.services.AppSettingsMiddleware',
 ]
 
 ROOT_URLCONF = 'exi_chat_backend.urls'

@@ -401,10 +401,13 @@ def start_group_call(user, conversation, call_type):
 def _start(user, conversation, call_type):
     from .call_lifecycle import supersede_own_calls
     from .models import Call, CallParticipant, Conversation, ConversationParticipant
+    from .utils import GROUP_DISABLED, group_is_disabled
 
     now = timezone.now()
     with transaction.atomic():
         Conversation.objects.select_for_update().filter(id=conversation.id).first()
+        if group_is_disabled(conversation.id):
+            raise GroupCallError(GROUP_DISABLED, 'group_disabled', http.HTTP_403_FORBIDDEN)
         existing = live_group_call(conversation.id, lock=True)
 
         busy = supersede_own_calls(user, exclude_call_id=existing.id if existing else None)

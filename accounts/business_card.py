@@ -115,14 +115,30 @@ def is_verified(prefs):
     Whether to show the verified seal.
 
     A business that went through step-wise onboarding is verified only once
-    approved. One set up through the old one-call ``business/setup/`` has no
-    onboarding record; it keeps the ``verified`` flag it always had.
+    approved. One without an onboarding record goes by its ``verified`` flag;
+    those from before ``start_unverified`` have none, and keep the seal.
     """
     prefs = prefs or {}
     onboarding = prefs.get("onboarding") or {}
     if onboarding.get("verification_status"):
         return onboarding["verification_status"] == VERIFICATION_VERIFIED
     return bool(prefs.get("verified", True))
+
+
+def start_unverified(user):
+    """[user] is turning into a business without the onboarding: no seal
+    until staff approve it. Call before saving ``is_business``."""
+    from .user_preferences import get_section_preferences, update_section_preferences
+
+    prefs = get_section_preferences(user.id, "business") or {}
+    if not (prefs.get("onboarding") or {}).get("verification_status"):
+        update_section_preferences(user.id, "business", {"verified": auto_verify_enabled()})
+
+
+def shows_seal(user, prefs):
+    """Whether a card about [user] sent in a chat gets the seal. [user] may
+    be None: a card can name a business that isn't on EXI."""
+    return bool(user is not None and user.is_business and is_verified(prefs))
 
 
 # ---------------------------------------------------------------------------

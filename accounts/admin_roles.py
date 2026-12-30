@@ -31,7 +31,8 @@ ROLES = {
             "dashboard.view", "analytics.view",
             "users.view", "users.edit", "users.ban", "users.logout",
             "reports.view", "reports.manage",
-            "business.verify", "audit.view", "staff.manage",
+            "business.verify", "tickets.manage", "audit.view", "staff.manage",
+            "settings.manage", "announcements.manage", "pops.manage",
         ),
     },
     "moderator": {
@@ -44,7 +45,7 @@ ROLES = {
     },
     "support": {
         "label": "Support",
-        "permissions": ("users.view", "users.logout"),
+        "permissions": ("users.view", "users.logout", "tickets.manage"),
     },
     "business_reviewer": {
         "label": "Business Reviewer",

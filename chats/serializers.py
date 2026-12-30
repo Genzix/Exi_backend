@@ -441,6 +441,12 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
                             # Readable: each memory gets a signed link,
                             # never the storage key.
                             data['memories'] = reveal_memories(obj, data.get('memories'), request)
+                    elif mtype == 'exi_pop':
+                        if data.get('media_id'):
+                            from adminpanel.services import pop_media_payload
+                            data['media'] = pop_media_payload(
+                                data['media_id'], self.context.get('request')
+                            )
                     elif mtype == 'business':
                         data.setdefault('can_chat', True)
                         data.setdefault('can_view_catalog', True)
@@ -1084,6 +1090,15 @@ class ExiPopAttachmentSerializer(serializers.Serializer):
     seed = serializers.IntegerField(required=False, default=0)
     combo = serializers.IntegerField(required=False, default=1, min_value=1, max_value=999)
     interactive_data = serializers.DictField(required=False, default=dict)
+    # One of GET /api/pops/media/.
+    media_id = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+
+    def validate_media_id(self, value):
+        from adminpanel.services import can_send_pop_media
+
+        if value is not None and not can_send_pop_media(value):
+            raise serializers.ValidationError("This GIF or reaction is no longer available.")
+        return value
 
 
 class PollCreateSerializer(serializers.Serializer):

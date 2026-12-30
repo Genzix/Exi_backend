@@ -1740,6 +1740,8 @@ class ChatAttachmentMenuView(APIView):
                 "pop_categories": [{"id": c, "name": n} for c, n in EXI_POP_CATEGORIES],
                 "intensities": [{"id": i, "name": n} for i, n in EXI_POP_INTENSITIES],
                 "action_endpoint": f"/api/chats/{chat_id}/attachments/exi-pop/",
+                # GIFs and animated reactions; send one with its `media_id`.
+                "media_endpoint": "/api/pops/media/",
             },
             {
                 "id": "poll",
@@ -2113,6 +2115,7 @@ class ChatAttachmentSendView(APIView):
             if not biz_user and biz_exi_id:
                 biz_user = User.objects.filter(exi_id=biz_exi_id).first()
 
+            from accounts.business_card import shows_seal
             from accounts.user_preferences import get_section_preferences, update_section_preferences
             biz_prefs = {}
             if biz_user:
@@ -2152,7 +2155,7 @@ class ChatAttachmentSendView(APIView):
                 "rating": biz_prefs.get("rating", 4.9),
                 "review_count": biz_prefs.get("review_count", 0),
                 "recommendation_count": biz_prefs.get("recommendation_count", 1),
-                "is_verified": biz_prefs.get("verified", True),
+                "is_verified": shows_seal(biz_user, biz_prefs),
                 "avatar_url": avatar_url,
                 "note": note_text,
                 "personal_message": note_text,
@@ -3452,6 +3455,10 @@ class MessageEditDeleteView(APIView):
         if content is None:
             return Response({"detail": "Content is required."}, status=status.HTTP_400_BAD_REQUEST)
             
+        from .utils import GROUP_DISABLED, group_is_disabled
+        if group_is_disabled(msg.conversation_id):
+            return Response({"detail": GROUP_DISABLED}, status=status.HTTP_403_FORBIDDEN)
+
         msg.content = content
         msg.save(update_fields=["content"])
         
@@ -3565,6 +3572,12 @@ class InitiateCallView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        from adminpanel.services import refuse_if_off
+
+        is_video = request.data.get('call_type') == 'video'
+        refused = refuse_if_off('video_calls_enabled' if is_video else 'voice_calls_enabled')
+        if refused is not None:
+            return refused
         try:
             is_group = Conversation.objects.filter(
                 id=request.data.get('chat_id'), type='group'

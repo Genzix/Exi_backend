@@ -243,6 +243,11 @@ class RegisterView(APIView):
         if not allowed:
             return too_many_requests("Too many registration attempts.", retry_after)
 
+        from adminpanel.services import refuse_if_off
+        refused = refuse_if_off("registrations_enabled")
+        if refused is not None:
+            return refused
+
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
@@ -904,9 +909,9 @@ from django.db.models.functions import TruncDate
 from django.utils import timezone
 from django.db import transaction
 
-from adminpanel.pagination import AdminPagination
 from adminpanel.serializers import BanInputSerializer, EvidenceSerializer, ReportDecisionSerializer
-from adminpanel.services import ban_user, unban_user, warn_user
+from adminpanel.services import ban_user, banned_users, open_ticket, unban_user, warn_user
+from adminpanel.views import AdminPagination
 from .admin_roles import AdminPermission, can, refuse_target
 from .models import AdminActivityLog, UserDevice
 from .serializers import (
@@ -1163,13 +1168,29 @@ class AdminReportDetailView(APIView):
             'previous_warnings': target.warnings_received.count(),
         })
 
+    @transaction.atomic
     def patch(self, request, report_id):
         from chats.models import Report
 
         try:
-            report = Report.objects.select_related('reporter', 'reported_user').get(id=report_id)
+            # Locked, so of two moderators deciding at once the second waits
+            # here and then finds it settled.
+            report = (
+                Report.objects.select_for_update(of=('self',))
+                .select_related('reporter', 'reported_user')
+                .get(id=report_id)
+            )
         except Report.DoesNotExist:
             return Response({'detail': 'Report not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if report.status == 'resolved':
+            return Response(
+                {
+                    'detail': 'This report was already decided.',
+                    'report': AdminReportSerializer(report).data,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
 
         serializer = ReportDecisionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -1265,7 +1286,7 @@ class AdminModerationOverviewView(APIView):
         pending = Report.objects.filter(status='pending').count()
         reviewed = Report.objects.filter(status='reviewed').count()
         resolved = Report.objects.filter(status='resolved').count()
-        banned_users = User.objects.filter(is_active=False).count()
+        banned_count = banned_users().count()
         recent_reports = Report.objects.select_related(
             'reporter', 'reported_user'
         ).order_by('-created_at')[:10]
@@ -1282,7 +1303,7 @@ class AdminModerationOverviewView(APIView):
                 'pending_reports': pending,
                 'reviewed_reports': reviewed,
                 'resolved_reports': resolved,
-                'banned_users': banned_users,
+                'banned_users': banned_count,
                 'active_users': User.objects.filter(is_active=True).count(),
                 'online_users': User.objects.filter(is_online=True, is_active=True).count(),
                 'recent_reports': AdminReportSerializer(recent_reports, many=True).data,
@@ -1380,7 +1401,7 @@ class AdminAnalyticsView(APIView):
                 'totals': {
                     'users': users_total,
                     'active_users': users_active,
-                    'banned_users': users_total - users_active,
+                    'banned_users': banned_users().count(),
                     'new_users': users_new,
                     'messages': messages_total,
                     'messages_in_period': messages_period,
@@ -4167,6 +4188,13 @@ class BusinessSetupView(APIView):
         if not business_name:
             return Response({"detail": "business_name is required."}, status=status.HTTP_400_BAD_REQUEST)
 
+        if not user.is_business:
+            from adminpanel.services import refuse_if_off
+            refused = refuse_if_off("business_registration_enabled")
+            if refused is not None:
+                return refused
+            business_card.start_unverified(user)
+
         user.is_business = True
         user.business_name = business_name[:100]
         if request.data.get("business_address"):
@@ -4904,7 +4932,7 @@ class BusinessRecommendView(APIView):
         from django.utils import timezone
         from django.db.models import F
         from chats.models import Conversation, ConversationParticipant, Message
-        from chats.utils import broadcast_chat_message, notify_new_message
+        from chats.utils import broadcast_chat_message, group_is_disabled, notify_new_message
 
         biz_user = self._resolve_business_user(request, business_id)
 
@@ -5031,6 +5059,8 @@ class BusinessRecommendView(APIView):
                 ConversationParticipant.objects.get(
                     conversation_id=cid, user=request.user, deleted_at__isnull=True
                 )
+                if group_is_disabled(cid):
+                    continue
                 msg = Message.objects.create(
                     conversation_id=cid,
                     sender=request.user,
@@ -5714,21 +5744,13 @@ class ReportProblemView(APIView):
         if not description:
             return Response({"detail": "description is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Store in cache for demo; production would write to DB or Zendesk
-        import uuid
-        ticket_id = f"EXI-{str(uuid.uuid4())[:8].upper()}"
-        cache.set(f"problem_report:{ticket_id}", {
-            "ticket_id": ticket_id,
-            "user_id": request.user.id,
-            "category": category,
-            "description": description[:2000],
-            "submitted_at": timezone.now().isoformat(),
-            "status": "submitted",
-        }, timeout=86400 * 30)
+        ticket = open_ticket(
+            request.user, kind="problem", category=category, message=description
+        )
 
         return Response({
             "detail": "Problem report submitted successfully. Our team will review it.",
-            "ticket_id": ticket_id,
+            "ticket_id": ticket.ticket_id,
             "status": "submitted",
         }, status=status.HTTP_201_CREATED)
 
@@ -5761,20 +5783,11 @@ class ContactSupportView(APIView):
         if not message:
             return Response({"detail": "message is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        import uuid
-        ticket_id = f"EXI-{str(uuid.uuid4())[:8].upper()}"
-        cache.set(f"support_ticket:{ticket_id}", {
-            "ticket_id": ticket_id,
-            "user_id": request.user.id,
-            "subject": subject[:200],
-            "message": message[:2000],
-            "submitted_at": timezone.now().isoformat(),
-            "status": "open",
-        }, timeout=86400 * 30)
+        ticket = open_ticket(request.user, kind="support", subject=subject, message=message)
 
         return Response({
             "detail": "Support message sent. We'll get back to you within 24 hours.",
-            "ticket_id": ticket_id,
+            "ticket_id": ticket.ticket_id,
             "status": "open",
         }, status=status.HTTP_201_CREATED)
 
@@ -8604,6 +8617,12 @@ class BusinessSubmitView(APIView):
         hours = state["business_hours"]
         verification = state["verification"]
 
+        if not user.is_business:
+            from adminpanel.services import refuse_if_off
+            refused = refuse_if_off("business_registration_enabled")
+            if refused is not None:
+                return refused
+
         user.is_business = True
         user.business_name = details["business_name"][:100]
         user.business_address = contact.get("formatted_address", contact.get("shop_address", ""))[:255]
@@ -8814,6 +8833,10 @@ class GoogleLoginView(APIView):
             user = User.objects.filter(email__iexact=email).first()
 
         if not user:
+            from adminpanel.services import refuse_if_off
+            refused = refuse_if_off("registrations_enabled")
+            if refused is not None:
+                return refused
             raw_phone = str(request.data.get("phone") or request.data.get("phone_number") or "").strip()
             phone = None
             if raw_phone:

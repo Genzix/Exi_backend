@@ -118,3 +118,13 @@ class AdminActivityLogAdmin(admin.ModelAdmin):
         "created_at",
     ]
     raw_id_fields = ["actor", "target_user"]
+
+    # A record of what staff did: nobody writes, changes or deletes it here.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

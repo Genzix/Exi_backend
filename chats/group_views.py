@@ -24,6 +24,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Conversation, ConversationParticipant
+from .utils import GROUP_DISABLED, group_is_disabled
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -393,6 +394,8 @@ def _group_response(conversation, meta, request):
         "is_owner": bool(current_uid) and current_uid == meta.get("owner_id"),
         "can_edit_info": _can_edit_info(current_uid, meta) if current_uid else False,
         "disappearing_duration": conversation.disappearing_duration,
+        # Taken down by staff: read only, nobody can send, call or join.
+        "is_disabled": group_is_disabled(conversation.id),
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
     }
@@ -660,6 +663,8 @@ class GroupMembersView(APIView):
         add_members_perm = (meta.get("permissions") or {}).get("add_members", "admins")
         if add_members_perm != "everyone" and not _is_admin(request.user.id, meta):
             return Response({"detail": "Only admins can add members."}, status=status.HTTP_403_FORBIDDEN)
+        if group_is_disabled(group_id):
+            return Response({"detail": GROUP_DISABLED}, status=status.HTTP_403_FORBIDDEN)
 
         member_ids = request.data.get("member_ids") or []
         if not isinstance(member_ids, list):
@@ -1000,7 +1005,7 @@ class JoinViaInviteView(APIView):
                 matched_meta = meta
                 break
 
-        if not matched_conv:
+        if not matched_conv or group_is_disabled(matched_conv.id):
             return Response({"detail": "Invalid or expired invite link."}, status=status.HTTP_404_NOT_FOUND)
 
         current_count = ConversationParticipant.objects.filter(
@@ -1257,6 +1262,8 @@ class GroupApprovalsView(APIView):
         action = str(action).lower().strip()
 
         if action == "approve":
+            if group_is_disabled(group_id):
+                return Response({"detail": GROUP_DISABLED}, status=status.HTTP_403_FORBIDDEN)
             p, created = ConversationParticipant.objects.get_or_create(
                 conversation=conversation,
                 user=target_user,

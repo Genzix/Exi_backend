@@ -427,10 +427,31 @@ def other_direct_participant(conversation, user):
     return conversation.participants.exclude(id=user.id).first()
 
 
+GROUP_DISABLED = 'This group was disabled by EXI for breaking the rules.'
+
+
+def group_is_disabled(conversation_id):
+    """Taken down by staff (admin panel): nobody can send, call or join."""
+    from adminpanel.models import DisabledGroup
+
+    return DisabledGroup.objects.filter(
+        conversation_id=conversation_id, ended_at__isnull=True
+    ).exists()
+
+
 def check_send_permission(user, conversation):
     """Enforce blocks, chat permissions, and the recipient's message privacy. Returns (ok, detail)."""
     from accounts.utils import can_message
     from .chat_permissions import check_chat_message_permission
+
+    # Sockets already open don't pass the maintenance middleware.
+    from adminpanel.services import app_settings
+
+    config = app_settings()
+    if config['maintenance_mode']:
+        return False, config['maintenance_message']
+    if conversation.type == 'group' and group_is_disabled(conversation.id):
+        return False, GROUP_DISABLED
 
     allowed, detail = check_chat_message_permission(conversation.id, user.id)
     if not allowed:

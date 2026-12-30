@@ -660,6 +660,9 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
             prof_val = validated_data.pop("profession")
             has_prof = True
 
+        if validated_data.get("is_business") and not instance.is_business:
+            from .business_card import start_unverified
+            start_unverified(instance)
         user = super().update(instance, validated_data)
         if has_prof:
             from .user_preferences import update_section_preferences
@@ -673,6 +676,13 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
 
         broadcast_profile_updated(user)
         return user
+
+    def validate_is_business(self, value):
+        if value and not getattr(self.instance, "is_business", False):
+            from adminpanel.services import SWITCHED_OFF, app_settings
+            if not app_settings()["business_registration_enabled"]:
+                raise serializers.ValidationError(SWITCHED_OFF["business_registration_enabled"])
+        return value
 
     def validate_username(self, value):
         if not value:
