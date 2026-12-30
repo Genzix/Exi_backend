@@ -736,7 +736,14 @@ class MyEndorsementsView(APIView):
             .select_related("business")
             .order_by("-updated_at")
         )
-        results = [serialize_endorsement(request, e) for e in rows]
+        now = timezone.now()
+        results = []
+        for e in rows:
+            prefs = get_section_preferences(e.business_id, "business") or {}
+            results.append({
+                **serialize_endorsement(request, e, prefs),
+                "card": own_card(request, e, prefs, now),
+            })
         return Response({"count": len(results), "results": results})
 
 
@@ -752,6 +759,39 @@ def _decay(age):
 
 def _display_name(user):
     return user.display_name or user.full_name or user.username
+
+
+def _card_business(request, biz, prefs):
+    """The business part of a home-screen card."""
+    public = business_card.public_business_fields(request, biz, prefs)
+    return {
+        "id": biz.id,
+        "exi_id": biz.exi_id,
+        "name": _business_name(biz, prefs),
+        "category": public["category"],
+        "city": public["city"],
+        "logo_url": business_card.logo_url(request, biz, prefs, fallback_to_photo=False),
+        "is_verified": public["is_verified"],
+    }
+
+
+def own_card(request, e, prefs, now):
+    """
+    What friends' home screens show for [e], for the recommender's own
+    ("You Recommend"). None once friends no longer see it: its time is up,
+    or it is a private 1-2★ review.
+    """
+    if e.rating and e.rating < MIN_PUBLIC_RATING:
+        return None
+    if e.feed_until is not None and e.feed_until <= now:
+        return None
+    if e.updated_at < now - timedelta(days=FEED_WINDOW_DAYS):
+        return None
+    return {
+        "business": _card_business(request, e.business, prefs),
+        "media": card_media(request, e.business, prefs),
+        "offer": _best_offer(prefs, now.isoformat()),
+    }
 
 
 def build_friend_feed(request, viewer, limit=FEED_DEFAULT_LIMIT):
@@ -824,7 +864,6 @@ def build_friend_feed(request, viewer, limit=FEED_DEFAULT_LIMIT):
         score = sum(weight(e) for e in endorsements) + (OFFER_BONUS if offer else 0)
 
         rated = [e.rating for e in endorsements if e.rating]
-        public = business_card.public_business_fields(request, biz, prefs)
         recommenders = []
         for e in endorsements[:FEED_RECOMMENDERS_SHOWN]:
             r = e.recommender
@@ -843,15 +882,7 @@ def build_friend_feed(request, viewer, limit=FEED_DEFAULT_LIMIT):
 
         conv = conv_with.get(biz.id)
         cards.append({
-            "business": {
-                "id": biz.id,
-                "exi_id": biz.exi_id,
-                "name": _business_name(biz, prefs),
-                "category": public["category"],
-                "city": public["city"],
-                "logo_url": business_card.logo_url(request, biz, prefs, fallback_to_photo=False),
-                "is_verified": public["is_verified"],
-            },
+            "business": _card_business(request, biz, prefs),
             "media": card_media(request, biz, prefs),
             "offer": offer,
             "recommenders": recommenders,

@@ -83,3 +83,25 @@ class EndorsementWindowTests(APITestCase):
     def test_older_recommendations_without_a_window_still_show(self):
         BusinessEndorsement.objects.create(recommender=self.me, business=self.biz, rating=5)
         self.assertEqual(len(self._friend_feed()), 1)
+
+    def _mine(self):
+        self._as(self.me)
+        res = self.client.get("/api/business/endorsements/mine/", secure=True)
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()["results"]
+
+    def test_your_own_card_matches_what_friends_see_and_ends_with_it(self):
+        self._recommend(duration_hours=3)
+        mine = self._mine()[0]["card"]
+        theirs = self._friend_feed()[0]
+        for part in ("business", "media", "offer"):
+            self.assertEqual(mine[part], theirs[part])
+        later = timezone.now() + timedelta(hours=3, minutes=1)
+        with mock.patch("django.utils.timezone.now", return_value=later):
+            row = self._mine()[0]
+        self.assertIsNone(row["card"])
+        self.assertEqual(row["business_exi_id"], self.biz.exi_id)
+
+    def test_a_private_review_has_no_card(self):
+        self._recommend(rating=2)
+        self.assertIsNone(self._mine()[0]["card"])
