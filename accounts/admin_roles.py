@@ -6,8 +6,8 @@ table of its own. Each person holds one role at most. ``is_staff`` and
 admin API.
 
 Holding a role isn't enough either: requests must carry a token from the
-admin login (accounts/admin_auth.py), which always takes the PIN. The app's
-ordinary tokens are refused.
+admin login (accounts/admin_auth.py), which takes the PIN of anyone who has
+set one. The app's ordinary tokens are refused.
 """
 from django.contrib.auth.models import Group
 from django.db import transaction
@@ -85,7 +85,8 @@ def set_role(user, role):
 @receiver(post_delete, sender=TwoStepPin)
 def _no_pin_no_role(sender, instance, **kwargs):
     """Turning the PIN off, or resetting a forgotten one, gives the role up.
-    Otherwise whoever got hold of an SMS code could choose a new PIN."""
+    Otherwise whoever got hold of an SMS code could get past the PIN of
+    someone who chose to have one."""
     User.groups.through.objects.filter(
         user_id=instance.user_id, group__name__startswith=GROUP_PREFIX
     ).delete()

@@ -23,7 +23,7 @@ from .admin_roles import (
 from .models import UserDevice, normalize_phone
 from .serializers import LoginSerializer
 from .sessions import device_for_claims, end_sessions, start_session
-from .two_step import check_pin, get_two_step
+from .two_step import check_pin
 from .utils import (
     clear_login_failures,
     get_login_lockout,
@@ -86,6 +86,8 @@ class AdminLoginView(APIView):
     POST /api/admin/auth/login/  {"phone", "otp", "two_step_pin"}
     → {"access", "expires_in", "staff"}
 
+    The PIN is only asked of those who have turned two-step verification on.
+
     There is no refresh token: when the session runs out, log in again.
     """
     authentication_classes = []
@@ -116,12 +118,6 @@ class AdminLoginView(APIView):
             _log_failed_login(request, phone, "no admin role")
             return Response(
                 {"detail": "This account has no admin access."}, status=status.HTTP_403_FORBIDDEN
-            )
-        if get_two_step(user) is None:
-            _log_failed_login(request, phone, "no PIN set")
-            return Response(
-                {"detail": "Admin access needs a two-step verification PIN on the account."},
-                status=status.HTTP_403_FORBIDDEN,
             )
         pin = request.data.get("two_step_pin") or request.data.get("pin")
         refused = check_pin(user, pin)
@@ -258,12 +254,5 @@ class AdminStaffRoleView(APIView):
 
 
 def why_not_staff(user):
-    """What stops [user] from being given a role, or None.
-
-    The PIN must come first: were it set up after, whoever got hold of an SMS
-    code could choose it."""
-    if not user.is_active:
-        return "This account is disabled."
-    if get_two_step(user) is None:
-        return "They must first turn on two-step verification in the app."
-    return None
+    """What stops [user] from being given a role, or None."""
+    return None if user.is_active else "This account is disabled."
