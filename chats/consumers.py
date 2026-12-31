@@ -332,6 +332,15 @@ class ChatConsumer(_DeviceSessionMixin, AsyncWebsocketConsumer):
             )
         )
 
+    async def live_location_update(self, event):
+        """Someone's live location moved or ended (chats/live_location.py)."""
+        await self.send(
+            text_data=json.dumps(
+                {"type": "live_location_update", **event["location"]},
+                cls=DjangoJSONEncoder,
+            )
+        )
+
     async def attachment_update(self, event):
         await self.send(
             text_data=json.dumps(

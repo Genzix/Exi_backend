@@ -381,6 +381,9 @@ class MessageSerializer(CapsuleContentMixin, serializers.ModelSerializer):
             try:
                 data = json.loads(obj.content)
                 if isinstance(data, dict):
+                    if mtype == 'location' and data.get('is_live') is True:
+                        from .live_location import live_state
+                        data['live'] = live_state(obj, data)
                     if mtype == 'capsule' and obj.scheduled_for:
                         from django.utils import timezone
                         now = timezone.now()
@@ -921,6 +924,22 @@ class LocationAttachmentSerializer(serializers.Serializer):
             raise serializers.ValidationError({"latitude": "Latitude must be between -90 and 90."})
         if not (-180.0 <= lng <= 180.0):
             raise serializers.ValidationError({"longitude": "Longitude must be between -180 and 180."})
+        return data
+
+
+class LivePositionSerializer(LocationAttachmentSerializer):
+    """A new position for a live location."""
+    accuracy = serializers.FloatField(required=False, allow_null=True, default=None)
+    heading = serializers.FloatField(required=False, allow_null=True, default=None)
+    speed = serializers.FloatField(required=False, allow_null=True, default=None)
+
+    def validate(self, data):
+        import math
+        data = super().validate(data)
+        for name in ("accuracy", "heading", "speed"):
+            # Phones send -1 for "don't know".
+            if data[name] is not None and not (math.isfinite(data[name]) and data[name] >= 0):
+                data[name] = None
         return data
 
 

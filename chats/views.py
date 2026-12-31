@@ -1535,9 +1535,13 @@ def _forwarded_fields(source, payload):
         if source.is_encrypted:
             return None
         return {"content": source.content}
+    content = source.content
+    if source.message_type == "location":
+        from .live_location import without_live
+        content = without_live(content)
     return {
         "message_type": source.message_type,
-        "content": source.content,
+        "content": content,
         "ciphertext": "",
         "is_encrypted": False,
         "encryption_version": 0,
@@ -2382,6 +2386,93 @@ class ChatLocationAttachmentView(APIView):
         data["attachment_type"] = "location"
         request._full_data = data
         return ChatAttachmentSendView().post(request, chat_id)
+
+
+def _own_live_location(request, message_id):
+    """The live location this person is sharing with that id, or None."""
+    from .live_location import read_live
+
+    msg = Message.objects.select_related("conversation").filter(
+        id=message_id, sender=request.user, message_type="location"
+    ).first()
+    return msg if msg and read_live(msg) is not None else None
+
+
+class LiveLocationUpdateView(APIView):
+    """
+    POST /api/messages/<id>/live-location/ {latitude, longitude, accuracy?, heading?, speed?}
+    Where the person sharing is now. 410 `live_location_ended` tells the app
+    to stop sending; so does 403 (blocked, left the chat).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, message_id):
+        from accounts.utils import throttle_request
+
+        from .live_location import LiveLocationEnded, change_live
+        from .serializers import LivePositionSerializer
+        from .utils import check_send_permission
+
+        msg = _own_live_location(request, message_id)
+        if msg is None:
+            return Response(
+                {"detail": "Live location not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+        if not ConversationParticipant.objects.filter(
+            user=request.user, conversation_id=msg.conversation_id, deleted_at__isnull=True
+        ).exists():
+            return Response({"detail": "Not a participant."}, status=status.HTTP_403_FORBIDDEN)
+        allowed, detail = check_send_permission(request.user, msg.conversation)
+        if not allowed:
+            return Response({"detail": detail}, status=status.HTTP_403_FORBIDDEN)
+        allowed, retry_after = throttle_request(request, f"live_location:{message_id}", 60, 60)
+        if not allowed:
+            return Response(
+                {"detail": "Too many updates. Send one every few seconds.", "retry_after": retry_after},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+        ser = LivePositionSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        try:
+            return Response(change_live(msg.id, position=ser.validated_data))
+        except LiveLocationEnded:
+            return Response(
+                {"detail": "This live location has ended.", "code": "live_location_ended"},
+                status=status.HTTP_410_GONE,
+            )
+
+
+class LiveLocationStopView(APIView):
+    """POST /api/messages/<id>/live-location/stop/ : stop sharing now. Always
+    allowed to the person sharing, even after a block or leaving the chat."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, message_id):
+        from .live_location import change_live
+
+        msg = _own_live_location(request, message_id)
+        if msg is None:
+            return Response(
+                {"detail": "Live location not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+        return Response(change_live(msg.id))
+
+
+class ChatLiveLocationsView(APIView):
+    """GET /api/chats/<chat_id>/live-locations/ : who is sharing right now."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, chat_id):
+        from .live_location import active_in_chat
+
+        participant = ConversationParticipant.objects.select_related("conversation").filter(
+            user=request.user, conversation_id=chat_id, deleted_at__isnull=True
+        ).first()
+        if participant is None:
+            return Response(
+                {"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+        return Response({"results": active_in_chat(participant)})
 
 
 class ChatTimeCapsulePreviewView(APIView):
