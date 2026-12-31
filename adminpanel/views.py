@@ -12,6 +12,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.db.models.functions import TruncDate
+from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, permissions, status
@@ -942,6 +943,22 @@ class AdminPopMediaDetailView(generics.RetrieveUpdateDestroyAPIView):
         pop_media_changed()
         # After the row is gone for good; a failure only leaves a stray file.
         transaction.on_commit(lambda: file.storage.delete(file.name), robust=True)
+
+
+class AdminPopMediaFileView(APIView):
+    """GET /api/admin/pops/media/<id>/file/ — a Lottie file itself. The panel
+    has to read it to play it, which a browser doesn't allow straight from the
+    media storage."""
+    permission_classes = [AdminPermission]
+    admin_permission = "pops.manage"
+
+    def get(self, request, media_id):
+        item = get_object_or_404(PopMedia, pk=media_id, file_type="lottie")
+        try:
+            file = item.file.open("rb")
+        except OSError:  # The storage has lost it.
+            raise Http404 from None
+        return FileResponse(file, content_type="application/json")
 
 
 # ---------- Mobile app ----------
