@@ -425,8 +425,8 @@ class PopMediaSerializer(serializers.ModelSerializer):
     class Meta:
         model = PopMedia
         fields = [
-            "id", "kind", "name", "category", "file_type", "url", "width", "height",
-            "size_bytes",
+            "id", "kind", "name", "category", "tags", "file_type", "url", "width",
+            "height", "size_bytes",
         ]
         read_only_fields = ["file_type", "width", "height", "size_bytes"]
 
@@ -440,7 +440,7 @@ class AdminPopMediaSerializer(PopMediaSerializer):
 
     class Meta(PopMediaSerializer.Meta):
         fields = [
-            *PopMediaSerializer.Meta.fields, "file", "tags", "is_active", "position",
+            *PopMediaSerializer.Meta.fields, "file", "is_active", "position",
             "created_by", "created_at",
         ]
 

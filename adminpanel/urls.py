@@ -39,6 +39,7 @@ urlpatterns = [
     ),
     path("admin/pops/media/", views.AdminPopMediaListView.as_view()),
     path("admin/pops/media/<int:media_id>/", views.AdminPopMediaDetailView.as_view()),
+    path("admin/pops/media/<int:media_id>/file/", views.AdminPopMediaFileView.as_view()),
     # Mobile app
     path("pops/media/", views.PopMediaListView.as_view()),
     path("app/config/", views.AppConfigView.as_view()),
