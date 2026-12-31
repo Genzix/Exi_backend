@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 # What a reply may say; the quote keeps this much of the status's words.
 MAX_REPLY_LENGTH = 4000
+# The longest emoji (families, flags) are about a dozen characters.
+MAX_REACTION_LENGTH = 16
 MAX_QUOTED_TEXT = 200
 # The inline thumbnail is ~1 KB; anything far larger isn't one.
 MAX_THUMBNAIL_CHARS = 8000
@@ -43,6 +45,15 @@ PREVIEW_LINK_SECONDS = 60 * 60
 # Kinds of reply. A reaction is the heart on the status, sent as its emoji.
 KIND_TEXT = "text"
 KIND_REACTION = "reaction"
+
+
+def _looks_like_emoji(text):
+    return (
+        len(text) <= MAX_REACTION_LENGTH
+        and not text.isascii()
+        # ℹ counts as a letter.
+        and not any(c.isspace() or (c.isalpha() and c != "ℹ") for c in text)
+    )
 
 
 def snapshot_of(status_data):
@@ -119,6 +130,8 @@ class StatusReplyView(APIView):
 
     Body: ``{"text": "...", "kind": "text" | "reaction", "client_id": "..."}``
     (``content`` is accepted for ``text``). A reaction with no text sends ❤️.
+    It also shows next to the person's name in the status's viewer list, where
+    a new one takes the place of the last.
 
     Answers ``{"chat_id", "message", "created"}``: the direct chat the reply
     went into and the message as saved, so the app can open the chat or
@@ -130,7 +143,11 @@ class StatusReplyView(APIView):
     def post(self, request, status_id):
         from django.contrib.auth import get_user_model
 
-        from accounts.user_preferences import can_view_status, get_status_by_id
+        from accounts.user_preferences import (
+            can_view_status,
+            get_status_by_id,
+            set_status_reaction,
+        )
         from accounts.utils import can_message
 
         from .models import Conversation, ConversationParticipant, Message
@@ -152,6 +169,8 @@ class StatusReplyView(APIView):
             text = "❤️"
         if not text:
             return Response({"detail": "Write a reply first."}, status=status.HTTP_400_BAD_REQUEST)
+        if kind == KIND_REACTION and not _looks_like_emoji(text):
+            return Response({"detail": "React with an emoji."}, status=status.HTTP_400_BAD_REQUEST)
         if len(text) > MAX_REPLY_LENGTH:
             return Response({"detail": "That reply is too long."}, status=status.HTTP_400_BAD_REQUEST)
         client_id = str(data.get("client_id") or request.headers.get("Idempotency-Key") or "").strip()[:64]
@@ -214,6 +233,8 @@ class StatusReplyView(APIView):
         if idem_key:
             cache.set(idem_key, str(msg.id), _SEND_IDEMPOTENCY_TTL)
 
+        if kind == KIND_REACTION:
+            set_status_reaction(status_id, request.user, text)
         broadcast_chat_message(conversation.id, msg, client_id=client_id)
         return self._answer(request, msg, client_id, created=True)
 
@@ -226,3 +247,16 @@ class StatusReplyView(APIView):
             {"chat_id": str(msg.conversation_id), "message": message, "created": created},
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
+
+
+class StatusReactionView(APIView):
+    """DELETE /api/status/<status_id>/reaction/ — takes my reaction out of the
+    status's viewer list. The chat message it sent stays, like any other."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request, status_id):
+        from accounts.user_preferences import set_status_reaction
+
+        set_status_reaction(status_id, request.user, "")
+        return Response(status=status.HTTP_204_NO_CONTENT)

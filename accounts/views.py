@@ -6898,9 +6898,10 @@ class StatusDetailView(APIView):
         if request.user.id == creator.id:
             return Response(status_data, status=status.HTTP_200_OK)
         else:
-            from .user_preferences import public_status_copy
+            from .user_preferences import my_status_reaction, public_status_copy
             safe_copy = public_status_copy(status_data)
             safe_copy["is_viewed"] = True
+            safe_copy["my_reaction"] = my_status_reaction(status_data, request.user)
             return Response(safe_copy, status=status.HTTP_200_OK)
 
     def delete(self, request, status_id):
@@ -6960,7 +6961,9 @@ class UserStatusListView(APIView):
 
     def get(self, request, user_id):
         from django.contrib.auth import get_user_model
-        from .user_preferences import get_user_statuses, StatusAccess, public_status_copy
+        from .user_preferences import (
+            StatusAccess, get_user_statuses, my_status_reaction, public_status_copy,
+        )
         User = get_user_model()
         try:
             target_user = User.objects.get(id=user_id, is_active=True)
@@ -6979,6 +6982,7 @@ class UserStatusListView(APIView):
                 else:
                     s_copy = public_status_copy(s)
                     s_copy["is_viewed"] = any(v.get("user_id") == request.user.id for v in s.get("viewers", []))
+                    s_copy["my_reaction"] = my_status_reaction(s, request.user)
                     visible.append(s_copy)
 
         return Response({

@@ -51,7 +51,7 @@ from .exi_ai import (
     WaitingOnView,
 )
 
-from chats.status_replies import StatusReplyView
+from chats.status_replies import StatusReactionView, StatusReplyView
 from .ready_to_send import (
     ReadyToSendDetailView,
     ReadyToSendFileView,
@@ -543,6 +543,7 @@ urlpatterns = [
     path("status/<str:status_id>/", StatusDetailView.as_view()),
     path("status/<str:status_id>/view/", StatusViewRecordView.as_view()),
     path("status/<str:status_id>/reply/", StatusReplyView.as_view()),
+    path("status/<str:status_id>/reaction/", StatusReactionView.as_view()),
     path("status/<str:status_id>/viewers/", StatusViewersListView.as_view()),
     path("status/user/<int:user_id>/", UserStatusListView.as_view()),
     path("status/mute/<int:user_id>/", StatusMuteView.as_view(), kwargs={"action": "mute"}),

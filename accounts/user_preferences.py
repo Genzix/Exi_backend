@@ -4474,6 +4474,35 @@ def record_status_view(status_id, viewer, request=None):
     return True, True, status_data, None
 
 
+def set_status_reaction(status_id, viewer, emoji):
+    """Mark [viewer]'s reaction in the status's viewer list, in place of any
+    earlier one; "" takes it away. Whether they may react is the caller's to
+    check."""
+    if emoji:
+        record_status_view(status_id, viewer)  # Reacting is seeing it.
+    status_data, owner_uid = get_status_by_id(status_id)
+    if not status_data:
+        return
+    all_statuses = get_user_statuses(owner_uid, active_only=False)
+    for s in all_statuses:
+        if s.get("id") != str(status_id):
+            continue
+        for entry in s.get("viewers", []):
+            if entry.get("user_id") == viewer.id:
+                entry["reaction"] = emoji
+                entry["reacted_at"] = timezone.now().isoformat() if emoji else None
+                _save_user_statuses(owner_uid, all_statuses)
+                return
+
+
+def my_status_reaction(status_data, user):
+    """The emoji [user] reacted with, or ""."""
+    for entry in status_data.get("viewers", []):
+        if entry.get("user_id") == user.id:
+            return entry.get("reaction") or ""
+    return ""
+
+
 def get_status_viewers(status_id, requesting_user):
     """
     Returns list of viewers for a status (Creator only!).
@@ -4485,10 +4514,17 @@ def get_status_viewers(status_id, requesting_user):
     if requesting_user.id != int(owner_uid):
         return False, "Only the status creator can view the viewer list.", None
 
+    viewers = [{"reaction": "", "reacted_at": None, **v} for v in status_data.get("viewers", [])]
+    reactions = {}
+    for entry in viewers:
+        if entry["reaction"]:
+            reactions[entry["reaction"]] = reactions.get(entry["reaction"], 0) + 1
     return True, None, {
         "status_id": status_data["id"],
-        "view_count": len(status_data.get("viewers", [])),
-        "viewers": status_data.get("viewers", []),
+        "view_count": len(viewers),
+        "viewers": viewers,
+        "reaction_count": sum(reactions.values()),
+        "reactions": reactions,
     }
 
 
@@ -4582,6 +4618,7 @@ def get_status_feed(requesting_user, request=None):
                 has_viewed = any(v.get("user_id") == requesting_user.id for v in viewers)
                 s_copy = public_status_copy(s)
                 s_copy["is_viewed"] = has_viewed
+                s_copy["my_reaction"] = my_status_reaction(s, requesting_user)
                 visible_statuses.append(s_copy)
 
         if not visible_statuses:
