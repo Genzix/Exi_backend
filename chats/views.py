@@ -5,7 +5,7 @@ import uuid
 from django.core.cache import cache
 from django.db import models, transaction
 from django.db.models import Exists, F, OuterRef, Sum
-from django.http import FileResponse
+from django.http import FileResponse, HttpResponse
 from django.urls import reverse
 from rest_framework import generics, permissions, status
 from rest_framework.parsers import FormParser, MultiPartParser, JSONParser
@@ -908,17 +908,9 @@ class SharedMediaView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, chat_id):
-        from django.core.exceptions import ValidationError as DjangoValidationError
-
         from .history import MAX_PAGE_SIZE
-        from .shared_media import (
-            KINDS,
-            kind_counts,
-            normalize_kind,
-            shared_kind_of,
-            shared_page,
-            shared_queryset,
-        )
+        from .history import visible_messages
+        from .shared_media import KINDS, normalize_kind, shared_queryset
 
         try:
             participant = ConversationParticipant.objects.select_related(
@@ -937,40 +929,204 @@ class SharedMediaView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        before = None
-        raw_before = params.get('before')
-        if raw_before:
-            try:
-                before = shared_queryset(participant, kind).get(id=raw_before)
-            except (Message.DoesNotExist, ValueError, DjangoValidationError):
-                return Response(
-                    {"detail": "Unknown message id for before."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
         limit = params.get('limit')
-        if limit is None and not params.get('kind') and before is None:
+        if limit is None and not params.get('kind') and not params.get('before'):
             # A client from before paging asked for "everything": give it
             # as much as a page may hold rather than a short first page.
             limit = MAX_PAGE_SIZE
 
-        rows, has_more = shared_page(participant, kind, before=before, limit=limit)
-        results = MessageSerializer(
-            rows, many=True, context={"request": request}
-        ).data
-        for row, data in zip(rows, results):
-            data["shared_kind"] = shared_kind_of(row, kind)
+        return _shared_media_response(
+            request, kind,
+            listed=shared_queryset(participant, kind),
+            visible=visible_messages(participant),
+            limit=limit,
+        )
 
-        body = {
-            "kind": kind,
-            "results": results,
-            "has_more": has_more,
-            # Older pages are fetched with before=<oldest id shown>.
-            "next_before": str(rows[0].id) if rows and has_more else None,
-        }
-        if before is None or params.get('counts') in ('1', 'true'):
-            body["counts"] = kind_counts(participant)
-        return Response(body)
+
+def _shared_media_response(request, kind, *, listed, visible, limit):
+    """One page of `listed` for a gallery; `visible` is what counts cover."""
+    from django.core.exceptions import ValidationError as DjangoValidationError
+
+    from .shared_media import kind_counts, shared_page
+
+    params = request.query_params
+    before = None
+    if params.get('before'):
+        try:
+            before = listed.get(id=params['before'])
+        except (Message.DoesNotExist, ValueError, DjangoValidationError):
+            return Response(
+                {"detail": "Unknown message id for before."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    rows, has_more = shared_page(listed, before=before, limit=limit)
+    body = {
+        "kind": kind,
+        "results": _gallery_items(request, rows, kind),
+        "has_more": has_more,
+        # Older pages are fetched with before=<oldest id shown>.
+        "next_before": str(rows[0].id) if rows and has_more else None,
+    }
+    if before is None or params.get('counts') in ('1', 'true'):
+        body["counts"] = kind_counts(visible)
+    return Response(body)
+
+
+def _gallery_items(request, rows, kind):
+    """`rows` as a gallery or viewer shows them: messages plus their tab,
+    their chat's name and the links to draw them from."""
+    from accounts.user_preferences import get_chat_title_for_user
+
+    from .shared_media import add_view_links, shared_kind_of
+
+    chats = Conversation.objects.in_bulk(
+        {row.conversation_id for row in rows}
+    )
+    titles = {
+        pk: get_chat_title_for_user(chat, request.user) for pk, chat in chats.items()
+    }
+    items = MessageSerializer(rows, many=True, context={"request": request}).data
+    for row, data in zip(rows, items):
+        data["shared_kind"] = shared_kind_of(row, kind)
+        data["chat_id"] = str(row.conversation_id)
+        data["chat_title"] = titles[row.conversation_id]
+        add_view_links(data, row, request)
+    return items
+
+
+class MediaGalleryView(APIView):
+    """`GET media/gallery/`: everything shared in all of this person's chats
+    together, newest page first. Same params and answer as a chat's own
+    `GET chats/<id>/media/`, except that `kind` defaults to `media` (photos
+    and videos). Locked chats are left out.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .history import visible_everywhere
+        from .shared_media import KINDS, gallery_queryset, normalize_kind
+
+        params = request.query_params
+        kind = normalize_kind(params.get('kind') or 'media')
+        if kind is None:
+            return Response(
+                {"detail": f"Unknown kind. Use one of: {', '.join(KINDS)}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return _shared_media_response(
+            request, kind,
+            listed=gallery_queryset(request.user, kind),
+            visible=visible_everywhere(request.user),
+            limit=params.get('limit'),
+        )
+
+
+class MessageMediaViewerView(APIView):
+    """`GET messages/<id>/viewer/`: one photo or video, full screen, with the
+    ones either side of it for swiping.
+
+    Query params: `scope` is `chat` (default: swipe through this chat) or
+    `all` (through every chat, as in `media/gallery/`); `kind` as in the
+    gallery, default `media`.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, message_id):
+        from .shared_media import (
+            KINDS, gallery_queryset, neighbours, normalize_kind, shared_queryset,
+        )
+
+        params = request.query_params
+        kind = normalize_kind(params.get('kind') or 'media')
+        if kind is None:
+            return Response(
+                {"detail": f"Unknown kind. Use one of: {', '.join(KINDS)}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        scope = params.get('scope') or 'chat'
+        if scope not in ('chat', 'all'):
+            return Response(
+                {"detail": "scope must be chat or all."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if scope == 'all':
+            listed = gallery_queryset(request.user, kind)
+        else:
+            participant = ConversationParticipant.objects.select_related(
+                'conversation'
+            ).filter(
+                user=request.user,
+                deleted_at__isnull=True,
+                conversation__messages__id=message_id,
+            ).first()
+            listed = shared_queryset(participant, kind) if participant else Message.objects.none()
+        message = listed.select_related('media', 'sender').filter(id=message_id).first()
+        if message is None:
+            return Response(
+                {"detail": "Media not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+
+        around = neighbours(listed, message)
+        rows = [m for m in (message, around['older'], around['newer']) if m]
+        items = dict(zip([m.id for m in rows], _gallery_items(request, rows, kind)))
+
+        def item(m):
+            return items[m.id] if m else None
+
+        return Response({
+            "item": item(message),
+            "older": item(around['older']),
+            "newer": item(around['newer']),
+            "position": around['position'],
+            "total": around['total'],
+        })
+
+
+class MessageThumbnailView(APIView):
+    """`GET messages/<id>/thumbnail/`: a small picture of a photo or video.
+
+    The preview the sender's app made or, for a photo sent without one, one
+    made here the first time it's asked for. It stays after the file itself
+    has left the server.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, message_id):
+        import base64
+
+        from .history import visible_messages
+        from .media_retention import ensure_thumbnail
+
+        participant = ConversationParticipant.objects.select_related(
+            'conversation'
+        ).filter(
+            user=request.user,
+            deleted_at__isnull=True,
+            conversation__messages__id=message_id,
+        ).first()
+        msg = participant and visible_messages(participant).select_related(
+            'media'
+        ).filter(id=message_id).first()
+        if not msg:
+            return Response({"detail": "Message not found."}, status=status.HTTP_404_NOT_FOUND)
+        if msg.cleared_for_me:
+            return _media_cleared_response()
+        thumbnail = ensure_thumbnail(msg)
+        if not thumbnail:
+            return Response(
+                {"detail": "This message has no preview.", "code": "no_thumbnail"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        raw = base64.b64decode(thumbnail)
+        mime = {b"\x89P": "image/png", b"RI": "image/webp"}.get(raw[:2], "image/jpeg")
+        response = HttpResponse(raw, content_type=mime)
+        response["Cache-Control"] = "private, max-age=604800"
+        return response
 
 
 class ChatSettingsView(APIView):
@@ -3209,12 +3365,36 @@ class DownloadAttachmentView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
+        inline = _inline_response(
+            request, msg.attachment, msg.attachment_mime_type, msg.attachment_name
+        )
+        if inline is not None:
+            return inline
         return FileResponse(
             msg.attachment.open("rb"),
             as_attachment=True,
             filename=msg.attachment_name,
             content_type=msg.attachment_mime_type or "application/octet-stream",
         )
+
+
+def _inline_response(request, file, mime_type, file_name):
+    """For `?inline=1`: the photo, video or audio to show in place, with byte
+    ranges so a video can be played and seeked before it has all arrived.
+    None when it wasn't asked for, or the file isn't safe to show in place.
+    """
+    import mimetypes
+    from types import SimpleNamespace
+
+    from .capsule_memories import _ranged_file_response
+    from .shared_media import can_view_inline
+
+    mime_type = mime_type or mimetypes.guess_type(file_name or '')[0]
+    if request.query_params.get('inline') not in ('1', 'true') or not can_view_inline(mime_type):
+        return None
+    return _ranged_file_response(
+        request, SimpleNamespace(file=file, mime_type=mime_type, file_name=file_name)
+    )
 
 
 def _media_gone_response(purged_at=None):
@@ -4631,6 +4811,9 @@ class MediaDownloadView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
+        inline = _inline_response(request, media.file, media.mime_type, media.file_name)
+        if inline is not None:
+            return inline
         return FileResponse(
             media.file.open('rb'),
             as_attachment=True,

@@ -541,6 +541,10 @@ def get_chat_title_for_user(conversation, user):
             return other.display_name or other.full_name or other.username or f"User {other.id}"
         return "Direct Chat"
     else:
+        from chats.group_views import _get_group_meta
+        name = (_get_group_meta(conversation.id) or {}).get("name")
+        if name:
+            return name
         participants = conversation.participants.exclude(id=user.id)
         names = [p.display_name or p.full_name or p.username for p in participants[:3] if (p.display_name or p.full_name or p.username)]
         if names:
@@ -1303,6 +1307,11 @@ def clear_user_media(
     older_than_days=None,
     delete_message=False,
     dry_run=False,
+    message_ids=None,
+    sort=None,
+    limit=50,
+    offset=0,
+    request=None,
 ):
     """
     10.5 Clear Media:
@@ -1318,7 +1327,9 @@ def clear_user_media(
     only for this user.
     Clearing acts on this user's view only: the other people in the chat keep
     their files and messages (see delete_manage_storage_items).
-    Supports dry_run=True for previewing before deleting.
+    Supports dry_run=True for previewing before deleting: `items` then has
+    one page of the files, to show and pick from.
+    message_ids: only these messages' files. An empty list is none of them.
     """
     from django.core.exceptions import ValidationError
     from chats.models import Media, Message, StarredMessage, ConversationParticipant
@@ -1375,13 +1386,18 @@ def clear_user_media(
         message_type__in=list(targeted_types)
     ).filter(
         Q(media__isnull=False) | Q(attachment__isnull=False)
+    ).exclude(
+        # Someone's scheduled message that hasn't gone out: not theirs yet.
+        Q(is_scheduled=True, status='scheduled') & ~Q(sender=user)
     )
+    if message_ids is not None:
+        qs = qs.filter(id__in=message_ids)
 
     starred_protected_count = 0
+    starred_ids = set(
+        StarredMessage.objects.filter(user=user).values_list('message_id', flat=True)
+    )
     if keep_starred:
-        starred_ids = set(
-            StarredMessage.objects.filter(user=user).values_list('message_id', flat=True)
-        )
         starred_protected_count = qs.filter(id__in=starred_ids).count()
         qs = qs.exclude(id__in=starred_ids)
 
@@ -1459,8 +1475,82 @@ def clear_user_media(
         # So the app can delete its own saved copies of exactly these.
         "cleared_message_ids": [] if dry_run else [str(m.id) for m in to_clear],
     }
+    if dry_run:
+        if not chat_id:
+            hidden = _hidden_chat_ids(user)
+            to_clear = [m for m in to_clear if str(m.conversation_id) not in hidden]
+        result.update(_clear_media_items(user, to_clear, starred_ids, sort, limit, offset, request))
 
     return result
+
+
+def _clear_media_items(user, messages, starred_ids, sort, limit, offset, request):
+    """One page of the files "clear media" would clear, to show as a grid.
+
+    Files left over from history this person can't open any more (a cleared
+    chat, disappeared messages) are cleared with the rest but not shown; nor
+    are those of hidden locked chats, unless that chat was asked for.
+    """
+    from chats.models import ConversationParticipant
+    from exi_chat_backend.media_storage import media_url
+
+    chats = {
+        p.conversation_id: p
+        for p in ConversationParticipant.objects.filter(
+            user=user, conversation_id__in={m.conversation_id for m in messages}
+        ).select_related('conversation').prefetch_related('conversation__participants')
+    }
+    now = timezone.now()
+
+    def can_open(m):
+        cleared_at = chats[m.conversation_id].cleared_at
+        return (not cleared_at or m.created_at > cleared_at) and (
+            not m.expires_at or m.expires_at > now
+        )
+
+    def upload(m):
+        return m.media if m.media and m.media.purged_at is None else None
+
+    def size(m):
+        return (upload(m).file_size if upload(m) else m.attachment_size) or 0
+
+    sort = sort if sort in ('newest', 'oldest', 'largest') else 'newest'
+    shown = sorted(
+        filter(can_open, messages),
+        key=size if sort == 'largest' else lambda m: m.created_at,
+        reverse=sort != 'oldest',
+    )
+    titles = {}
+    items = []
+    for m in shown[offset:offset + limit]:
+        if m.conversation_id not in titles:
+            titles[m.conversation_id] = get_chat_title_for_user(
+                chats[m.conversation_id].conversation, user
+            )
+        media = upload(m)
+        file = (media and media.file) or m.attachment
+        items.append({
+            "message_id": str(m.id),
+            "conversation_id": str(m.conversation_id),
+            "chat_title": titles[m.conversation_id],
+            "media_type": media.media_type if media else m.message_type,
+            "mime_type": media.mime_type if media else m.attachment_mime_type,
+            "file_name": media.file_name if media else m.attachment_name,
+            "file_size": size(m),
+            "formatted_size": format_file_size(size(m)),
+            # The sender's small preview (base64), also there for videos.
+            "thumbnail": m.attachment_thumbnail,
+            "file_url": media_url(file.name, request) if file else None,
+            "is_mine": m.sender_id == user.id,
+            "is_starred": m.id in starred_ids,
+            "created_at": m.created_at.isoformat(),
+        })
+    return {
+        "items": items,
+        "items_total": len(shown),
+        "sort": sort,
+        "has_more": offset + limit < len(shown),
+    }
 
 
 # ==========================================
@@ -2654,6 +2744,126 @@ def get_cache_and_temp_usage(user):
         "cache_size_formatted": format_file_size(0),
         "temp_files_count": 0,
         "last_cleared_at": storage_prefs.get("cache_last_cleared_at"),
+    }
+
+
+# "Automatic cleanup": how long the app keeps chat media on the phone, and how
+# much. The files are on the phone, so the app does the deleting; this keeps
+# the person's choice (on every device they use) and does the date sums.
+KEEP_MEDIA_DAYS = {"3_days": 3, "1_week": 7, "1_month": 30, "forever": None}
+MAX_CACHE_MB = (500, 1024, 5120, 16384, 0)  # 0: no limit
+AUTO_CLEAN_MEDIA = ("photos", "videos", "documents", "audio")
+AUTO_CLEAN_DEFAULTS = {
+    "enabled": False,
+    "keep_media": "1_month",
+    "max_cache_mb": 0,
+    "media_types": list(AUTO_CLEAN_MEDIA),
+    "keep_starred": True,
+}
+
+
+def _auto_clean_errors(data):
+    """What's wrong with these auto-clean settings, by field."""
+    errors = {}
+    for name in ("enabled", "keep_starred"):
+        if name in data and not isinstance(data[name], bool):
+            errors[name] = ["Send true or false."]
+    if "keep_media" in data and data["keep_media"] not in list(KEEP_MEDIA_DAYS):
+        errors["keep_media"] = [f"Use one of: {', '.join(KEEP_MEDIA_DAYS)}."]
+    if "max_cache_mb" in data and (
+        isinstance(data["max_cache_mb"], bool) or data["max_cache_mb"] not in MAX_CACHE_MB
+    ):
+        errors["max_cache_mb"] = [f"Use one of: {', '.join(map(str, MAX_CACHE_MB))} (0 is no limit)."]
+    types = data.get("media_types", [])
+    if not isinstance(types, list) or any(t not in AUTO_CLEAN_MEDIA for t in types):
+        errors["media_types"] = [f"Send a list of: {', '.join(AUTO_CLEAN_MEDIA)}."]
+    return errors
+
+
+def get_auto_clean(user):
+    """The person's auto-clean settings, the choices to offer, and what the
+    app should delete by now."""
+    from chats.media_retention import delivered_grace, retention_days
+
+    saved = get_section_preferences(user.id, "auto_clean") or {}
+    saved = {k: saved[k] for k in AUTO_CLEAN_DEFAULTS if k in saved}
+    bad = _auto_clean_errors(saved)
+    chosen = {**AUTO_CLEAN_DEFAULTS, **{k: v for k, v in saved.items() if k not in bad}}
+    days = KEEP_MEDIA_DAYS[chosen["keep_media"]]
+    on = chosen["enabled"]
+    storage_prefs = get_section_preferences(user.id, "storage") or {}
+    return {
+        "settings": chosen,
+        "choices": {
+            "keep_media": list(KEEP_MEDIA_DAYS),
+            "max_cache_mb": list(MAX_CACHE_MB),
+            "media_types": list(AUTO_CLEAN_MEDIA),
+        },
+        # Delete the phone's copies of media older than this; None: no age limit.
+        "delete_before": (
+            (timezone.now() - timedelta(days=days)).isoformat() if on and days else None
+        ),
+        # Then the oldest until the rest fits; None: no size limit.
+        "max_cache_bytes": (chosen["max_cache_mb"] * 1024 * 1024 or None) if on else None,
+        "last_cleaned_at": storage_prefs.get("cache_last_cleared_at"),
+        # A file deleted from the phone can only be downloaded again while the
+        # server still has it (each message's `attachment_available`).
+        "server_copy": {
+            "kept_days_at_most": retention_days(),
+            "kept_hours_after_everyone_downloads": round(
+                delivered_grace().total_seconds() / 3600, 1
+            ),
+        },
+    }
+
+
+def update_auto_clean(user, data):
+    """Saves the settings sent, leaving the rest. Returns errors by field
+    (then nothing is saved), or {}."""
+    if not isinstance(data, dict):
+        return {"detail": ["Send the settings as an object."]}
+    if hasattr(data, "dict"):
+        return {"detail": ["Send the settings as JSON."]}
+    changes = {k: data[k] for k in AUTO_CLEAN_DEFAULTS if k in data}
+    if not changes:
+        return {"detail": [f"Send at least one of: {', '.join(AUTO_CLEAN_DEFAULTS)}."]}
+    errors = _auto_clean_errors(changes)
+    if not errors:
+        update_section_preferences(
+            user.id, "auto_clean", {**get_auto_clean(user)["settings"], **changes}
+        )
+    return errors
+
+
+def _hidden_chat_ids(user):
+    """Locked chats this person also hid: never named outside the lock."""
+    from chats.chat_lock import get_chat_lock_state
+
+    state = get_chat_lock_state(user.id)
+    return set(state["locked_chat_ids"]) if state["hide_locked_chats"] else set()
+
+
+def get_storage_dashboard(user, chats_limit=10):
+    """The whole "Storage usage" screen in one answer. Sizes are of files
+    still on the server; the app measures what is on the phone."""
+    usage = get_storage_usage(user)
+    totals = usage["storage_usage"]
+    hidden = _hidden_chat_ids(user)
+    chats = [
+        c for c in get_chat_storage_breakdown(user)
+        if c["total_bytes"] and c["conversation_id"] not in hidden
+    ]
+    review = get_manage_storage_overview(user)["categories"]
+    return {
+        "total": totals["total"],
+        "categories": [
+            {"key": key, **totals[key], "percent": usage["breakdown_percentages"][key]}
+            for key in AUTO_CLEAN_MEDIA
+        ],
+        "review": [{"key": key, **value} for key, value in review.items()],
+        "chats": chats[:chats_limit],
+        "chats_total": len(chats),
+        "auto_clean": get_auto_clean(user),
     }
 
 

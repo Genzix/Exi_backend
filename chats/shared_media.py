@@ -14,9 +14,13 @@ On top of that:
   end-to-end encrypted message's text is not readable here, so its links
   are left for the app to find on the device.
 """
+from django.conf import settings
 from django.db.models import Count, Q
+from django.urls import reverse
 
-from .history import page, page_size_from, visible_messages
+from exi_chat_backend.media_storage import media_url
+
+from .history import page, page_size_from, visible_everywhere, visible_messages
 
 #: Kinds the screen has tabs for, and the message types each one holds.
 FILE_KINDS = {
@@ -95,14 +99,20 @@ def shared_queryset(participant, kind):
     return visible_messages(participant).filter(kind_filter(kind))
 
 
-def kind_counts(participant):
-    """How many of each kind `participant` can browse, in one query.
+def gallery_queryset(user, kind):
+    """`user`'s visible messages of [kind] from all their chats together."""
+    return visible_everywhere(user).filter(kind_filter(kind))
+
+
+def kind_counts(visible):
+    """How many of each kind are in `visible` (messages a person may see:
+    `visible_messages` or `visible_everywhere`), in one query.
 
     `media` and `all` are left out: they are sums the app can make, and a
     tab per kind is what the counts are for.
     """
     tabs = ('photos', 'videos', 'docs', 'audio', 'links')
-    totals = visible_messages(participant).aggregate(
+    totals = visible.aggregate(
         **{tab: Count('id', filter=kind_filter(tab)) for tab in tabs}
     )
     return {tab: totals.get(tab) or 0 for tab in tabs}
@@ -116,15 +126,75 @@ def shared_kind_of(message, kind):
     return _KIND_OF_TYPE.get(message.message_type, 'docs')
 
 
-def shared_page(participant, kind, *, before=None, limit=None):
-    """One page of [kind], oldest first, and whether older ones remain.
+def shared_page(listed, *, before=None, limit=None):
+    """One page of `listed` (`shared_queryset` or `gallery_queryset`), oldest first, and whether older ones remain.
 
     Pages newest first: no `before` gives the newest `limit`; `before` (a
-    message of this kind) the ones just older than it.
+    message in `listed`) the ones just older than it.
     """
-    qs = (
-        shared_queryset(participant, kind)
-        .select_related('media', 'sender')
-        .prefetch_related('reactions')
-    )
+    qs = listed.select_related('media', 'sender').prefetch_related('reactions')
     return page(qs, before=before, limit=page_size_from(limit))
+
+
+def neighbours(listed, message):
+    """What a full-screen viewer needs around `message`: the one just older,
+    the one just newer (either may be None), its place counting from the
+    newest (1), and how many there are."""
+    older_q = Q(created_at__lt=message.created_at) | Q(
+        created_at=message.created_at, id__lt=message.id
+    )
+    newer_q = Q(created_at__gt=message.created_at) | Q(
+        created_at=message.created_at, id__gt=message.id
+    )
+    qs = listed.select_related('media', 'sender').prefetch_related('reactions')
+    totals = listed.aggregate(
+        total=Count('id'), newer=Count('id', filter=newer_q)
+    )
+    return {
+        'older': qs.filter(older_q).order_by('-created_at', '-id').first(),
+        'newer': qs.filter(newer_q).order_by('created_at', 'id').first(),
+        'position': totals['newer'] + 1,
+        'total': totals['total'],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Links for drawing an item
+# ---------------------------------------------------------------------------
+
+#: What may be shown in place rather than saved. SVG can carry scripts.
+_VIEWABLE = ('image/', 'video/', 'audio/')
+
+
+def can_view_inline(mime_type):
+    mime = (mime_type or '').lower()
+    return mime.startswith(_VIEWABLE) and not mime.startswith('image/svg')
+
+
+def add_view_links(data, message, request):
+    """Adds to a serialized `message` what a grid and a viewer draw from.
+
+    * `thumbnail_url`: a small picture, there even after the file itself has
+      left the server; None when there is nothing to make one from (a video
+      whose sender's app sent no preview).
+    * `view_url`: the photo or video itself, seekable; None once it's gone.
+    * `view_needs_login`: whether `view_url` needs the Authorization header
+      (it must not be sent to a signed storage link).
+    """
+    has_file = bool(data.get('download_url'))
+    data['thumbnail_url'] = None
+    if message.attachment_thumbnail or (message.message_type == 'image' and has_file):
+        data['thumbnail_url'] = request.build_absolute_uri(
+            reverse('message-thumbnail', kwargs={'message_id': message.id})
+        )
+    data['view_url'] = None
+    data['view_needs_login'] = False
+    if has_file:
+        upload = message.media
+        file = upload.file if upload and upload.file else message.attachment
+        if getattr(settings, 'USE_S3_MEDIA', False):
+            data['view_url'] = media_url(file.name, request) or None
+        else:
+            data['view_url'] = f"{data['download_url']}?inline=1"
+            data['view_needs_login'] = True
+    return data

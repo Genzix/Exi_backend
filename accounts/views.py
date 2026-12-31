@@ -2743,6 +2743,50 @@ class StorageUsageView(APIView):
         return Response(usage)
 
 
+class StorageDashboardView(APIView):
+    """
+    GET /api/settings/storage/dashboard/ : the whole Storage usage screen:
+    total, size per category, what to review, the biggest chats and the
+    auto-clean settings. ?chats_limit= (default 10, at most 100).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .user_preferences import get_storage_dashboard
+        try:
+            chats_limit = int(request.query_params.get("chats_limit", 10))
+        except ValueError:
+            chats_limit = 10
+        return Response(
+            get_storage_dashboard(request.user, max(1, min(chats_limit, 100)))
+        )
+
+
+class StorageAutoCleanView(APIView):
+    """
+    Automatic cleanup of the media the app keeps on the phone.
+    GET   /api/settings/storage/auto-clean/ : settings, choices, what to delete now
+    PATCH /api/settings/storage/auto-clean/ : change any of enabled, keep_media,
+          max_cache_mb, media_types, keep_starred
+    The app reports a finished cleanup with POST settings/storage/cache/clear/.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .user_preferences import get_auto_clean
+        return Response(get_auto_clean(request.user))
+
+    def patch(self, request):
+        from .user_preferences import get_auto_clean, update_auto_clean
+        errors = update_auto_clean(request.user, request.data)
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            "detail": "Automatic cleanup settings saved.",
+            **get_auto_clean(request.user),
+        })
+
+
 class StorageChatsView(APIView):
     """List chats ranked by storage usage with individual stats and formatted sizes."""
     permission_classes = [permissions.IsAuthenticated]
@@ -2961,6 +3005,47 @@ class StorageLargeFilesDeleteView(APIView):
         })
 
 
+def _clear_media(request, dry_run):
+    from rest_framework.exceptions import ValidationError
+
+    data = request.data
+    message_ids = None  # Left out: everything the other choices match.
+    if "message_ids" in data:
+        raw = data.getlist("message_ids") if hasattr(data, "getlist") else data["message_ids"]
+        try:
+            if not isinstance(raw, list):
+                raise ValueError
+            message_ids = [uuid.UUID(str(i)) for i in raw]
+        except ValueError:
+            raise ValidationError({"message_ids": ["Send a list of message IDs."]})
+
+    def number(name, default, most=None):
+        try:
+            value = max(0, int(data.get(name, default)))
+        except (TypeError, ValueError):
+            return default
+        return min(value, most) if most else value
+
+    return clear_user_media(
+        user=request.user,
+        chat_id=data.get("chat_id"),
+        clear_photos=to_bool(data.get("clear_photos", False), False),
+        clear_videos=to_bool(data.get("clear_videos", False), False),
+        clear_documents=to_bool(data.get("clear_documents", False), False),
+        clear_audio=to_bool(data.get("clear_audio", False), False),
+        media_types=data.get("media_types"),
+        keep_starred=to_bool(data.get("keep_starred", True), True),
+        older_than_days=data.get("older_than_days"),
+        delete_message=to_bool(data.get("delete_message", False), False),
+        dry_run=dry_run,
+        message_ids=message_ids,
+        sort=data.get("sort"),
+        limit=number("limit", 50, most=100),
+        offset=number("offset", 0),
+        request=request,
+    )
+
+
 class StorageClearMediaView(APIView):
     """
     10.5 Clear Media:
@@ -2970,6 +3055,7 @@ class StorageClearMediaView(APIView):
     - clear_documents: bool
     - clear_audio: bool
     - media_types: list of categories
+    - message_ids: only these, as picked from the preview's `items`
     CRITICAL MESSAGE RETENTION:
     Deleting downloaded media should NOT automatically delete the message
     unless the user explicitly chooses that (delete_message=True).
@@ -2977,33 +3063,9 @@ class StorageClearMediaView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        chat_id = request.data.get("chat_id")
-        clear_photos = to_bool(request.data.get("clear_photos", False), False)
-        clear_videos = to_bool(request.data.get("clear_videos", False), False)
-        clear_documents = to_bool(request.data.get("clear_documents", False), False)
-        clear_audio = to_bool(request.data.get("clear_audio", False), False)
-        media_types = request.data.get("media_types")
-        keep_starred = to_bool(request.data.get("keep_starred", True), True)
-        older_than_days = request.data.get("older_than_days")
-        delete_message = to_bool(request.data.get("delete_message", False), False)
-
-        result = clear_user_media(
-            user=request.user,
-            chat_id=chat_id,
-            clear_photos=clear_photos,
-            clear_videos=clear_videos,
-            clear_documents=clear_documents,
-            clear_audio=clear_audio,
-            media_types=media_types,
-            keep_starred=keep_starred,
-            older_than_days=older_than_days,
-            delete_message=delete_message,
-            dry_run=False,
-        )
-
         return Response({
             "detail": "Media cleared successfully.",
-            **result,
+            **_clear_media(request, dry_run=False),
         })
 
 
@@ -3011,38 +3073,15 @@ class StorageClearMediaPreviewView(APIView):
     """
     10.5 Clear Media Preview:
     Simulates clearing media and returns estimated freed bytes, formatted sizes,
-    and category breakdown without modifying any data.
+    and category breakdown without modifying any data. `items` are the files
+    themselves, to show as a grid (sort: newest, oldest or largest; limit, offset).
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        chat_id = request.data.get("chat_id")
-        clear_photos = to_bool(request.data.get("clear_photos", False), False)
-        clear_videos = to_bool(request.data.get("clear_videos", False), False)
-        clear_documents = to_bool(request.data.get("clear_documents", False), False)
-        clear_audio = to_bool(request.data.get("clear_audio", False), False)
-        media_types = request.data.get("media_types")
-        keep_starred = to_bool(request.data.get("keep_starred", True), True)
-        older_than_days = request.data.get("older_than_days")
-        delete_message = to_bool(request.data.get("delete_message", False), False)
-
-        result = clear_user_media(
-            user=request.user,
-            chat_id=chat_id,
-            clear_photos=clear_photos,
-            clear_videos=clear_videos,
-            clear_documents=clear_documents,
-            clear_audio=clear_audio,
-            media_types=media_types,
-            keep_starred=keep_starred,
-            older_than_days=older_than_days,
-            delete_message=delete_message,
-            dry_run=True,
-        )
-
         return Response({
             "detail": "Media clear preview calculated.",
-            **result,
+            **_clear_media(request, dry_run=True),
         })
 
 

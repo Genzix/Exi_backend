@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.db import connection, transaction
 from django.db.models import Q
@@ -490,6 +491,50 @@ def clean_thumbnail(value):
     if not (is_jpeg or is_png or is_webp):
         raise ThumbnailError('Thumbnail must be a JPEG, PNG or WebP image.')
     return base64.b64encode(raw).decode('ascii')
+
+
+# Largest photo worth reading back from storage to make a preview of.
+MAX_THUMBNAIL_SOURCE_BYTES = 30 * 1024 * 1024
+
+
+def ensure_thumbnail(message):
+    """[message]'s preview (base64), made from its photo if the sender's app
+    sent none. "" when there is none to give.
+
+    Kept on the row like a sender-made one, so it outlives the file and
+    leaves nothing extra in storage for the sweep to miss. Only photos: a
+    video's frame can't be read here.
+    """
+    if message.attachment_thumbnail or message.message_type != 'image':
+        return message.attachment_thumbnail
+    import base64
+
+    from accounts.image_thumbs import _render
+    from .models import Message
+
+    media = message.media
+    file = media.file if media and media.file else message.attachment
+    failed_key = f'message_thumb_failed:{message.id}'
+    if not file or message.attachment_purged_at or cache.get(failed_key):
+        return ''
+    try:
+        if file.size > MAX_THUMBNAIL_SOURCE_BYTES:
+            raise ThumbnailError('Photo is too large to preview.')
+        for size in (320, 240, 160):
+            with default_storage.open(file.name, 'rb') as fh:
+                raw = _render(fh, size)
+            if len(raw) <= MAX_THUMBNAIL_BYTES:
+                break
+        thumbnail = clean_thumbnail(base64.b64encode(raw).decode('ascii'))
+    except Exception:  # not a picture we can read: the app draws its own icon
+        logger.info('no preview could be made for message %s', message.id)
+        cache.set(failed_key, True, 3600)
+        return ''
+    Message.objects.filter(id=message.id, attachment_thumbnail='').update(
+        attachment_thumbnail=thumbnail
+    )
+    message.attachment_thumbnail = thumbnail
+    return thumbnail
 
 
 # ---------------------------------------------------------------------------

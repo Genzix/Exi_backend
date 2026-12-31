@@ -26,6 +26,9 @@ from .views import (
     MarkChatReadView,
     MessageListView,
     SharedMediaView,
+    MediaGalleryView,
+    MessageMediaViewerView,
+    MessageThumbnailView,
     ChatSettingsView,
     ChatPermissionsView,
     ChatPermissionsAskView,
@@ -259,6 +262,12 @@ urlpatterns = [
         DownloadAttachmentView.as_view(),
         name="message-attachment-download",
     ),
+    path(
+        "messages/<uuid:message_id>/thumbnail/",
+        MessageThumbnailView.as_view(),
+        name="message-thumbnail",
+    ),
+    path("messages/<uuid:message_id>/viewer/", MessageMediaViewerView.as_view()),
     # Media retention: the app confirms it saved a file; the sender restores one.
     path("messages/<uuid:message_id>/attachment/ack/", MessageAttachmentAckView.as_view()),
     path("messages/<uuid:message_id>/attachment/reupload/", AttachmentReuploadView.as_view()),
@@ -292,6 +301,7 @@ urlpatterns = [
     path("search/media/", SearchFilesView.as_view()),
 
     # Module 4 — Media (presigned upload flow)
+    path("media/gallery/", MediaGalleryView.as_view()),
     path("media/upload-url/", MediaUploadUrlView.as_view()),
     path("media/acks/", AttachmentAckView.as_view()),
     path("media/complete/", MediaCompleteView.as_view()),
