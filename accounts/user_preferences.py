@@ -4474,12 +4474,12 @@ def record_status_view(status_id, viewer, request=None):
     return True, True, status_data, None
 
 
-def set_status_reaction(status_id, viewer, emoji):
+def set_status_reaction(status_id, viewer, emoji, request=None):
     """Mark [viewer]'s reaction in the status's viewer list, in place of any
     earlier one; "" takes it away. Whether they may react is the caller's to
     check."""
     if emoji:
-        record_status_view(status_id, viewer)  # Reacting is seeing it.
+        record_status_view(status_id, viewer, request=request)  # Reacting is seeing it.
     status_data, owner_uid = get_status_by_id(status_id)
     if not status_data:
         return

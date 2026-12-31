@@ -234,7 +234,7 @@ class StatusReplyView(APIView):
             cache.set(idem_key, str(msg.id), _SEND_IDEMPOTENCY_TTL)
 
         if kind == KIND_REACTION:
-            set_status_reaction(status_id, request.user, text)
+            set_status_reaction(status_id, request.user, text, request=request)
         broadcast_chat_message(conversation.id, msg, client_id=client_id)
         return self._answer(request, msg, client_id, created=True)
 

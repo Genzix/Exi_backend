@@ -1007,7 +1007,7 @@ class ChatBlockView(APIView):
                 BlockedUser.objects.create(
                     blocker=request.user,
                     blocked=other,
-                    reason=request.data.get("reason", "")
+                    reason=str(request.data.get("reason") or "")[:255],
                 )
             is_blocked = True
             msg = f"User {other.username} has been blocked."

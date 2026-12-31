@@ -112,9 +112,20 @@ def _default_group_meta(name, owner_id, description="", require_approval=False, 
 MAX_GROUP_MEMBERS = 256
 
 
+def _exi_core(exi_id):
+    """``EXI-UBR2A8`` however it was typed: ``@exi-ubr2a8.exi`` too."""
+    return str(exi_id or "").strip().lstrip("@").upper().removesuffix(".EXI")
+
+
+def _exi_ids_q(cores):
+    # Stored as "EXI-UBR2A8.exi"; some old accounts have no ending.
+    return Q(exi_id__in=[*cores, *(f"{core}.exi" for core in cores)])
+
+
 def _parse_member_refs(member_ids, member_exi_ids=None):
     """Members may be given by user id (int / numeric string) or exi_id.
-    Returns (user_ids, exi_ids) as sets; anything else is ignored."""
+    Returns (user_ids, exi_ids) as sets, the exi ids as _exi_core has them;
+    anything else is ignored."""
     user_ids, exi_ids = set(), set()
     for raw in member_ids or []:
         if isinstance(raw, bool):
@@ -126,9 +137,10 @@ def _parse_member_refs(member_ids, member_exi_ids=None):
             if value.isdigit():
                 user_ids.add(int(value))
             else:
-                exi_ids.add(value.upper())
+                exi_ids.add(_exi_core(value))
     if isinstance(member_exi_ids, list):
-        exi_ids.update(str(e).strip().upper() for e in member_exi_ids if str(e).strip())
+        exi_ids.update(_exi_core(e) for e in member_exi_ids)
+    exi_ids.discard("")
     return user_ids, exi_ids
 
 
@@ -437,7 +449,7 @@ class CreateGroupView(APIView):
 
         valid_members = list(
             User.objects.filter(is_active=True).filter(
-                Q(id__in=user_ids) | Q(exi_id__in=exi_ids)
+                Q(id__in=user_ids) | _exi_ids_q(exi_ids)
             ).exclude(id=request.user.id)
         ) if (user_ids or exi_ids) else []
         if not valid_members:
@@ -680,11 +692,11 @@ class GroupMembersView(APIView):
 
         candidates = list(
             User.objects.filter(is_active=True)
-            .filter(Q(id__in=user_ids) | Q(exi_id__in=exi_ids))
+            .filter(Q(id__in=user_ids) | _exi_ids_q(exi_ids))
             .exclude(id=request.user.id)
         )
         found_ids = {u.id for u in candidates}
-        found_exi = {(u.exi_id or "").upper() for u in candidates}
+        found_exi = {_exi_core(u.exi_id) for u in candidates}
         not_found = [i for i in sorted(user_ids) if i not in found_ids and i != request.user.id]
         not_found += [e for e in sorted(exi_ids) if e not in found_exi]
 

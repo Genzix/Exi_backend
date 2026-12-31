@@ -4959,6 +4959,19 @@ def serialize_search_file_result(msg, request=None):
     }
 
 
+def chat_id_param(request):
+    """?chat_id= as a UUID, None when left out; a 400 when it isn't one."""
+    import uuid
+
+    from rest_framework.exceptions import ValidationError
+
+    raw = (request.query_params.get("chat_id") or "").strip()
+    try:
+        return uuid.UUID(raw) if raw else None
+    except ValueError:
+        raise ValidationError({"chat_id": ["This is not a valid chat ID."]})
+
+
 class SearchUsersAPIView(APIView):
     """Search users by display name, full name, or EXI ID."""
 
@@ -5002,7 +5015,7 @@ class SearchMessagesView(APIView):
 
     def get(self, request):
         query = get_query_param(request)
-        chat_id = request.query_params.get("chat_id")
+        chat_id = chat_id_param(request)
         f = request.query_params.get("filter") or request.query_params.get("type") or "all"
 
         if chat_id and not ConversationParticipant.objects.filter(
@@ -5038,7 +5051,7 @@ class SearchFilesView(APIView):
 
     def get(self, request):
         query = get_query_param(request)
-        chat_id = request.query_params.get("chat_id")
+        chat_id = chat_id_param(request)
         file_type = request.query_params.get("type") or request.query_params.get("filter") or "all"
         files = list(search_files_queryset(request.user, query, filter_type=file_type, chat_id=chat_id))
         return Response({
@@ -5063,7 +5076,7 @@ class UnifiedSearchView(APIView):
 
     def get(self, request):
         query = get_query_param(request)
-        chat_id = request.query_params.get("chat_id")
+        chat_id = chat_id_param(request)
         raw_filter = request.query_params.get("filter") or request.query_params.get("type") or request.query_params.get("tab") or "all"
         active_filter = str(raw_filter).lower().strip()
         if active_filter not in ("all", "unread", "groups", "photos", "videos", "photo", "video", "image", "images", "files", "documents"):

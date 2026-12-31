@@ -2383,7 +2383,9 @@ class ChatHistoryExportView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        chat_id = request.query_params.get("chat_id")
+        from chats.views import chat_id_param
+
+        chat_id = chat_id_param(request)
         export_data = export_user_chat_history(request.user, chat_id=chat_id)
         return Response(export_data)
 
@@ -3731,11 +3733,8 @@ class GroupMemberApprovalPreferenceView(APIView):
 
     def patch(self, request):
         from .user_preferences import update_group_settings_flow
-        val = request.data.get("require_approval_by_default") or request.data.get("member_approval_by_default")
-        updated = update_group_settings_flow(request.user, {
-            "member_approval_by_default": val,
-            **request.data,
-        }, request)
+        # It takes `member_approval` and both `..._by_default` names itself.
+        updated = update_group_settings_flow(request.user, {**request.data}, request)
         return Response({
             "detail": "Member approval settings updated.",
             **updated["group_privacy"]["member_approval"],
