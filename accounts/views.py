@@ -1545,11 +1545,13 @@ class ExiSettingsHubView(APIView):
         }
 
         # 5. Security Settings
+        from .user_preferences import app_lock_state
+        app_lock = app_lock_state(request.user.id)
         security_settings = {
             "title": "Security Settings",
             "endpoint": "/api/security/flow/",
-            "app_lock": bool(sec_prefs.get("app_lock", False)),
-            "use_biometrics": bool(sec_prefs.get("use_biometrics", False)),
+            "app_lock": app_lock["app_lock_enabled"],
+            "use_biometrics": app_lock["use_biometrics"],
             "two_step_verification": get_two_step(request.user) is not None,
             "e2ee_enabled": False,  # messages are stored readable by the server
             "security_notifications": bool(sec_prefs.get("security_notifications", True)),
@@ -1627,6 +1629,25 @@ class UnifiedSettingsView(APIView):
             p_serializer = PrivacySettingsSerializer(privacy, data=privacy_data, partial=True)
             p_serializer.is_valid(raise_exception=True)
             p_serializer.save()
+
+        # App Lock goes through its own rules (a new PIN needs the old one),
+        # and its stored hash is never taken from outside.
+        security = data.get("security")
+        if isinstance(security, dict):
+            from .user_preferences import update_security_flow_data
+            try:
+                update_security_flow_data(request.user, security, request)
+            except ValueError as e:
+                return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            own = {
+                "app_lock", "app_lock_enabled", "app_lock_method", "app_lock_pin_hash",
+                "use_biometrics", "biometric_lock", "lock_after_seconds", "lock_on_background",
+                "app_security", "passcode", "pin", "new_passcode", "new_pin",
+                "current_passcode", "current_pin",
+            }
+            data["security"] = {k: v for k, v in security.items() if k not in own}
+        elif "security" in data:
+            data.pop("security")
 
         updated_prefs = update_user_preferences(user_id, data)
         privacy = get_or_create_privacy_settings(request.user)
@@ -3275,48 +3296,40 @@ class AppLockSettingsView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        prefs = get_section_preferences(request.user.id, "security")
-        return Response({
-            "app_lock_enabled": prefs.get("app_lock_enabled", False),
-            "app_lock_method": prefs.get("app_lock_method", "pin"),   # "pin" | "biometrics" | "both"
-            "lock_after_seconds": prefs.get("lock_after_seconds", 60),
-            "lock_on_background": prefs.get("lock_on_background", True),
-            "pin_set": bool(prefs.get("app_lock_pin_hash")),
-        })
+        from .user_preferences import app_lock_state
+        return Response(app_lock_state(request.user.id))
 
     def post(self, request):
-        data = request.data
-        prefs = get_section_preferences(request.user.id, "security")
+        from .user_preferences import (
+            APP_LOCK_METHODS, app_lock_state, update_security_flow_data,
+        )
 
-        enabled = data.get("app_lock_enabled")
-        if enabled is not None:
-            prefs["app_lock_enabled"] = bool(enabled)
+        data = request.data
+        changes = {}
+        for name in ("app_lock_enabled", "use_biometrics", "lock_on_background"):
+            if data.get(name) is not None:
+                changes[name] = to_bool(data[name])
 
         method = data.get("app_lock_method")
         if method is not None:
-            if method not in ("pin", "biometrics", "both"):
+            if method not in APP_LOCK_METHODS:
                 return Response(
                     {"detail": "app_lock_method must be 'pin', 'biometrics', or 'both'."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            prefs["app_lock_method"] = method
+            changes["app_lock_method"] = method
 
         lock_after = data.get("lock_after_seconds")
         if lock_after is not None:
             try:
-                prefs["lock_after_seconds"] = max(0, int(lock_after))
+                changes["lock_after_seconds"] = int(lock_after)
             except (TypeError, ValueError):
                 return Response({"detail": "lock_after_seconds must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
 
-        lock_bg = data.get("lock_on_background")
-        if lock_bg is not None:
-            prefs["lock_on_background"] = bool(lock_bg)
-
-        update_section_preferences(request.user.id, "security", prefs)
-        return Response({"detail": "App Lock settings updated.", **{
-            k: prefs[k] for k in ("app_lock_enabled", "app_lock_method", "lock_after_seconds", "lock_on_background")
-            if k in prefs
-        }})
+        update_security_flow_data(request.user, changes, request)
+        return Response({
+            "detail": "App Lock settings updated.", **app_lock_state(request.user.id)
+        })
 
 
 class AppLockPinSetView(APIView):
@@ -3327,29 +3340,121 @@ class AppLockPinSetView(APIView):
     """
     permission_classes = [permissions.IsAuthenticated]
 
-    def _hash_pin(self, pin, user_id):
-        return hashlib.sha256(f"{user_id}:{pin}".encode()).hexdigest()
-
     def post(self, request):
+        from .user_preferences import app_lock_state, update_security_flow_data
+
         pin = str(request.data.get("pin") or "").strip()
         if not pin.isdigit() or not (4 <= len(pin) <= 8):
             return Response({"detail": "PIN must be 4–8 digits."}, status=status.HTTP_400_BAD_REQUEST)
 
-        prefs = get_section_preferences(request.user.id, "security")
-        existing_hash = prefs.get("app_lock_pin_hash")
-
-        if existing_hash:
-            current_pin = str(request.data.get("current_pin") or "").strip()
-            if not current_pin:
-                return Response({"detail": "current_pin is required when changing PIN."}, status=status.HTTP_400_BAD_REQUEST)
-            if self._hash_pin(current_pin, request.user.id) != existing_hash:
-                return Response({"detail": "Incorrect current PIN."}, status=status.HTTP_400_BAD_REQUEST)
-
-        prefs["app_lock_pin_hash"] = self._hash_pin(pin, request.user.id)
-        prefs["app_lock_enabled"] = True
-        prefs.setdefault("app_lock_method", "pin")
-        update_section_preferences(request.user.id, "security", prefs)
+        current_pin = str(request.data.get("current_pin") or "").strip()
+        if not current_pin and app_lock_state(request.user.id)["pin_set"]:
+            return Response({"detail": "current_pin is required when changing PIN."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            update_security_flow_data(
+                request.user, {"passcode": pin, "current_passcode": current_pin}, request
+            )
+        except ValueError:
+            return Response({"detail": "Incorrect current PIN."}, status=status.HTTP_400_BAD_REQUEST)
         return Response({"detail": "App Lock PIN set successfully.", "app_lock_enabled": True})
+
+
+def _app_lock_otp_key(user):
+    # A row of its own, not the phone number's: a login code can't reset the
+    # PIN, and this code can't log anyone in.
+    return f"app-lock:{user.id}"
+
+
+class AppLockPinForgotView(APIView):
+    """
+    POST /api/security/app-lock/pin/forgot/
+    "Forgot PIN": sends a 6-digit code to the account's own phone number,
+    for `app-lock/pin/reset/`. No body.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from django.conf import settings as django_settings
+        from django.contrib.auth.hashers import make_password
+
+        from .models import OTPVerification
+        from .user_preferences import app_lock_state
+
+        user = request.user
+        if not app_lock_state(user.id)["pin_set"]:
+            return Response({"detail": "No PIN configured."}, status=status.HTTP_400_BAD_REQUEST)
+        if not user.phone:
+            return Response(
+                {"detail": "No phone number is registered for this account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        allowed, retry_after = throttle_request(
+            request, "app-lock-forgot", limit=5, window_seconds=3600
+        )
+        if not allowed:
+            return too_many_requests("Too many codes requested.", retry_after)
+
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        OTPVerification.objects.update_or_create(
+            email_or_phone=_app_lock_otp_key(user),
+            defaults={
+                "otp_code": make_password(code),
+                "expires_at": timezone.now() + timedelta(minutes=10),
+                "is_verified": False,
+                "attempts": 0,
+            },
+        )
+        # In production, send via SMS here (as for the login code).
+        print(f"[app lock OTP] To {user.phone}: {code}")
+        body = {
+            "detail": "A code was sent to your phone number.",
+            "phone": f"******{user.phone[-4:]}",
+            "expires_in_seconds": 600,
+        }
+        if django_settings.DEBUG or getattr(django_settings, "RETURN_DEBUG_OTP", False):
+            body["otp_code"] = code
+        return Response(body)
+
+
+class AppLockPinResetView(APIView):
+    """
+    POST /api/security/app-lock/pin/reset/ {otp_code, new_pin}
+    Sets a new PIN with the code from `app-lock/pin/forgot/`.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from django.contrib.auth.hashers import check_password
+        from django.db import transaction
+
+        from .models import OTPVerification
+        from .user_preferences import reset_app_lock_pin
+
+        def refuse(detail, code):
+            return Response(
+                {"detail": detail, "code": code}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        pin = str(request.data.get("new_pin") or "").strip()
+        if not pin.isdigit() or not (4 <= len(pin) <= 8):
+            return refuse("PIN must be 4–8 digits.", "invalid_pin")
+
+        with transaction.atomic():
+            # Locked, so guesses sent at once are still counted one by one.
+            row = OTPVerification.objects.select_for_update().filter(
+                email_or_phone=_app_lock_otp_key(request.user)
+            ).first()
+            if row is None or row.expires_at < timezone.now():
+                return refuse("This code has expired. Request a new one.", "otp_expired")
+            if row.is_locked:
+                return refuse("Too many incorrect attempts. Request a new code.", "otp_locked")
+            if not check_password(str(request.data.get("otp_code") or "").strip(), row.otp_code):
+                row.attempts += 1
+                row.save(update_fields=["attempts"])
+                return refuse("Incorrect code.", "otp_incorrect")
+            row.delete()
+        reset_app_lock_pin(request.user, pin)
+        return Response({"detail": "App Lock PIN reset successfully.", "app_lock_enabled": True})
 
 
 class AppLockPinVerifyView(APIView):
@@ -3360,18 +3465,13 @@ class AppLockPinVerifyView(APIView):
     """
     permission_classes = [permissions.IsAuthenticated]
 
-    def _hash_pin(self, pin, user_id):
-        return hashlib.sha256(f"{user_id}:{pin}".encode()).hexdigest()
-
     def post(self, request):
+        from .user_preferences import app_lock_state, verify_passcode
+
         pin = str(request.data.get("pin") or "").strip()
-        prefs = get_section_preferences(request.user.id, "security")
-        stored_hash = prefs.get("app_lock_pin_hash")
-
-        if not stored_hash:
+        if not app_lock_state(request.user.id)["pin_set"]:
             return Response({"detail": "No PIN configured."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if self._hash_pin(pin, request.user.id) == stored_hash:
+        if verify_passcode(pin, request.user.id):
             return Response({"detail": "PIN verified.", "verified": True})
         return Response({"detail": "Incorrect PIN.", "verified": False}, status=status.HTTP_400_BAD_REQUEST)
 

@@ -3115,9 +3115,55 @@ def verify_passcode(pin, user_id):
     """Verify given passcode against stored hash."""
     prefs = get_section_preferences(user_id, "security") or {}
     stored = prefs.get("app_lock_pin_hash")
+    return passcode_matches(pin, user_id, stored)
+
+
+def passcode_matches(pin, user_id, stored):
+    """Whether [pin] is the App Lock PIN behind [stored]. PINs set through
+    `security/app-lock/pin/` used to be hashed another way: both still work."""
     if not stored:
         return False
-    return hash_passcode(pin, user_id) == stored
+    older = hashlib.sha256(f"{user_id}:{pin}".encode()).hexdigest()
+    return stored in (hash_passcode(pin, user_id), older)
+
+
+def _put_app_lock_pin(prefs, pin, user_id):
+    """A new App Lock PIN into [prefs], the lock turned on with it."""
+    prefs["app_lock_pin_hash"] = hash_passcode(pin, user_id)
+    prefs["app_lock_enabled"] = True
+    prefs["app_lock"] = True
+    prefs["passcode_last_changed_at"] = timezone.now().isoformat()
+
+
+def reset_app_lock_pin(user, pin):
+    """Replaces a forgotten PIN. Only once a code has proved who is asking."""
+    prefs = get_section_preferences(user.id, "security") or {}
+    _put_app_lock_pin(prefs, pin, user.id)
+    update_section_preferences(user.id, "security", prefs)
+
+
+APP_LOCK_METHODS = ("pin", "biometrics", "both")
+
+
+def app_lock_state(user_id):
+    """App Lock as every API reports it.
+
+    `app_lock_enabled` and `app_lock_method` decide: every way of changing
+    the lock has always written those two, while the older copies of them
+    (`app_lock`, `use_biometrics`, `biometric_lock`) could be left behind.
+    """
+    prefs = get_section_preferences(user_id, "security") or {}
+    method = prefs.get("app_lock_method")
+    if method not in APP_LOCK_METHODS:
+        method = "pin"
+    return {
+        "app_lock_enabled": bool(prefs.get("app_lock_enabled", False)),
+        "app_lock_method": method,
+        "use_biometrics": method != "pin",
+        "lock_after_seconds": prefs.get("lock_after_seconds", 60),
+        "lock_on_background": bool(prefs.get("lock_on_background", True)),
+        "pin_set": bool(prefs.get("app_lock_pin_hash")),
+    }
 
 
 def get_user_safety_number(user):
@@ -3175,11 +3221,12 @@ def get_security_flow_data(user, request=None):
         current_device_id = request.query_params.get("device_id") or request.headers.get("X-Device-Id")
 
     # 1. App Security
-    app_lock_enabled = bool(prefs.get("app_lock_enabled", prefs.get("app_lock", False)))
-    passcode_set = bool(prefs.get("app_lock_pin_hash"))
-    use_biometrics = bool(prefs.get("use_biometrics", prefs.get("biometric_lock", False)))
-    lock_after = prefs.get("lock_after_seconds", 60)
-    lock_on_background = bool(prefs.get("lock_on_background", True))
+    lock = app_lock_state(user.id)
+    app_lock_enabled = lock["app_lock_enabled"]
+    passcode_set = lock["pin_set"]
+    use_biometrics = lock["use_biometrics"]
+    lock_after = lock["lock_after_seconds"]
+    lock_on_background = lock["lock_on_background"]
 
     # 2. Two-Step Verification
     from .two_step import get_two_step
@@ -3321,13 +3368,12 @@ def update_security_flow_data(user, data, request=None):
         if p_str.isdigit() and (4 <= len(p_str) <= 8):
             current_p = data.get("current_passcode") or data.get("current_pin")
             existing_hash = prefs.get("app_lock_pin_hash")
-            if existing_hash and current_p:
-                if hash_passcode(str(current_p).strip(), user.id) != existing_hash:
+            if existing_hash:
+                if not current_p:
+                    raise ValueError("Current passcode is required to change it.")
+                if not passcode_matches(str(current_p).strip(), user.id, existing_hash):
                     raise ValueError("Incorrect current passcode.")
-            prefs["app_lock_pin_hash"] = hash_passcode(p_str, user.id)
-            prefs["app_lock_enabled"] = True
-            prefs["app_lock"] = True
-            prefs["passcode_last_changed_at"] = timezone.now().isoformat()
+            _put_app_lock_pin(prefs, p_str, user.id)
 
     # Use Biometrics
     bio_val = None
@@ -3345,6 +3391,10 @@ def update_security_flow_data(user, data, request=None):
             prefs["app_lock_method"] = "biometrics" if not prefs.get("app_lock_pin_hash") else "both"
         else:
             prefs["app_lock_method"] = "pin"
+    method = data.get("app_lock_method")
+    if method in APP_LOCK_METHODS:
+        prefs["app_lock_method"] = method
+        prefs["use_biometrics"] = prefs["biometric_lock"] = method != "pin"
 
     # 2. Two-Step Verification is changed only through security/two-step/,
     # which asks for the current PIN (accounts/two_step.py).
@@ -5478,7 +5528,7 @@ def get_user_vault_overview(user, request=None, category=None, search=None, file
     sec_prefs = get_section_preferences(user.id, "security") or {}
 
     lock_enabled = _to_b(vault_settings.get("vault_lock_enabled", False))
-    use_biometrics = _to_b(vault_settings.get("use_biometrics", sec_prefs.get("use_biometrics", False)))
+    use_biometrics = _to_b(vault_settings.get("use_biometrics", app_lock_state(user.id)["use_biometrics"]))
 
     docs = get_user_vault_documents(user.id)
 
@@ -5783,9 +5833,8 @@ def verify_vault_unlock(user, pin=None, biometric_token=None, request=None):
 
     p_str = str(pin).strip()
     computed_v = hashlib.sha256(f"exi-vault:{user.id}:{p_str}".encode()).hexdigest()
-    computed_sec = hashlib.sha256(f"exi-app-lock:{user.id}:{p_str}".encode()).hexdigest()
 
-    if computed_v == pin_hash or computed_sec == pin_hash:
+    if computed_v == pin_hash or passcode_matches(p_str, user.id, pin_hash):
         session_token = f"vt-{secrets.token_hex(16)}"
         cache.set(f"vault_session:{user.id}:{session_token}", True, timeout=900)
         log_vault_access(user, "vault_unlocked", request=request)

@@ -150,6 +150,8 @@ from .views import (
     SecurityAlertsView,
     AppLockSettingsView,
     AppLockPinSetView,
+    AppLockPinForgotView,
+    AppLockPinResetView,
     AppLockPinVerifyView,
     TwoStepVerificationView,
     SecurityNotificationsView,
@@ -356,6 +358,8 @@ urlpatterns = [
     # Security — App Lock
     path("security/app-lock/", AppLockSettingsView.as_view()),
     path("security/app-lock/pin/", AppLockPinSetView.as_view()),
+    path("security/app-lock/pin/forgot/", AppLockPinForgotView.as_view()),
+    path("security/app-lock/pin/reset/", AppLockPinResetView.as_view()),
     path("security/app-lock/verify/", AppLockPinVerifyView.as_view()),
 
     # Security — Two-Step Verification
